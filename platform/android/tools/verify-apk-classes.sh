@@ -56,9 +56,9 @@ if [ ! -e "${dexes[0]}" ]; then
 fi
 
 # --- disassemble each DEX once (avoids SIGPIPE races with grep -q) ----------
-# dexdump output is the authoritative per-dex verdict. If dexdump is missing
-# or fails on a DEX, fall back to a string-table scan for that DEX (class
-# descriptors are stored verbatim in the DEX string table).
+# dexdump output is the authoritative per-dex verdict. A string-table scan
+# can find references as well as definitions, so it is only a best-effort
+# local fallback. CI/release set VERIFY_APK_REQUIRE_DEXDUMP=1 to fail closed.
 dump_dir="$work/dumps"
 mkdir -p "$dump_dir"
 dumped=0
