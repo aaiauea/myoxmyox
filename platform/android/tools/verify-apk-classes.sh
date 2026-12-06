@@ -35,7 +35,7 @@ if [ ! -f "$APK" ]; then
     exit 1
 fi
 
-# --- locate dexdump (ships with the Android build-tools; optional) ----------
+# --- locate dexdump (ships with the Android build-tools) --------------------
 SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
 DEXDUMP=""
 if command -v dexdump >/dev/null 2>&1; then
@@ -70,10 +70,17 @@ for dex in "${dexes[@]}"; do
         rm -f "$dump"
     fi
 done
-if [ "$dumped" -gt 0 ]; then
+if [ "${VERIFY_APK_REQUIRE_DEXDUMP:-0}" = "1" ] && [ "$dumped" -ne "${#dexes[@]}" ]; then
+    echo "FAIL: strict verification requires dexdump to successfully inspect every DEX file" >&2
+    echo "       inspected: $dumped/${#dexes[@]}" >&2
+    echo "       install Android build-tools or unset VERIFY_APK_REQUIRE_DEXDUMP for local best-effort mode" >&2
+    exit 1
+fi
+
+if [ "$dumped" -eq "${#dexes[@]}" ]; then
     echo "dexdump disassembled $dumped/${#dexes[@]} DEX file(s): $DEXDUMP"
 else
-    echo "dexdump unavailable or failed; using DEX string-table scan"
+    echo "WARNING: dexdump unavailable or failed; using best-effort DEX string-table scan" >&2
 fi
 
 # dexdump pads and indents its "Class descriptor" label differently across
