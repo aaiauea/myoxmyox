@@ -66,6 +66,14 @@ jobs:
         working-directory: platform/android
         run: gradle --no-daemon --stacktrace assembleDebug
 
+      - name: Assert application classes are in the APK DEX (audit B1 guard)
+        # Nothing without MainActivity / GameActivity / MyxNative in the DEX
+        # may reach the release pipeline (audit finding B1, v0.1.0).
+        working-directory: platform/android
+        env:
+          VERIFY_APK_REQUIRE_DEXDUMP: "1"
+        run: bash tools/verify-apk-classes.sh
+
       - name: Prepare release files
         run: |
           mkdir -p dist

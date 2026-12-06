@@ -102,3 +102,12 @@ jobs:
       - name: Build Android skeleton (debug)
         working-directory: platform/android
         run: gradle assembleDebug --no-daemon
+
+      - name: Assert application classes are in the APK DEX (audit B1 guard)
+        # Regression guard for audit finding B1 (v0.1.0): the module once
+        # built "green" while shipping an APK with no MainActivity /
+        # GameActivity / MyxNative in classes.dex. Fail CI if that returns.
+        working-directory: platform/android
+        env:
+          VERIFY_APK_REQUIRE_DEXDUMP: "1"
+        run: bash tools/verify-apk-classes.sh
