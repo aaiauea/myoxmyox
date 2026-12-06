@@ -58,8 +58,28 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Verify preinstalled Android SDK
+        run: |
+          echo "ANDROID_HOME=${ANDROID_HOME}"
+          echo "ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT}"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$SDK_ROOT" ]; then
+            echo "::error::ANDROID_HOME and ANDROID_SDK_ROOT are both unset"
+            exit 1
+          fi
+          if [ ! -d "$SDK_ROOT" ]; then
+            echo "::error::Android SDK directory not found: $SDK_ROOT"
+            exit 1
+          fi
+          ls "$SDK_ROOT"
+          if command -v sdkmanager >/dev/null 2>&1; then
+            sdkmanager --version
+          elif [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+            "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --version
+          else
+            echo "::error::sdkmanager not found in PATH or $SDK_ROOT/cmdline-tools/latest/bin"
+            exit 1
+          fi
 
       - name: Set up Gradle 8.9
         # The wrapper JAR is not committed (see platform/android/README.md);
@@ -68,9 +88,17 @@ jobs:
         with:
           gradle-version: "8.9"
 
+      - name: Install Android SDK packages
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if command -v sdkmanager >/dev/null 2>&1; then
+            SDKMANAGER=sdkmanager
+          else
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;27.0.12077973" "cmake;3.22.1"
+
       - name: Build Android skeleton (debug)
         working-directory: platform/android
-        run: |
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "ndk;27.0.12077973" "cmake;3.22.1" >/dev/null
-          gradle assembleDebug --no-daemon
+        run: gradle assembleDebug --no-daemon

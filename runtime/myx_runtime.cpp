@@ -26,6 +26,7 @@ extern "C" {
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cerrno>
 #include <cstdint>
 #include <cmath>
 #include <cstdarg>
@@ -71,6 +72,22 @@ static double monotonic_seconds(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+/* Async-signal-safe write-all for the crash handler: loops over partial
+ * writes and retries on EINTR. Only uses write() and errno so it is safe to
+ * call from a signal handler. */
+static void crash_write_all(int fd, const char *buf, size_t len) {
+    while (len > 0) {
+        ssize_t n = write(fd, buf, len);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        buf += n;
+        len -= (size_t)n;
+    }
 }
 
 /* ----------------------------- world ----------------------------- */
@@ -667,12 +684,13 @@ void myx_runtime_install_crash_handler(const char *game_id, const char *report_p
         int fd = open(report_path_buf, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd >= 0) {
             const char *hdr = "Myoxmyox crash report\n";
-            write(fd, hdr, strlen(hdr));
+            crash_write_all(fd, hdr, strlen(hdr));
             const char *g = "game_id: ";
-            write(fd, g, strlen(g)); write(fd, game_id_buf, strlen(game_id_buf));
-            write(fd, "\n", 1);
+            crash_write_all(fd, g, strlen(g));
+            crash_write_all(fd, game_id_buf, strlen(game_id_buf));
+            crash_write_all(fd, "\n", 1);
             char sigbuf[32]; int n = snprintf(sigbuf, sizeof(sigbuf), "signal: %d\n", sig);
-            write(fd, sigbuf, (unsigned)n);
+            if (n > 0 && (size_t)n < sizeof(sigbuf)) crash_write_all(fd, sigbuf, (size_t)n);
             close(fd);
         }
         /* Re-raise with default disposition so the process truly dies from
