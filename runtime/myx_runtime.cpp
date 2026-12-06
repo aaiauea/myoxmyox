@@ -690,7 +690,7 @@ void myx_runtime_install_crash_handler(const char *game_id, const char *report_p
             crash_write_all(fd, game_id_buf, strlen(game_id_buf));
             crash_write_all(fd, "\n", 1);
             char sigbuf[32]; int n = snprintf(sigbuf, sizeof(sigbuf), "signal: %d\n", sig);
-            if (n > 0) crash_write_all(fd, sigbuf, (size_t)n);
+            if (n > 0 && (size_t)n < sizeof(sigbuf)) crash_write_all(fd, sigbuf, (size_t)n);
             close(fd);
         }
         /* Re-raise with default disposition so the process truly dies from
