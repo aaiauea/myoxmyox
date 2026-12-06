@@ -50,7 +50,10 @@ bash tools/verify-apk-classes.sh   # asserts MainActivity/GameActivity/MyxNative
 ```
 
 It fails (exit 1) unless all three application classes are defined in the
-APK's `classes*.dex` (via `dexdump`, with a string-table scan as fallback).
+APK's `classes*.dex`. CI and release set `VERIFY_APK_REQUIRE_DEXDUMP=1`,
+which requires successful `dexdump` inspection of every DEX file. Without
+that flag, local use permits a best-effort string-table fallback; this can
+match referenced descriptors too, so it is not authoritative.
 
 ## Installing a game
 
