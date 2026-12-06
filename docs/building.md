@@ -30,10 +30,13 @@ sudo apt-get install -y cmake ninja-build build-essential python3
 |------------------------------|------------------------------------------------------|
 | Android Gradle Plugin (AGP)  | 8.5.2                                               |
 | Gradle                       | 8.9 (wrapper-provided)                              |
+| Kotlin Android plugin (KGP)  | 2.1.21 (supports Gradle 8.9 / AGP 8.5.2)            |
+| `kotlin-bom`                 | 2.1.21 (kept in lockstep with KGP)                  |
 | Android NDK                  | r27 (side-by-side; `ndkVersion`)                   | 
 | `minSdk`                     | 24 (Android 7.0)                                    |
 | `targetSdk`                  | 34                                                   |
 | CMake (Android)              | 3.22.1 (SDK-side)                                   |
+| Kotlin / Java `jvmTarget`    | 17                                                   |
 
 ABIs: `arm64-v8a` (required), `x86_64` (optional, for emulators).
 
@@ -98,6 +101,16 @@ and an emulator are unavailable here; the CI android job compiles it on
 GitHub-hosted runners. Importing a `.myxm` uses the same `libmyx_package`
 parser as the host.
 
+After building, verify the application classes actually made it into the DEX
+(audit finding B1, v0.1.0: the APK built "green" with no
+`MainActivity`/`GameActivity`/`MyxNative` inside because the Kotlin plugin
+was missing):
+
+```bash
+cd platform/android
+bash tools/verify-apk-classes.sh   # same assertion the CI android job runs
+```
+
 ## 4. Audio (V0.1 = silent)
 
 The Game API declares `myx_audio_*` but V0.1 ships a no-op backend (ADR 0004).
@@ -111,6 +124,10 @@ documented as the next step, not wired in V0.1.
 
 1. **host** job (ubuntu-latest): install `cmake`, build, run `ctest`. Also runs
    `myxm-pack` + `host_launcher` as a full end-to-end check.
-2. **android** job: set up JDK + Android SDK/NDK, `./gradlew assembleDebug`.
+2. **android** job: set up JDK + Android SDK/NDK, `./gradlew assembleDebug`,
+   then `tools/verify-apk-classes.sh` — fails CI if the APK's `classes*.dex`
+   lacks `MainActivity`, `GameActivity` or `MyxNative` (audit B1 regression
+   guard). The `android-release` workflow runs the same assertion before
+   publishing an APK.
 
 See the Final Report for what ran where.

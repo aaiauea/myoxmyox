@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
+# verify-apk-classes.sh - assert that the launcher's application classes are
+# defined in the APK's classes*.dex.
+#
+# Audit finding B1 (v0.1.0): the Android module built without a Kotlin
+# compiler, so `assembleDebug` produced an APK whose DEX contained no
+# org.myoxmyox.launcher classes - installable (manifest + resources + native
+# libs were present) but crashing on start because the manifest references
+# activities that do not exist. CI was green anyway.
+#
+# Wired into the CI android job and the android-release workflow so an APK
+# without application classes can never pass CI or be published again.
+#
+# Usage: verify-apk-classes.sh [path/to/app-debug.apk]
+#        (default: app/build/outputs/apk/debug/app-debug.apk next to this
+#         script's module; run from CI with `working-directory:
+#         platform/android`)
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+APK="${1:-$SCRIPT_DIR/../app/build/outputs/apk/debug/app-debug.apk}"
+
+# Application classes that MUST be defined in the DEX (class descriptors).
+required=(
+    'Lorg/myoxmyox/launcher/MainActivity;'
+    'Lorg/myoxmyox/launcher/GameActivity;'
+    'Lorg/myoxmyox/launcher/MyxNative;'
+)
+
+if [ ! -f "$APK" ]; then
+    echo "ERROR: APK not found: $APK" >&2
+    echo "Build it first: (cd platform/android && gradle assembleDebug)" >&2
+    exit 1
+fi
+
+# --- locate dexdump (ships with the Android build-tools; optional) ----------
+SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+DEXDUMP=""
+if command -v dexdump >/dev/null 2>&1; then
+    DEXDUMP="dexdump"
+elif [ -n "$SDK_ROOT" ] && [ -d "$SDK_ROOT/build-tools" ]; then
+    newest="$(ls -1d "$SDK_ROOT"/build-tools/*/dexdump 2>/dev/null | sort -V | tail -n 1 || true)"
+    [ -n "$newest" ] && DEXDUMP="$newest"
+fi
+if [ -n "$DEXDUMP" ]; then
+    echo "Using dexdump: $DEXDUMP"
+else
+    echo "dexdump not found; falling back to DEX string scan"
+fi
+
+# --- extract all DEX files (minSdk 24 = native multidex possible) -----------
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+unzip -q -o "$APK" 'classes*.dex' -d "$work"
+dexes=("$work"/classes*.dex)
+if [ ! -e "${dexes[0]}" ]; then
+    echo "FAIL: $APK contains no classes*.dex at all" >&2
+    exit 1
+fi
+
+# --- one assertion per application class -------------------------------------
+dex_has_class() {  # dex_has_class <dex-file> <class-descriptor>
+    local dex="$1" cls="$2"
+    if [ -n "$DEXDUMP" ]; then
+        "$DEXDUMP" -d "$dex" 2>/dev/null | grep -qF "Class descriptor : '$cls'"
+    else
+        # Fallback: DEX stores class descriptors verbatim in the string table.
+        grep -qaF "$cls" "$dex" >/dev/null 2>&1
+    fi
+}
+
+missing=0
+for cls in "${required[@]}"; do
+    found=0
+    for dex in "${dexes[@]}"; do
+        if dex_has_class "$dex" "$cls"; then
+            source="dexdump"
+            [ -z "$DEXDUMP" ] && source="string scan"
+            echo "OK      $cls  ($(basename "$dex"), $source)"
+            found=1
+            break
+        fi
+    done
+    if [ "$found" -ne 1 ]; then
+        echo "MISSING $cls  (audit B1: APK built without application classes)" >&2
+        missing=1
+    fi
+done
+
+if [ "$missing" -ne 0 ]; then
+    echo "FAIL: application classes missing from DEX of $APK" >&2
+    exit 1
+fi
+
+echo "PASS: all ${#required[@]} application classes are present in $APK"
