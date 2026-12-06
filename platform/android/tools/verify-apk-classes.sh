@@ -44,11 +44,6 @@ elif [ -n "$SDK_ROOT" ] && [ -d "$SDK_ROOT/build-tools" ]; then
     newest="$(ls -1d "$SDK_ROOT"/build-tools/*/dexdump 2>/dev/null | sort -V | tail -n 1 || true)"
     [ -n "$newest" ] && DEXDUMP="$newest"
 fi
-if [ -n "$DEXDUMP" ]; then
-    echo "Using dexdump: $DEXDUMP"
-else
-    echo "dexdump not found; falling back to DEX string scan"
-fi
 
 # --- extract all DEX files (minSdk 24 = native multidex possible) -----------
 work="$(mktemp -d)"
@@ -60,13 +55,36 @@ if [ ! -e "${dexes[0]}" ]; then
     exit 1
 fi
 
-# --- one assertion per application class -------------------------------------
+# --- disassemble each DEX once (avoids SIGPIPE races with grep -q) ----------
+# dexdump output is the authoritative per-dex verdict. If dexdump is missing
+# or fails on a DEX, fall back to a string-table scan for that DEX (class
+# descriptors are stored verbatim in the DEX string table).
+dump_dir="$work/dumps"
+mkdir -p "$dump_dir"
+dumped=0
+for dex in "${dexes[@]}"; do
+    dump="$dump_dir/$(basename "$dex").txt"
+    if [ -n "$DEXDUMP" ] && "$DEXDUMP" -d "$dex" >"$dump" 2>/dev/null && [ -s "$dump" ]; then
+        dumped=$((dumped + 1))
+    else
+        rm -f "$dump"
+    fi
+done
+if [ "$dumped" -gt 0 ]; then
+    echo "dexdump disassembled $dumped/${#dexes[@]} DEX file(s): $DEXDUMP"
+else
+    echo "dexdump unavailable or failed; using DEX string-table scan"
+fi
+
+# dexdump pads and indents its "Class descriptor" label differently across
+# versions, so match the quoted descriptor after a whitespace-tolerant label,
+# not a byte-exact line.
 dex_has_class() {  # dex_has_class <dex-file> <class-descriptor>
     local dex="$1" cls="$2"
-    if [ -n "$DEXDUMP" ]; then
-        "$DEXDUMP" -d "$dex" 2>/dev/null | grep -qF "Class descriptor : '$cls'"
+    local dump="$dump_dir/$(basename "$dex").txt"
+    if [ -f "$dump" ]; then
+        grep -qE "[[:space:]]*Class descriptor[[:space:]]*:[[:space:]]*'$cls'" "$dump"
     else
-        # Fallback: DEX stores class descriptors verbatim in the string table.
         grep -qaF "$cls" "$dex" >/dev/null 2>&1
     fi
 }
@@ -76,9 +94,9 @@ for cls in "${required[@]}"; do
     found=0
     for dex in "${dexes[@]}"; do
         if dex_has_class "$dex" "$cls"; then
-            source="dexdump"
-            [ -z "$DEXDUMP" ] && source="string scan"
-            echo "OK      $cls  ($(basename "$dex"), $source)"
+            src="dexdump"
+            [ ! -f "$dump_dir/$(basename "$dex").txt" ] && src="string scan"
+            echo "OK      $cls  ($(basename "$dex"), $src)"
             found=1
             break
         fi
@@ -91,6 +109,13 @@ done
 
 if [ "$missing" -ne 0 ]; then
     echo "FAIL: application classes missing from DEX of $APK" >&2
+    echo "--- diagnostics: myoxmyox classes actually defined in the DEX ---" >&2
+    for dump in "$dump_dir"/*.txt; do
+        [ -f "$dump" ] || continue
+        echo "[$(basename "$dump")]" >&2
+        grep -E "[[:space:]]*Class descriptor[[:space:]]*:.*myoxmyox" "$dump" | head -30 >&2 || echo "(none)" >&2
+    done
+    echo "---------------------------------------------------------------" >&2
     exit 1
 fi
 
