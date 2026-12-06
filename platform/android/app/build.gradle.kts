@@ -53,5 +53,9 @@ android {
 }
 
 dependencies {
+    // Keep Kotlin's split stdlib artifacts aligned. AppCompat's dependency
+    // graph otherwise mixes stdlib 1.8.22 with jdk7/jdk8 1.6.21, which
+    // contains duplicate classes at Android packaging time.
+    implementation(platform("org.jetbrains.kotlin:kotlin-bom:1.8.22"))
     implementation("androidx.appcompat:appcompat:1.7.0")
 }
