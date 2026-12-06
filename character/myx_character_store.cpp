@@ -71,7 +71,7 @@ int myx_character_store_active(const myx_character_store *s) {
     FILE *f = std::fopen(ap, "rb");
     if (!f) return -1;
     int a = -1;
-    std::fscanf(f, "%d", &a);
+    if (std::fscanf(f, "%d", &a) != 1) a = -1;
     std::fclose(f);
     if (a < 0 || a >= MYX_CHARACTER_SLOTS) return -1;
     return a;
