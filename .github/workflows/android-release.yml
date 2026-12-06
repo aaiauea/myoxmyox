@@ -93,7 +93,7 @@ jobs:
       - name: Assert application classes are in the APK DEX (audit B1 guard)
         working-directory: platform/android
         env:
-          VERIFY_APK_REQUIRE_DEXDump: "1"
+          VERIFY_APK_REQUIRE_DEXDUMP: "1"
         run: bash tools/verify-apk-classes.sh
 
       - name: Prepare release files
