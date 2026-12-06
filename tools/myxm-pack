@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""myxm-pack - Build a .myxm game package.
+
+Format spec: docs/myxm-format.md. Pure stdlib (struct + hashlib), no third-party
+dependencies, so it runs anywhere Python 3.8+ is available (incl. CI).
+
+Usage:
+    myxm-pack --manifest manifest.json --out game.myxm
+    myxm-pack --game <dir> --out game.myxm      # convenience: reads <dir>/myxm.json
+
+Manifest JSON:
+{
+  "metadata": {
+    "id": "org.example.mygame", "name": "My Game", "version": "1.0.0",
+    "author": "Me", "description": "desc", "min_api": "1",
+    "abis": "arm64-v8a,x86_64", "perms": "", "entry_abi": "1"
+  },
+  "icon": "icon.png",                  // optional
+  "resources": [ {"name":"r1","path":"r1.png","type":"png"} ],   // optional
+  "binaries": [ {"abi":"x86_64","path":"lib.so","soname":"libgame.so","entry_abi":1} ]
+}
+ABI names: arm64-v8a=0, x86_64=1, armeabi-v7a=2. Resource types: other=0,png=1,text=2,binary=3.
+"""
+import sys, os, json, struct, hashlib
+
+MAGIC = b'MYXM'
+HEADER_SIZE = 64
+SEC_ENTRY = 44
+SEC_METADATA, SEC_ICON, SEC_RESOURCES, SEC_BINARY = 1, 2, 3, 4
+ABI = {"arm64-v8a": 0, "x86_64": 1, "armeabi-v7a": 2}
+RES = {"other": 0, "png": 1, "text": 2, "binary": 3}
+REQUIRED = ["id", "name", "version", "author", "description", "min_api", "abis", "perms", "entry_abi"]
+
+
+def sha256(b):
+    return hashlib.sha256(b).digest()
+
+
+_MANIFEST_DIR = os.getcwd()
+
+def mpath(path: str) -> str:
+    """Resolve a manifest path: absolute paths are used as-is, relative paths
+    are resolved against the manifest's directory (not the CWD)."""
+    return path if os.path.isabs(path) else os.path.join(_MANIFEST_DIR, path)
+
+
+def build_metadata(meta: dict) -> bytes:
+    for k in REQUIRED:
+        if k not in meta:
+            raise SystemExit(f"missing required metadata: {k}")
+        # 'perms' may legitimately be an empty string (no permissions);
+        # every other required key needs a non-empty value.
+        if meta[k] == "" and k != "perms":
+            raise SystemExit(f"empty value for required metadata: {k}")
+    out = bytearray()
+    out += struct.pack('<H', len(meta))
+    for k, v in meta.items():
+        kb = k.encode('utf-8'); vb = v.encode('utf-8')
+        out += struct.pack('<H', len(kb)); out += kb
+        out += struct.pack('<H', len(vb)); out += vb
+    return bytes(out)
+
+
+def build_resources(resources: list) -> bytes:
+    """RESOURCES section body: u16 count, variable-length table, raw data.
+
+    data_offset is relative to the START OF THE SECTION BODY (byte 0 = the
+    u16 count field), matching package/myx_package.c and
+    myx_pkg_builder_serialize(). The data region begins right after the
+    variable-length table, so entry i gets table_size + running data offset.
+    """
+    out = bytearray()
+    out += struct.pack('<H', len(resources))
+    data_base = 2
+    for r in resources:
+        data_base += 2 + len(r['name'].encode('utf-8')) + 1 + 1 + 4 + 4
+    blobs = []
+    off = data_base
+    for r in resources:
+        name = r['name'].encode('utf-8')
+        with open(mpath(r['path']), 'rb') as f:
+            data = f.read()
+        t = RES.get(r.get('type', 'other'), 0)
+        blobs.append(data)
+        out += struct.pack('<H', len(name)); out += name
+        out += struct.pack('<B', t); out += struct.pack('<B', 0)  # compression: none
+        out += struct.pack('<I', off); out += struct.pack('<I', len(data))
+        off += len(data)
+    for data in blobs:
+        out += data
+    return bytes(out)
+
+
+def build_binaries(binaries: list) -> bytes:
+    """BINARY section body: u16 count, variable-length table, raw libraries.
+
+    data_offset convention: identical to build_resources() (relative to the
+    section body start; see docs/myxm-format.md).
+    """
+    out = bytearray()
+    out += struct.pack('<H', len(binaries))
+    data_base = 2
+    for b in binaries:
+        data_base += 1 + 2 + len(b['soname'].encode('utf-8')) + 2 + 4 + 4
+    blobs = []
+    off = data_base
+    for b in binaries:
+        abi = ABI[b['abi']]
+        name = b['soname'].encode('utf-8')
+        with open(mpath(b['path']), 'rb') as f:
+            data = f.read()
+        ea = int(b.get('entry_abi', 1))
+        blobs.append(data)
+        out += struct.pack('<B', abi)
+        out += struct.pack('<H', len(name)); out += name
+        out += struct.pack('<H', ea)
+        out += struct.pack('<I', off); out += struct.pack('<I', len(data))
+        off += len(data)
+    for data in blobs:
+        out += data
+    return bytes(out)
+
+
+def main():
+    args = sys.argv[1:]
+    manifest = None; out = None
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == '--manifest' and i + 1 < len(args): manifest = args[i+1]; i += 2
+        elif a == '--game' and i + 1 < len(args):
+            gdir = args[i+1]; manifest = os.path.join(gdir, 'myxm.json'); i += 2
+        elif a == '--out' and i + 1 < len(args): out = args[i+1]; i += 2
+        else: i += 1
+    if not manifest or not out:
+        print(__doc__); sys.exit(2)
+    with open(manifest) as f:
+        m = json.load(f)
+    global _MANIFEST_DIR
+    _MANIFEST_DIR = os.path.dirname(os.path.abspath(manifest))
+
+    sections = []
+    sections.append((SEC_METADATA, build_metadata(m['metadata'])))
+    if m.get('icon'):
+        with open(mpath(m['icon']), 'rb') as f:
+            sections.append((SEC_ICON, f.read()))
+    if m.get('resources'):
+        sections.append((SEC_RESOURCES, build_resources(m['resources'])))
+    if m.get('binaries'):
+        sections.append((SEC_BINARY, build_binaries(m['binaries'])))
+    else:
+        raise SystemExit("at least one binary is required")
+
+    scount = len(sections)
+    header_size = HEADER_SIZE + scount * SEC_ENTRY
+    # assign offsets
+    offs = []; lens = []; types = []
+    cur = header_size
+    for (t, payload) in sections:
+        types.append(t); offs.append(cur); lens.append(len(payload)); cur += len(payload)
+    total = cur
+    if total > 0xFFFFFFFF:
+        raise SystemExit(f"package too large for u32 offsets ({total} bytes)")
+
+    buf = bytearray(total)
+    struct.pack_into('<4sHHHH', buf, 0, MAGIC, 1, header_size, 0, scount)
+    # section table (types/offsets/lengths only; hashes come after payloads)
+    for idx in range(scount):
+        e = HEADER_SIZE + idx * SEC_ENTRY
+        struct.pack_into('<HII', buf, e, types[idx], offs[idx], lens[idx])
+    # payloads FIRST, then per-section hashes (hashing the real bytes)
+    for idx in range(scount):
+        buf[offs[idx]:offs[idx]+lens[idx]] = sections[idx][1]
+    for idx in range(scount):
+        e = HEADER_SIZE + idx * SEC_ENTRY
+        h = sha256(bytes(buf[offs[idx]:offs[idx]+lens[idx]]))
+        buf[e+10:e+42] = h
+    # whole-package hash (zero the field first)
+    buf[12:44] = b'\x00' * 32
+    ph = sha256(bytes(buf))
+    buf[12:44] = ph
+
+    with open(out, 'wb') as f:
+        f.write(buf)
+    print(f"wrote {out} ({total} bytes, {scount} sections)")
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,31 @@
+Myoxmyox V0.1 - verification run (2026-12-06T04:57Z)
+
+Host: Linux 5.10.134-013.15.kangaroo.al8.x86_64 x86_64, gcc 14, cmake 4.5.1
+
+== Build (Release, -Wall -Wextra -Werror via MYX_WARNINGS_AS_ERRORS=ON) ==
+OK: myxmini3 myx_package myx_character myx_renderer myx_runtime hello_character host_launcher + tests
+
+== ctest (Release) ==
+100% tests passed out of 7
+
+Total Test time (real) =   0.47 sec
+
+== ctest (ASan+LSan) ==
+100% tests passed out of 7
+
+Total Test time (real) =   2.01 sec
+
+== Documented end-to-end demo ==
+wrote build/hello_character.myxm (16401 bytes, 2 sections)
+Installed 'Block Walker' (org.myoxmyox.helloc) v1.0.0 -- min_api=1 abis=x86_64,arm64-v8a
+Launching 'Block Walker' (org.myoxmyox.helloc) v1.0.0
+Myoxmyox runtime diagnostics:
+  mini3 version: 0.1.0
+  backends available: mock, software
+  native GPU backend: absent (CPU software backend used)
+  shading modes: flat, gouraud
+  max directional lights: 4
+  texture update: recreate-only (see ADR 0002)
+RESULT ok frames=120 visible_pixels=4703 screenshot=build/shot.png
+Game finished cleanly.
+demo exit code: 0

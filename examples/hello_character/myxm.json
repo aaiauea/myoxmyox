@@ -1,0 +1,21 @@
+{
+  "metadata": {
+    "id": "org.myoxmyox.helloc",
+    "name": "Block Walker",
+    "version": "1.0.0",
+    "author": "Myoxmyox",
+    "description": "Walk your character around a small scene. The mandatory V0.1 example game: init, input, fixed-timestep update, camera, rendering through the Game API, character model, save data, clean shutdown.",
+    "min_api": "1",
+    "abis": "x86_64,arm64-v8a",
+    "perms": "",
+    "entry_abi": "1"
+  },
+  "binaries": [
+    {
+      "abi": "x86_64",
+      "path": "../../build/libhello_character.so",
+      "soname": "libhello_character.so",
+      "entry_abi": 1
+    }
+  ]
+}

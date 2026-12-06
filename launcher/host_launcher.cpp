@@ -1,0 +1,243 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+/*
+ * host_launcher.cpp - Desktop harness / launcher for Myoxmyox V0.1.
+ *
+ * Drives the core loop on the host (no GPU/display needed; mini3 software
+ * backend renders to an in-memory framebuffer, exported as PNG):
+ *   install (validate + extract native binary) -> launch (dlopen + run in a
+ *   SUPERVISED CHILD PROCESS, see ADR 0003) -> play (fixed-timestep loop with
+ *   scripted input) -> quit (clean shutdown).
+ *
+ * The game .so is dlopen'd in a fork()ed child so a crash (segfault/abort) in
+ * untrusted game code cannot take the harness down; the parent waitpid()s and
+ * reports "GAME CRASHED (signal N)" plus the crash-log path on failure.
+ *
+ * Also supports --check: validate a .myxm and print the specific rejection
+ * reason (corrupt / incompatible API / missing ABI), which is what the
+ * launcher UI surfaces to the user. Exit codes:
+ *   0 ok | 1 usage | 2 io error | 3 package rejected | 4 launch failure
+ *   5 game crashed (child died on a signal) | 6 game returned error
+ */
+#include "myx_runtime.h"
+#include "myx_game_api.h"
+#include "myx_package.h"
+#include "myx_character.h"
+#include "myx_character_store.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <dlfcn.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static void mkdir_one(const char *path) {
+    mkdir(path, 0755); /* best-effort; ignore EEXIST */
+}
+
+/* Ensure an active character exists in `char_dir` (creates a default if empty). */
+static void ensure_character(const char *char_dir) {
+    mkdir_one(char_dir);
+    myx_character_store *st = myx_character_store_open(char_dir);
+    if (!st) return;
+    if (myx_character_store_count(st) == 0) {
+        myx_character *c = myx_character_create("Player");
+        myx_character_set_hat(c, MYX_HAT_COWBOY);
+        myx_character_store_save(st, 0, c);
+        myx_character_store_set_active(st, 0);
+        myx_character_destroy(c);
+    }
+    myx_character_store_close(st);
+}
+
+/* Runs INSIDE the forked child: dlopen the game, drive the loop, exit.
+ * Returns the child exit code (0 on success). */
+static int run_game_child(const char *lib_path, int frames, const char *out_png,
+                          const char *save_root, const char *char_dir,
+                          const char *game_id_for_log) {
+    myx_runtime_install_crash_handler(game_id_for_log,
+                                     (std::string(save_root) + "/crash.log").c_str());
+
+    void *handle = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
+    if (!handle) {
+        fprintf(stderr, "dlopen failed: %s\n", dlerror());
+        return 4;
+    }
+    myx_game_entry_fn entry_fn = (myx_game_entry_fn)dlsym(handle, MYX_GAME_ENTRY_SYMBOL);
+    if (!entry_fn) {
+        fprintf(stderr, "no %s symbol\n", MYX_GAME_ENTRY_SYMBOL);
+        dlclose(handle);
+        return 4;
+    }
+    myx_game_entry_info *entry = entry_fn();
+    if (!entry || entry->entry_abi_version > MYX_ENTRY_ABI_VERSION) {
+        fprintf(stderr, "unsupported entry ABI\n");
+        dlclose(handle);
+        return 4;
+    }
+
+    myx_runtime *rt = myx_runtime_create(save_root, char_dir);
+    if (!rt) { dlclose(handle); return 4; }
+    myx_runtime_load_active_character(rt);
+    myx_runtime_set_game_id(rt, entry->game_id ? entry->game_id : "game");
+
+    printf("Launching '%s' (%s) v%u.%u.%u\n",
+           entry->display_name ? entry->display_name : "?",
+           entry->game_id ? entry->game_id : "?",
+           entry->version_major, entry->version_minor, entry->version_patch);
+    fflush(stdout);
+
+    /* user data for the game (the game may keep its own state too) */
+    struct { float x, z, h; int init; } user_state;
+    memset(&user_state, 0, sizeof(user_state));
+    const myx_game_api *api = myx_runtime_api(rt);
+
+    if (entry->on_init) entry->on_init(&user_state, api);
+
+    int last_vis = 0;
+    for (int i = 0; i < frames; i++) {
+        /* scripted "touch" input: walk forward first half, strafe second half */
+        if (i < frames / 2) { myx_runtime_set_move(rt, 1.0f, 0.0f); }
+        else                { myx_runtime_set_move(rt, 0.0f, 1.0f); }
+        int vis = myx_runtime_tick(rt, entry, &user_state, 1.0 / 60.0);
+        if (vis >= 0) last_vis = vis;
+    }
+
+    if (entry->on_shutdown) entry->on_shutdown(&user_state, api);
+
+    if (out_png) myx_runtime_write_screenshot(rt, out_png);
+
+    char *diag = myx_runtime_diagnostics(rt);
+    if (diag) { printf("%s", diag); free(diag); }
+
+    printf("RESULT ok frames=%d visible_pixels=%d screenshot=%s\n",
+           frames, last_vis, out_png ? out_png : "(none)");
+    fflush(stdout);
+
+    myx_runtime_destroy(rt);
+    dlclose(handle);
+    return 0;
+}
+
+/* Parent side: validate + extract the package, fork, supervise the child. */
+static int run_game(const char *myxm_path, int frames, const char *out_png,
+                    const char *save_root, const char *char_dir) {
+    mkdir_one(save_root);
+    mkdir_one(char_dir);
+
+    FILE *f = fopen(myxm_path, "rb");
+    if (!f) { fprintf(stderr, "cannot open %s\n", myxm_path); return 2; }
+    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+    if (sz <= 0) { fclose(f); return 2; }
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    if (!buf) { fclose(f); return 2; }
+    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) { fclose(f); free(buf); return 2; }
+    fclose(f);
+
+    myx_package *pkg = nullptr; int ec = 0;
+    int o = myx_package_open(buf, (size_t)sz, MYX_HOST_ABI, &pkg, &ec);
+    if (o != 0) {
+        fprintf(stderr, "PACKAGE REJECTED: %s (code %d)\n", myx_package_strerror(ec), ec);
+        free(buf); return 3;
+    }
+    printf("Installed '%s' (%s) v%s -- min_api=%s abis=%s\n",
+           myx_package_meta(pkg, "name"), myx_package_meta(pkg, "id"),
+           myx_package_meta(pkg, "version"),
+           myx_package_meta(pkg, "min_api"), myx_package_meta(pkg, "abis"));
+    fflush(stdout);
+
+    /* extract native binary for host ABI */
+    const uint8_t *lib = nullptr; size_t lib_len = 0; const char *soname = nullptr; uint16_t ea = 0;
+    if (!myx_package_binary(pkg, MYX_HOST_ABI, &lib, &lib_len, &soname, &ea)) {
+        fprintf(stderr, "no binary for host ABI\n"); free(buf); myx_package_close(pkg); return 3;
+    }
+    std::string tmp = std::string(save_root) + "/__game.so";
+    FILE *lf = fopen(tmp.c_str(), "wb");
+    if (!lf) { fprintf(stderr, "cannot write temp .so\n"); free(buf); myx_package_close(pkg); return 3; }
+    size_t w = fwrite(lib, 1, lib_len, lf);
+    fclose(lf);
+    if (w != lib_len) { free(buf); myx_package_close(pkg); return 3; }
+
+    std::string game_id = myx_package_meta(pkg, "id") ? myx_package_meta(pkg, "id") : "game";
+    myx_package_close(pkg);
+    free(buf);
+
+    ensure_character(char_dir);
+
+    /* Isolation (ADR 0003): run the untrusted game in a forked child. */
+    fflush(nullptr);
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("fork");
+        return 4;
+    }
+    if (pid == 0) {
+        /* child: _exit so atexit handlers/destructors of the parent state are
+         * not run twice */
+        int rc = run_game_child(tmp.c_str(), frames, out_png, save_root, char_dir,
+                                game_id.c_str());
+        _exit(rc);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) {
+        perror("waitpid");
+        return 4;
+    }
+    if (WIFSIGNALED(status)) {
+        fprintf(stderr, "GAME CRASHED: signal %d (crash log: %s/crash.log)\n",
+                WTERMSIG(status), save_root);
+        return 5;
+    }
+    int code = WIFEXITED(status) ? WEXITSTATUS(status) : 6;
+    if (code != 0) {
+        fprintf(stderr, "GAME FAILED: child exit code %d\n", code);
+        return 6;
+    }
+    printf("Game finished cleanly.\n");
+    return 0;
+}
+
+static int check_package(const char *myxm_path, int abi) {
+    FILE *f = fopen(myxm_path, "rb");
+    if (!f) { fprintf(stderr, "cannot open %s\n", myxm_path); return 2; }
+    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+    if (sz <= 0) { fclose(f); return 2; }
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    if (!buf) { fclose(f); return 2; }
+    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) { fclose(f); free(buf); return 2; }
+    fclose(f);
+    myx_package *pkg = nullptr; int ec = 0;
+    int o = myx_package_open(buf, (size_t)sz, abi, &pkg, &ec);
+    if (o == 0) {
+        printf("VALID package: id=%s name=%s min_api=%s abis=%s\n",
+               myx_package_meta(pkg, "id"), myx_package_meta(pkg, "name"),
+               myx_package_meta(pkg, "min_api"), myx_package_meta(pkg, "abis"));
+        myx_package_close(pkg); free(buf); return 0;
+    }
+    printf("REJECTED: %s (code %d)\n", myx_package_strerror(ec), ec);
+    free(buf); return 1;
+}
+
+int main(int argc, char **argv) {
+    std::string mode, target, out, save_root = "/tmp/myox_saves", char_dir = "/tmp/myox_chars";
+    int frames = 120, abi = MYX_HOST_ABI;
+    for (int i = 1; i < argc; i++) {
+        std::string a = argv[i];
+        if (a == "--run" && i + 1 < argc) { mode = "run"; target = argv[++i]; }
+        else if (a == "--check" && i + 1 < argc) { mode = "check"; target = argv[++i]; }
+        else if (a == "--frames" && i + 1 < argc) { frames = atoi(argv[++i]); }
+        else if (a == "--out" && i + 1 < argc) { out = argv[++i]; }
+        else if (a == "--save-root" && i + 1 < argc) { save_root = argv[++i]; }
+        else if (a == "--char-dir" && i + 1 < argc) { char_dir = argv[++i]; }
+        else if (a == "--abi" && i + 1 < argc) { abi = atoi(argv[++i]); }
+    }
+    if (mode == "run")    return run_game(target.c_str(), frames, out.c_str(), save_root.c_str(), char_dir.c_str());
+    if (mode == "check")  return check_package(target.c_str(), abi);
+    fprintf(stderr, "usage: host_launcher --run <game.myxm> [--frames N] [--out shot.png] [--save-root D] [--char-dir D]\n"
+                    "       host_launcher --check <game.myxm> [--abi N]\n"
+                    "exit codes: 0 ok, 1 usage, 2 io, 3 package rejected, 4 launch failure, 5 crashed, 6 game error\n");
+    return 1;
+}

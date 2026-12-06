@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SPDX-License-Identifier: GPL-3.0-only
+  Myoxmyox launcher (V0.1 skeleton). GameActivity runs in its own process
+  (":game") so a crash in untrusted game code is isolated from the launcher
+  (ADR 0003); native game libraries are extracted to the app's private code
+  cache directory before dlopen (ADR 0001).
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <application
+        android:label="Myoxmyox"
+        android:hasCode="true"
+        android:theme="@style/Theme.AppCompat.NoActionBar">
+
+        <!-- Launcher UI: game list, character/skin editor entry, import. -->
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- Each game runs in its own process; if it dies, Android restarts
+             or the launcher reports a crash. -->
+        <activity
+            android:name=".GameActivity"
+            android:process=":game"
+            android:exported="false" />
+    </application>
+</manifest>

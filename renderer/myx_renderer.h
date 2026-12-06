@@ -1,0 +1,92 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+/*
+ * myx_renderer.h - Myoxmyox wrapper around mini3.
+ *
+ * Owns one mini3 software backend instance and renders an m3_scene through it.
+ * Wraps the CPU reference backend (see docs/adr/0005-mini3-no-gpu-backend.md);
+ * a native GLES backend can be dropped in behind the same interface later.
+ *
+ * This is C++; it includes mini3 public headers directly.
+ */
+#ifndef MYX_RENDERER_H
+#define MYX_RENDERER_H
+
+#include <cstdint>
+#include <cstddef>
+
+/* mini3 headers are plain C without __cplusplus guards; wrap them so the
+ * C++ compiler does not mangle the symbols. (mini3 itself is never modified.) */
+#ifdef __cplusplus
+extern "C" {
+#endif
+#include "mini3/m3_light.h"
+#ifdef __cplusplus
+}
+#endif
+
+struct m3_scene;
+struct m3_camera;
+struct m3_mesh;
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+/* (mini3 is C; we forward-declare its opaque types above and include the real
+ * headers in the .cpp, avoiding leaking mini3 types into this header.) */
+#ifdef __cplusplus
+}
+#endif
+
+#ifdef __cplusplus
+
+class MyxRenderer {
+public:
+    /* width/height of the render target (in-memory framebuffer). */
+    MyxRenderer(int width, int height);
+    ~MyxRenderer();
+
+    bool valid() const { return backend_ != nullptr; }
+
+    void set_scene(m3_scene *scene) { scene_ = scene; }
+    void set_camera(m3_camera *camera) { camera_ = camera; }
+    void set_lighting(const m3_lighting *lighting) { lighting_ = lighting; }
+
+    /* Render the current scene. Returns the number of non-clear pixels drawn,
+     * or -1 on failure. */
+    int render();
+
+    /* Read the current framebuffer as RGBA8 (top-left origin). Caller frees with
+     * free() (allocator is malloc). Returns false if unavailable. */
+    bool read_pixels(uint8_t **out_rgba, int *out_w, int *out_h);
+
+    /* Write the current framebuffer as a PNG file. Returns true on success. */
+    bool write_png(const char *path);
+
+    int width() const { return width_; }
+    int height() const { return height_; }
+
+private:
+    void *geometry_for(m3_mesh *mesh); /* cached */
+    void release_resources();
+
+    int width_, height_;
+    m3_scene *scene_ = nullptr;
+    m3_camera *camera_ = nullptr;
+    const m3_lighting *lighting_ = nullptr;
+
+    /* mini3 software backend */
+    void *backend_ = nullptr;   /* m3_software* */
+    const void *ri_ = nullptr;  /* m3_renderer_interface* */
+    void *be_ = nullptr;        /* backend instance */
+
+    void *shader_flat_ = nullptr;
+    void *shader_gouraud_ = nullptr;
+
+    /* geometry cache keyed by m3_mesh* (malloc'd by backend) */
+    struct CacheEntry { m3_mesh *mesh; void *geometry; };
+    CacheEntry *cache_ = nullptr;
+    int cache_count_ = 0, cache_cap_ = 0;
+};
+
+#endif /* __cplusplus */
+#endif /* MYX_RENDERER_H */

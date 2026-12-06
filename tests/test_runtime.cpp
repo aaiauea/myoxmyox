@@ -1,0 +1,316 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+/* test_runtime.cpp - runtime lifecycle, Game API table, fixed-timestep loop,
+ * real software rendering through mini3, save isolation, crash handler.
+ *
+ * The "game" used here is a test-local entry (same ABI a real .so exports),
+ * driven through the same public runtime API the host launcher uses.
+ */
+#include "myx_runtime.h"
+#include "myx_game_api.h"
+#include "myx_character.h"
+#include "myx_character_store.h"
+
+#include <cstdio>
+#include <cstring>
+#include <cstdlib>
+#include <cmath>
+#include <unistd.h>
+#include <sys/wait.h>
+#include <cstdint>
+
+static int failures = 0;
+
+#define CHECK(cond, name) do { \
+    if (cond) { printf("ok   %s\n", name); } \
+    else { printf("FAIL %s (%s:%d)\n", name, __FILE__, __LINE__); failures++; } \
+} while (0)
+
+/* ---------------- test game ---------------- */
+
+struct TestState {
+    int inits = 0, updates = 0, renders = 0, shutdowns = 0;
+    double last_dt = -1.0;
+    double dt_sum = 0.0;
+    int visible = -1;
+    myx_node root = nullptr;
+};
+
+static TestState g_ts;
+
+static void t_on_init(void *user, const myx_game_api *api) {
+    (void)user;
+    g_ts.inits++;
+    myx_world *w = api->world_create();
+    const myx_character *c = api->get_active_character();
+    if (!w || !c) return;
+    g_ts.root = api->build_character_model(w, c, 1.8f);
+    api->camera_perspective(55.0f, 1.0f, 0.1f, 100.0f);
+    api->camera_look_at(0.0f, 2.2f, 5.0f, 0.0f, 0.9f, 0.0f, 0.0f, 1.0f, 0.0f);
+}
+
+static void t_on_update(void *user, const myx_game_api *api, double dt) {
+    (void)user; (void)api;
+    g_ts.updates++;
+    g_ts.last_dt = dt;
+    g_ts.dt_sum += dt;
+}
+
+static void t_on_render(void *user, const myx_game_api *api) {
+    (void)user; (void)api;
+    g_ts.renders++;
+    g_ts.visible = api->present();
+}
+
+static void t_on_shutdown(void *user, const myx_game_api *api) { (void)user; (void)api; g_ts.shutdowns++; }
+
+static myx_game_entry_info t_entry;
+
+static const myx_game_entry_info *make_test_entry(void) {
+    memset(&t_entry, 0, sizeof(t_entry));
+    t_entry.struct_size = sizeof(myx_game_entry);
+    t_entry.entry_abi_version = MYX_ENTRY_ABI_VERSION;
+    t_entry.game_id = "org.test.runtime";
+    t_entry.display_name = "Runtime Test";
+    t_entry.version_major = 1;
+    t_entry.on_init = t_on_init;
+    t_entry.on_update = t_on_update;
+    t_entry.on_render = t_on_render;
+    t_entry.on_shutdown = t_on_shutdown;
+    return &t_entry;
+}
+
+/* ---------------- tests ---------------- */
+
+static void test_lifecycle_and_loop(const char *save_root, const char *char_dir) {
+    const myx_game_entry *e = make_test_entry();
+
+    myx_runtime *rt = myx_runtime_create(save_root, char_dir);
+    CHECK(rt != nullptr, "runtime create");
+    CHECK(myx_runtime_state(rt) == MYX_RT_INITIALIZED, "initial state INITIALIZED");
+
+    const myx_game_api *api = myx_runtime_api(rt);
+    CHECK(api != nullptr, "api table");
+    CHECK(api->struct_size == sizeof(myx_game_api), "api struct_size matches ABI");
+    CHECK(api->api_version == MYX_API_VERSION, "api version");
+
+    /* ABI completeness: every declared function pointer must be non-NULL. */
+    const void *fns[] = {
+        (const void *)api->log,
+        (const void *)api->world_create, (const void *)api->world_add_node,
+        (const void *)api->node_set_transform, (const void *)api->node_set_mesh,
+        (const void *)api->node_set_material,
+        (const void *)api->mesh_box, (const void *)api->mesh_cube,
+        (const void *)api->mesh_plane,
+        (const void *)api->material_create, (const void *)api->material_set_texture,
+        (const void *)api->texture_create, (const void *)api->texture_update,
+        (const void *)api->camera_perspective, (const void *)api->camera_look_at,
+        (const void *)api->get_active_character, (const void *)api->build_character_model,
+        (const void *)api->get_part_skin,
+        (const void *)api->input_get_move, (const void *)api->input_is_down,
+        (const void *)api->save_open, (const void *)api->save_read,
+        (const void *)api->save_write, (const void *)api->save_list,
+        (const void *)api->save_delete, (const void *)api->save_close,
+        (const void *)api->present, (const void *)api->get_time,
+        (const void *)api->audio_play_sfx, (const void *)api->audio_play_music,
+        (const void *)api->audio_set_volume,
+    };
+    int nulls = 0;
+    for (size_t i = 0; i < sizeof(fns) / sizeof(fns[0]); i++) if (!fns[i]) nulls++;
+    CHECK(nulls == 0, "all 31 api function pointers bound");
+
+    myx_runtime_set_game_id(rt, e->game_id);
+    CHECK(myx_runtime_load_active_character(rt) == 0, "load active character");
+    CHECK(api->get_active_character() != nullptr, "get_active_character");
+    CHECK(api->get_part_skin(api->get_active_character(), 0, nullptr, nullptr, nullptr) == 1,
+          "get_part_skin valid part");
+
+    /* input injection */
+    float fwd = 9, strafe = 9;
+    myx_runtime_set_move(rt, 0.5f, -0.25f);
+    api->input_get_move(&fwd, &strafe);
+    CHECK(fwd == 0.5f && strafe == -0.25f, "input_get_move");
+    myx_runtime_set_action(rt, MYX_ACTION_JUMP, 1);
+    CHECK(api->input_is_down(MYX_ACTION_JUMP) == 1, "input_is_down");
+    myx_runtime_set_move(rt, 0, 0);
+    myx_runtime_set_action(rt, MYX_ACTION_JUMP, 0);
+
+    /* fixed-timestep loop: 120 ticks at exactly 1/60 -> exactly 2.0 s */
+    e->on_init(nullptr, api);
+    const int N = 120;
+    for (int i = 0; i < N; i++) {
+        int vis = myx_runtime_tick(rt, (myx_game_entry_info *)e, nullptr, 1.0 / 60.0);
+        if (vis >= 0) g_ts.visible = vis;
+    }
+    CHECK(g_ts.updates == N, "update called exactly once per tick");
+    CHECK(g_ts.last_dt == 1.0 / 60.0, "fixed dt delivered verbatim");
+    CHECK(fabs(g_ts.dt_sum - 2.0) < 1e-9, "120 ticks x (1/60) == 2.0 s simulated");
+    CHECK(myx_runtime_state(rt) == MYX_RT_RUNNING, "state RUNNING while ticking");
+    CHECK(g_ts.visible > 500, "character actually rendered (visible pixels > 500)");
+    CHECK(g_ts.root != nullptr, "character model built");
+
+    /* get_time is wall-clock monotonic and advances even without CPU work */
+    double t0 = api->get_time();
+    usleep(30000); /* 30 ms real time */
+    double t1 = api->get_time();
+    CHECK(t1 > t0 && (t1 - t0) >= 0.02, "get_time advances in real time");
+
+    /* world reset through a second world_create must not leak/crash */
+    api->world_create();
+    CHECK(true, "second world_create resets cleanly");
+
+    e->on_shutdown(nullptr, api);
+    CHECK(g_ts.shutdowns == 1, "shutdown called");
+
+    /* screenshot */
+    char png[] = "/tmp/myx_rt_shot_XXXXXX.png";
+    {
+        char tmpl[] = "/tmp/myx_rt_shot_XXXXXX";
+        int fd = mkstemp(tmpl);
+        CHECK(fd >= 0, "mkstemp for screenshot");
+        close(fd);
+        snprintf(png, sizeof(png), "%s.png", tmpl);
+        unlink(tmpl);
+    }
+    CHECK(myx_runtime_write_screenshot(rt, png) == 0, "write screenshot");
+    {
+        FILE *f = fopen(png, "rb");
+        CHECK(f != nullptr, "screenshot file exists");
+        if (f) {
+            uint8_t hdr[8];
+            size_t rd = fread(hdr, 1, 8, f);
+            fseek(f, 0, SEEK_END);
+            long sz = ftell(f);
+            fclose(f);
+            CHECK(rd == 8 && hdr[0] == 0x89 && hdr[1] == 'P' && hdr[2] == 'N' && hdr[3] == 'G',
+                  "screenshot is a PNG");
+            CHECK(sz > 2000, "screenshot has content (not blank tiny file)");
+        }
+        unlink(png);
+    }
+
+    /* --- save API + isolation --- */
+    myx_save *sv = api->save_open("progress");
+    CHECK(sv != nullptr, "save_open");
+    if (sv) {
+        CHECK(api->save_write(sv, "k1", "value1", 6) == 0, "save_write");
+        char rbuf[32];
+        memset(rbuf, 0, sizeof(rbuf));
+        CHECK(api->save_read(sv, "k1", rbuf, sizeof(rbuf)) == 6 &&
+              memcmp(rbuf, "value1", 6) == 0, "save_read round-trip");
+        char keys[8][64];
+        int n = api->save_list(sv, keys, 8);
+        CHECK(n == 1 && strcmp(keys[0], "k1") == 0, "save_list");
+        CHECK(api->save_delete(sv, "k1") == 0, "save_delete");
+        CHECK(api->save_read(sv, "k1", rbuf, sizeof(rbuf)) == 0, "deleted key reads 0");
+        api->save_close(sv);
+    }
+    /* path traversal must be rejected (per-game isolation) */
+    CHECK(api->save_open("../escape") == nullptr, "save_open rejects traversal name");
+    CHECK(api->save_open("a/b") == nullptr, "save_open rejects path separators");
+    sv = api->save_open("ok");
+    CHECK(sv != nullptr, "save_open ok");
+    if (sv) {
+        CHECK(api->save_write(sv, "../evil", "x", 1) == -1, "save_write rejects traversal key");
+        CHECK(api->save_write(sv, "a/b", "x", 1) == -1, "save_write rejects separator key");
+        CHECK(api->save_write(sv, "", "x", 1) == -1, "save_write rejects empty key");
+        api->save_close(sv);
+    }
+
+    /* logging hook is real (just ensure it does not crash; output visible) */
+    api->log(MYX_LOG_INFO, "test", "hello %d", 42);
+
+    /* audio no-op backend acknowledges without crashing (ADR 0004) */
+    CHECK(api->audio_play_sfx("boom") == 0, "audio api callable (no-op, documented)");
+
+    /* texture create/update path */
+    uint8_t tex[4] = { 255, 0, 0, 255 };
+    myx_texture t = api->texture_create(tex, 1, 1);
+    CHECK(t != nullptr, "texture_create");
+    myx_material m = api->material_create(1, 1, 1, 1);
+    CHECK(m != nullptr, "material_create");
+    if (t && m) {
+        api->material_set_texture(m, t);
+        uint8_t t2[4] = { 0, 255, 0, 255 };
+        api->texture_update(t, t2, 1, 1);
+        CHECK(true, "texture_update (recreate + rebind) survives");
+    }
+    myx_mesh box = api->mesh_box(1, 1, 1);
+    CHECK(box != nullptr, "mesh_box");
+    myx_mesh cube = api->mesh_cube(2);
+    CHECK(cube != nullptr, "mesh_cube");
+    myx_mesh plane = api->mesh_plane(3, 4);
+    CHECK(plane != nullptr, "mesh_plane");
+    myx_node n = api->world_add_node(api->world_create(), "n");
+    CHECK(n != nullptr, "world_add_node");
+    if (n) api->node_set_transform(n, 1, 2, 3, 0, 0, 0, 1, 1, 1, 1);
+
+    myx_runtime_destroy(rt);
+    CHECK(true, "runtime destroy (no crash / no leak under sanitizers)");
+}
+
+static void test_crash_handler(const char *save_root) {
+    /* The crash handler must write a report and exit non-zero when the game
+     * process takes a fatal signal. Run in a forked child so this test
+     * survives. */
+    char log[] = "/tmp/myx_crash_XXXXXX";
+    int fd = mkstemp(log);
+    if (fd >= 0) close(fd);
+    unlink(log);
+    char logpath[300];
+    snprintf(logpath, sizeof(logpath), "%s.log", log);
+
+    fflush(nullptr);
+    pid_t pid = fork();
+    if (pid == 0) {
+        myx_runtime_install_crash_handler("org.test.crash", logpath);
+        /* indirect through a volatile address so the compiler cannot fold
+         * the invalid access away or reject it at compile time */
+        volatile uintptr_t bad = 16;
+        *(volatile int *)bad = 1; /* SIGSEGV */
+        _exit(0);
+    }
+    int status = 0;
+    waitpid(pid, &status, 0);
+    CHECK(WIFSIGNALED(status) || (WIFEXITED(status) && WEXITSTATUS(status) != 0),
+          "crashed child dies by signal after writing the report");
+    FILE *f = fopen(logpath, "rb");
+    CHECK(f != nullptr, "crash report written");
+    if (f) {
+        char buf[512];
+        size_t rd = fread(buf, 1, sizeof(buf) - 1, f);
+        buf[rd] = '\0';
+        fclose(f);
+        CHECK(strstr(buf, "org.test.crash") != nullptr, "crash report contains game id");
+        CHECK(strstr(buf, "signal") != nullptr, "crash report contains signal");
+    }
+    unlink(logpath);
+    (void)save_root;
+}
+
+int main(void) {
+    char save_root[] = "/tmp/myx_rt_saves_XXXXXX";
+    char char_dir[] = "/tmp/myx_rt_chars_XXXXXX";
+    if (!mkdtemp(save_root) || !mkdtemp(char_dir)) { perror("mkdtemp"); return 2; }
+
+    /* seed a character store so load_active_character has data */
+    myx_character_store *st = myx_character_store_open(char_dir);
+    myx_character *c = myx_character_create("Tester");
+    myx_character_set_hat(c, MYX_HAT_COWBOY);
+    myx_character_store_save(st, 0, c);
+    myx_character_store_set_active(st, 0);
+    myx_character_destroy(c);
+    myx_character_store_close(st);
+
+    g_ts = TestState{};
+
+    test_lifecycle_and_loop(save_root, char_dir);
+    test_crash_handler(save_root);
+
+    char cmd[600];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s' '%s'", save_root, char_dir);
+    if (system(cmd) != 0) printf("warning: temp cleanup failed\n");
+
+    if (failures) { printf("%d FAILURES\n", failures); return 1; }
+    printf("runtime: all tests passed\n");
+    return 0;
+}

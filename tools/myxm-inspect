@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""myxm-inspect - Verify and dump a .myxm package.
+
+Validates the format end-to-end (magic, version, bounds, overlap, per-section and
+whole-package SHA-256, metadata, API/ABI compatibility) and prints a report.
+Exit code 0 if valid, 1 on any integrity/compatibility failure.
+
+Usage:  myxm-inspect [--abi N] game.myxm
+"""
+import sys, struct, hashlib, argparse
+
+MAGIC = b'MYXM'
+HEADER_SIZE = 64
+SEC_ENTRY = 44
+SEC = {1: 'METADATA', 2: 'ICON', 3: 'RESOURCES', 4: 'BINARY'}
+ABI_NAME = {0: 'arm64-v8a', 1: 'x86_64', 2: 'armeabi-v7a'}
+
+
+def sha256(b):
+    return hashlib.sha256(b).digest()
+
+
+def rd_u16(b, off):
+    return struct.unpack_from('<H', b, off)[0]
+
+
+def rd_u32(b, off):
+    return struct.unpack_from('<I', b, off)[0]
+
+
+def fail(msg):
+    print(f"REJECTED: {msg}")
+    sys.exit(1)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('path')
+    ap.add_argument('--abi', type=int, default=1, help='host ABI to require (default x86_64=1)')
+    args = ap.parse_args()
+
+    with open(args.path, 'rb') as f:
+        buf = f.read()
+    n = len(buf)
+
+    if n < HEADER_SIZE:
+        fail(f"file too small ({n} bytes)")
+    if buf[0:4] != MAGIC:
+        fail("bad magic")
+    ver = rd_u16(buf, 4); hsize = rd_u16(buf, 6); scount = rd_u16(buf, 10)
+    if ver > 1:
+        fail(f"unsupported format version {ver}")
+    if hsize < HEADER_SIZE or hsize > n:
+        fail("bad header size")
+    if HEADER_SIZE + scount * SEC_ENTRY > hsize:
+        fail("section table exceeds header")
+
+    # whole-package hash (zero field, hash all)
+    tmp = bytearray(buf); tmp[12:44] = b'\x00' * 32
+    if sha256(bytes(tmp)) != buf[12:44]:
+        fail("package hash mismatch")
+
+    secs = []
+    for i in range(scount):
+        e = HEADER_SIZE + i * SEC_ENTRY
+        t = rd_u16(buf, e); off = rd_u32(buf, e + 2); ln = rd_u32(buf, e + 6)
+        if off < hsize:
+            fail(f"section {i} offset {off} < header size")
+        if off + ln > n:
+            fail(f"section {i} out of range")
+        if sha256(buf[off:off+ln]) != buf[e+10:e+42]:
+            fail(f"section {i} ({SEC.get(t,'?')}) hash mismatch")
+        secs.append((t, off, ln))
+
+    secs.sort(key=lambda s: s[1])
+    for i in range(len(secs) - 1):
+        if secs[i][1] + secs[i][2] > secs[i+1][1]:
+            fail("sections overlap")
+
+    by_type = {}
+    for (t, off, ln) in secs:
+        by_type.setdefault(t, []).append((off, ln))
+
+    if 1 not in by_type:
+        fail("no METADATA section")
+    if 4 not in by_type:
+        fail("no BINARY section")
+
+    # parse metadata
+    off, ln = by_type[1][0]
+    body = buf[off:off+ln]
+    try:
+        cnt = rd_u16(body, 0); p = 2
+        meta = {}
+        for _ in range(cnt):
+            kl = rd_u16(body, p); p += 2
+            if p + kl > len(body):
+                fail("metadata key truncated")
+            key = body[p:p+kl].decode('utf-8'); p += kl
+            vl = rd_u16(body, p); p += 2
+            if p + vl > len(body):
+                fail("metadata value truncated")
+            val = body[p:p+vl].decode('utf-8'); p += vl
+            if key in meta:
+                fail(f"duplicate metadata key {key}")
+            meta[key] = val
+    except (UnicodeDecodeError, struct.error) as e:
+        fail(f"malformed metadata: {e}")
+    for k in ['id', 'name', 'version', 'author', 'description', 'min_api', 'abis', 'perms', 'entry_abi']:
+        if k not in meta:
+            fail(f"missing metadata {k}")
+
+    try:
+        min_api = int(meta['min_api'])
+        entry_abi = int(meta['entry_abi'])
+    except ValueError:
+        fail("min_api/entry_abi must be decimal integers")
+    if min_api > 1:
+        fail(f"game requires API {min_api}, this app supports 1")
+    if entry_abi > 1:
+        fail(f"game entry ABI {entry_abi} unsupported")
+
+    # binaries (validate table bounds AND data offsets: data_offset is
+    # relative to the section body start and must stay inside the section)
+    off, ln = by_type[4][0]
+    body = buf[off:off+ln]
+    libcnt = rd_u16(body, 0); p = 2
+    present = []
+    for _ in range(libcnt):
+        if p + 1 > len(body): fail("binary table truncated")
+        abi = body[p]; p += 1
+        if p + 2 > len(body): fail("binary table truncated")
+        nl = rd_u16(body, p); p += 2
+        if p + nl > len(body): fail("binary soname truncated")
+        soname = body[p:p+nl].decode('utf-8', errors='replace'); p += nl
+        if p + 12 > len(body): fail("binary table truncated")
+        ea = rd_u16(body, p); p += 2
+        doff = rd_u32(body, p); p += 4; dln = rd_u32(body, p); p += 4
+        if doff + dln > len(body):
+            fail(f"binary '{soname}' data out of section bounds")
+        if ea > 1:
+            fail(f"binary '{soname}' entry ABI {ea} unsupported")
+        present.append((abi, soname, ea))
+    if not any(a == args.abi for (a, _, _) in present):
+        fail(f"no binary for required ABI {args.abi} ({ABI_NAME.get(args.abi,'?')})")
+
+    # resources (same validation; presence optional)
+    if 3 in by_type:
+        off, ln = by_type[3][0]
+        body = buf[off:off+ln]
+        nres = rd_u16(body, 0); p = 2
+        seen = set()
+        for _ in range(nres):
+            if p + 2 > len(body): fail("resource table truncated")
+            nl = rd_u16(body, p); p += 2
+            if p + nl > len(body): fail("resource name truncated")
+            name = body[p:p+nl].decode('utf-8', errors='replace'); p += nl
+            if p + 10 > len(body): fail("resource table truncated")
+            p += 1 + 1  # type + compression
+            doff = rd_u32(body, p); p += 4; dln = rd_u32(body, p); p += 4
+            if doff + dln > len(body):
+                fail(f"resource '{name}' data out of section bounds")
+            if name in seen:
+                fail(f"duplicate resource name {name}")
+            seen.add(name)
+
+    # report
+    print(f"VALID: {args.path} ({n} bytes, {scount} sections)")
+    for k in ['id', 'name', 'version', 'author', 'description', 'min_api', 'abis', 'perms', 'entry_abi']:
+        print(f"  {k}: {meta[k]}")
+    for (a, soname, ea) in present:
+        tag = "  <-- host ABI" if a == args.abi else ""
+        print(f"  binary: abi={ABI_NAME.get(a,a)} soname={soname} entry_abi={ea}{tag}")
+    if 2 in by_type:
+        print(f"  icon: present ({by_type[2][0][1]} bytes)")
+    if 3 in by_type:
+        print(f"  resources: present ({len(seen)} entries)")
+    sys.exit(0)
+
+
+if __name__ == '__main__':
+    main()

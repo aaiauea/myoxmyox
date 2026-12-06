@@ -1,0 +1,691 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+#include "myx_runtime.h"
+#include "myx_game_api.h"
+#include "myx_character.h"
+#include "myx_character_store.h"
+
+/* mini3 public API - plain C headers; extern "C" prevents C++ name mangling
+ * (mini3 itself is never modified). */
+#ifdef __cplusplus
+extern "C" {
+#endif
+#include "mini3/m3_scene.h"
+#include "mini3/m3_camera.h"
+#include "mini3/m3_light.h"
+#include "mini3/m3_frame.h"
+#include "mini3/m3_material.h"
+#include "mini3/m3_geometry.h"
+#include "mini3/m3_texture.h"
+#include "mini3/m3_math.h"
+#ifdef __cplusplus
+}
+#endif
+
+#include "myx_renderer.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cstdint>
+#include <cmath>
+#include <cstdarg>
+#include <ctime>
+#include <vector>
+#include <string>
+#include <new>
+#include <csignal>
+#include <dirent.h>
+#include <signal.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <time.h>
+
+#ifdef _WIN32
+#include <direct.h>
+#define MYX_MKDIR(p) _mkdir(p)
+#else
+#include <sys/stat.h>
+#include <sys/types.h>
+#define MYX_MKDIR(p) mkdir(p, 0755)
+#endif
+
+/* --------------------------- helpers ----------------------------- */
+
+/* A save key / save-file name must be a plain filename: non-empty, no path
+ * separators, no "."/"..", no control characters, bounded length. This keeps a
+ * game inside its per-game save directory (isolation documented in the Game
+ * API header). */
+static bool save_name_ok(const char *s, size_t max_len) {
+    if (!s || !*s) return false;
+    size_t n = std::strlen(s);
+    if (n > max_len) return false;
+    if (std::strcmp(s, ".") == 0 || std::strcmp(s, "..") == 0) return false;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '/' || c == '\\' || c < 0x20 || c == 0x7F) return false;
+    }
+    return true;
+}
+
+static double monotonic_seconds(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+/* ----------------------------- world ----------------------------- */
+struct TextureWrap {
+    m3_texture *tex;
+    int w, h;
+    uint8_t *rgba; /* owned copy, for texture_update */
+};
+
+/* The opaque Game-API types get their real definitions here (the headers only
+ * forward-declare them). */
+struct myx_world {
+    m3_scene *scene = nullptr;
+    m3_camera *camera = nullptr;
+    m3_lighting light;
+    std::vector<m3_mesh *> meshes;
+    std::vector<m3_material *> materials;
+    std::vector<TextureWrap *> textures;
+    std::vector<std::pair<m3_material *, TextureWrap *>> bindings;
+};
+
+struct myx_save {
+    std::string dir;
+};
+
+/* destroy the world's GPU-side resources (scene, camera, meshes, materials,
+ * textures). Used by world reset and runtime teardown. */
+static void world_reset(myx_world *w) {
+    if (!w) return;
+    if (w->scene) m3_scene_destroy(w->scene);
+    if (w->camera) m3_camera_destroy(w->camera);
+    for (auto *m : w->meshes) m3_mesh_destroy(m);
+    for (auto *m : w->materials) m3_material_destroy(m);
+    for (auto *t : w->textures) { if (t->tex) m3_texture_destroy(t->tex); free(t->rgba); free(t); }
+    w->scene = nullptr; w->camera = nullptr;
+    w->meshes.clear(); w->materials.clear(); w->textures.clear(); w->bindings.clear();
+}
+
+/* ----------------------------- runtime ----------------------------- */
+struct myx_runtime {
+    myx_world world;
+    myx_character *character = nullptr;
+    MyxRenderer *renderer = nullptr;
+    myx_game_api api;
+    myx_runtime_state_e state = MYX_RT_UNINITIALIZED;
+
+    /* input */
+    float move_fwd = 0.0f, move_strafe = 0.0f;
+    int action_down[8] = {0};
+
+    /* paths */
+    std::string save_root;
+    std::string char_dir;
+    std::string game_id;
+
+    double start_time = 0.0;
+};
+
+static myx_runtime *g_rt = nullptr;
+
+/* forward: API function implementations */
+static void api_log(int level, const char *tag, const char *fmt, ...);
+static myx_world *api_world_create(void);
+static myx_node api_world_add_node(myx_world *w, const char *name);
+static void api_node_set_transform(myx_node n, float px,float py,float pz, float qx,float qy,float qz,float qw, float sx,float sy,float sz);
+static void api_node_set_mesh(myx_node n, myx_mesh mesh);
+static void api_node_set_material(myx_node n, myx_material mat);
+static myx_mesh api_mesh_box(float w, float h, float d);
+static myx_mesh api_mesh_cube(float side);
+static myx_mesh api_mesh_plane(float w, float d);
+static myx_material api_material_create(float r, float g, float b, int gouraud);
+static void api_material_set_texture(myx_material m, myx_texture t);
+static myx_texture api_texture_create(const uint8_t *rgba, int w, int h);
+static void api_texture_update(myx_texture t, const uint8_t *rgba, int w, int h);
+static void api_camera_perspective(float fov_y_deg, float aspect, float near, float far);
+static void api_camera_look_at(float ex,float ey,float ez, float tx,float ty,float tz, float ux,float uy,float uz);
+static const myx_character *api_get_active_character(void);
+static myx_node api_build_character_model(myx_world *w, const myx_character *c, float scale);
+static int api_get_part_skin(const myx_character *c, int part, const uint8_t **out_rgba, int *w, int *h);
+static void api_input_get_move(float *fwd, float *strafe);
+static int api_input_is_down(int action);
+static myx_save *api_save_open(const char *name);
+static size_t api_save_read(myx_save *s, const char *key, void *buf, size_t cap);
+static int api_save_write(myx_save *s, const char *key, const void *buf, size_t len);
+static int api_save_list(myx_save *s, char keys[][64], int max_keys);
+static int api_save_delete(myx_save *s, const char *key);
+static void api_save_close(myx_save *s);
+static int api_present(void);
+static double api_get_time(void);
+static int api_audio_play_sfx(const char *name);
+static int api_audio_play_music(const char *name, int loop);
+static void api_audio_set_volume(float v);
+
+/* ----------------------------- box mesh ----------------------------- */
+static m3_mesh *build_box_mesh(float w, float h, float d) {
+    float hx = w * 0.5f, hy = h * 0.5f, hz = d * 0.5f;
+    /* 6 faces, each 4 CCW-outward verts: pos, normal, uv. Standard layout. */
+    struct V { float p[3]; float n[3]; float uv[2]; };
+    V v[24]; int vi = 0;
+    auto face = [&](float nx,float ny,float nz,
+                    float a0,float a1,float a2, float b0,float b1,float b2,
+                    float c0,float c1,float c2, float d0,float d1,float d2) {
+        v[vi++] = { {a0,a1,a2}, {nx,ny,nz}, {0,0} };
+        v[vi++] = { {b0,b1,b2}, {nx,ny,nz}, {1,0} };
+        v[vi++] = { {c0,c1,c2}, {nx,ny,nz}, {1,1} };
+        v[vi++] = { {d0,d1,d2}, {nx,ny,nz}, {0,1} };
+    };
+    face( 1,0,0,  hx,-hy,-hz,  hx,-hy, hz,  hx, hy, hz,  hx, hy,-hz);
+    face(-1,0,0, -hx,-hy, hz, -hx,-hy,-hz, -hx, hy,-hz, -hx, hy, hz);
+    face(0, 1,0, -hx, hy,-hz,  hx, hy,-hz,  hx, hy, hz, -hx, hy, hz);
+    face(0,-1,0, -hx,-hy, hz,  hx,-hy, hz,  hx,-hy,-hz, -hx,-hy,-hz);
+    face(0,0, 1, -hx,-hy, hz,  hx,-hy, hz,  hx, hy, hz, -hx, hy, hz);
+    face(0,0,-1,  hx,-hy,-hz, -hx,-hy,-hz, -hx, hy,-hz,  hx, hy,-hz);
+
+    uint32_t idx[36]; int ii = 0;
+    for (int f = 0; f < 6; f++) { uint32_t b = (uint32_t)f * 4;
+        idx[ii++] = b; idx[ii++] = b+1; idx[ii++] = b+2;
+        idx[ii++] = b; idx[ii++] = b+2; idx[ii++] = b+3; }
+
+    m3_vec3 *positions = (m3_vec3 *)malloc(24 * sizeof(m3_vec3));
+    m3_vec3 *normals   = (m3_vec3 *)malloc(24 * sizeof(m3_vec3));
+    float   *uvs       = (float *)malloc(24 * 2 * sizeof(float));
+    uint32_t *indices  = (uint32_t *)malloc(36 * sizeof(uint32_t));
+    if (!positions || !normals || !uvs || !indices) {
+        free(positions); free(normals); free(uvs); free(indices); return nullptr;
+    }
+    for (int i = 0; i < 24; i++) {
+        positions[i] = (m3_vec3){ v[i].p[0], v[i].p[1], v[i].p[2] };
+        normals[i]   = (m3_vec3){ v[i].n[0], v[i].n[1], v[i].n[2] };
+        uvs[i*2+0] = v[i].uv[0]; uvs[i*2+1] = v[i].uv[1];
+    }
+    for (int i = 0; i < 36; i++) indices[i] = idx[i];
+
+    m3_mesh_desc desc = {};
+    desc.positions = positions; desc.normals = normals; desc.uvs = uvs;
+    desc.indices = indices; desc.vertex_count = 24; desc.index_count = 36;
+    m3_mesh *m = m3_mesh_create_with_uvs(&desc);
+    free(positions); free(normals); free(uvs); free(indices);
+    return m;
+}
+
+/* ----------------------------- character model ----------------------------- */
+/* Build a six-part humanoid + hat into the world's scene. Returns the root node. */
+static myx_node api_build_character_model(myx_world *w, const myx_character *c, float scale) {
+    if (!g_rt || !w || !w->scene || !c) return nullptr;
+    myx_world *world = &g_rt->world;
+    float s = scale / 1.8f; /* base humanoid is ~1.8 units tall */
+
+    m3_node *root = m3_scene_add_node(w->scene, "character");
+    if (!root) return nullptr;
+
+    const char *part_names[6] = { "head","torso","left_arm","right_arm","left_leg","right_leg" };
+    float part_pos[6][3] = {
+        {0.0f,        1.50f*s, 0.0f},  /* head */
+        {0.0f,        0.90f*s, 0.0f},  /* torso */
+        {-0.42f*s,    0.95f*s, 0.0f},  /* left arm */
+        { 0.42f*s,    0.95f*s, 0.0f},  /* right arm */
+        {-0.15f*s,    0.35f*s, 0.0f},  /* left leg */
+        { 0.15f*s,    0.35f*s, 0.0f},  /* right leg */
+    };
+    float part_size[6][3] = {
+        {0.42f*s,0.42f*s,0.42f*s},
+        {0.60f*s,0.70f*s,0.30f*s},
+        {0.18f*s,0.60f*s,0.18f*s},
+        {0.18f*s,0.60f*s,0.18f*s},
+        {0.22f*s,0.70f*s,0.22f*s},
+        {0.22f*s,0.70f*s,0.22f*s},
+    };
+
+    for (int p = 0; p < 6; p++) {
+        const uint8_t *skin = myx_character_skin(c, (myx_part)p);
+        m3_mesh *mesh = build_box_mesh(part_size[p][0], part_size[p][1], part_size[p][2]);
+        if (!mesh) continue;
+        world->meshes.push_back(mesh);
+        m3_material *mat = m3_material_create(M3_VEC3(1,1,1), M3_SHADING_GOURAUD);
+        world->materials.push_back(mat);
+        TextureWrap *tw = (TextureWrap *)malloc(sizeof(TextureWrap));
+        if (!tw) continue;
+        tw->w = MYX_SKIN_W; tw->h = MYX_SKIN_H;
+        tw->rgba = (uint8_t *)malloc(MYX_SKIN_BYTES);
+        if (!tw->rgba) { free(tw); continue; }
+        memcpy(tw->rgba, skin, MYX_SKIN_BYTES);
+        m3_texture_desc td = {};
+        td.pixels = tw->rgba; td.width = MYX_SKIN_W; td.height = MYX_SKIN_H; td.format = M3_TEXTURE_RGBA8;
+        tw->tex = m3_texture_create(&td);
+        world->textures.push_back(tw);
+        m3_material_set_texture(mat, tw->tex);
+
+        m3_node *node = m3_scene_add_node(w->scene, part_names[p]);
+        m3_node_add_child(root, node);
+        m3_node_set_position(node, M3_VEC3(part_pos[p][0], part_pos[p][1], part_pos[p][2]));
+        m3_node_set_drawable(node, mesh, mat);
+    }
+
+    /* hat */
+    myx_hat hat = myx_character_hat(c);
+    float tint[3]; myx_character_hat_tint(c, tint);
+    if (hat == MYX_HAT_COWBOY) {
+        m3_material *mat = m3_material_create(M3_VEC3(0.55f*tint[0],0.36f*tint[1],0.18f*tint[2]), M3_SHADING_FLAT);
+        world->materials.push_back(mat);
+        m3_mesh *crown = build_box_mesh(0.42f*s, 0.30f*s, 0.42f*s);
+        m3_mesh *brim  = build_box_mesh(0.72f*s, 0.06f*s, 0.72f*s);
+        world->meshes.push_back(crown); world->meshes.push_back(brim);
+        m3_node *n1 = m3_scene_add_node(w->scene, "hat_crown");
+        m3_node_add_child(root, n1);
+        m3_node_set_position(n1, M3_VEC3(0, 1.71f*s + 0.15f*s, 0));
+        m3_node_set_drawable(n1, crown, mat);
+        m3_node *n2 = m3_scene_add_node(w->scene, "hat_brim");
+        m3_node_add_child(root, n2);
+        m3_node_set_position(n2, M3_VEC3(0, 1.71f*s, 0));
+        m3_node_set_drawable(n2, brim, mat);
+    } else if (hat == MYX_HAT_HEAD_CUBE) {
+        /* Plain cube sitting on/around the head; tinted; overlaps the head skin. */
+        m3_material *mat = m3_material_create(M3_VEC3(0.7f*tint[0],0.7f*tint[1],0.7f*tint[2]), M3_SHADING_FLAT);
+        world->materials.push_back(mat);
+        m3_mesh *cube = build_box_mesh(0.46f*s, 0.46f*s, 0.46f*s);
+        world->meshes.push_back(cube);
+        m3_node *n = m3_scene_add_node(w->scene, "hat_cube");
+        m3_node_add_child(root, n);
+        m3_node_set_position(n, M3_VEC3(0, 1.50f*s, 0));
+        m3_node_set_drawable(n, cube, mat);
+    }
+    return (myx_node)root;
+}
+
+/* ----------------------------- API impls ----------------------------- */
+static void api_log(int level, const char *tag, const char *fmt, ...) {
+    static const char *names[] = { "DEBUG", "INFO", "WARN", "ERROR" };
+    const char *sev = (level >= 0 && level <= 3) ? names[level] : "LOG";
+    std::fprintf(stdout, "[myx:%s] %s: ", sev, tag ? tag : "game");
+    va_list ap;
+    va_start(ap, fmt);
+    std::vfprintf(stdout, fmt ? fmt : "", ap);
+    va_end(ap);
+    std::fputc('\n', stdout);
+    std::fflush(stdout);
+}
+
+static myx_world *api_world_create(void) {
+    if (!g_rt) return nullptr;
+    myx_world *w = &g_rt->world;
+    /* reset world: frees the previous scene, camera, meshes, materials,
+     * textures (no leaks on repeated world_create) */
+    world_reset(w);
+    w->scene = m3_scene_create();
+    w->camera = m3_camera_create(50.0f, 1.0f, 0.1f, 100.0f);
+    m3_lighting_init(&w->light);
+    m3_lighting_set_ambient(&w->light, M3_VEC3(0.35f,0.35f,0.4f));
+    m3_lighting_add_directional(&w->light, M3_VEC3(0.4f,1.0f,0.6f), M3_VEC3(1.0f,0.95f,0.9f));
+    m3_lighting_add_directional(&w->light, M3_VEC3(-0.5f,0.3f,-0.6f), M3_VEC3(0.4f,0.45f,0.6f));
+    return (myx_world *)w;
+}
+
+static myx_node api_world_add_node(myx_world *w, const char *name) {
+    if (!w || !w->scene) return nullptr;
+    return (myx_node)m3_scene_add_node(w->scene, name ? name : "node");
+}
+
+static void api_node_set_transform(myx_node n, float px,float py,float pz,
+                                  float qx,float qy,float qz,float qw,
+                                  float sx,float sy,float sz) {
+    if (!n) return;
+    m3_node_set_transform((m3_node*)n, M3_VEC3(px,py,pz), M3_QUAT(qx,qy,qz,qw), M3_VEC3(sx,sy,sz));
+}
+
+static void api_node_set_mesh(myx_node n, myx_mesh mesh) {
+    if (!n) return;
+    m3_node_set_drawable((m3_node*)n, (m3_mesh*)mesh, m3_node_material((m3_node*)n));
+}
+static void api_node_set_material(myx_node n, myx_material mat) {
+    if (!n) return;
+    m3_node_set_drawable((m3_node*)n, m3_node_mesh((m3_node*)n), (m3_material*)mat);
+}
+
+static myx_mesh api_mesh_box(float w, float h, float d) {
+    if (!g_rt) return nullptr;
+    m3_mesh *m = build_box_mesh(w,h,d);
+    if (m) g_rt->world.meshes.push_back(m);
+    return (myx_mesh)m;
+}
+static myx_mesh api_mesh_cube(float side) { return api_mesh_box(side, side, side); }
+static myx_mesh api_mesh_plane(float w, float d) {
+    if (!g_rt) return nullptr;
+    m3_mesh *m = m3_mesh_plane(w, d);
+    if (m) g_rt->world.meshes.push_back(m);
+    return (myx_mesh)m;
+}
+
+static myx_material api_material_create(float r, float g, float b, int gouraud) {
+    if (!g_rt) return nullptr;
+    m3_material *m = m3_material_create(M3_VEC3(r,g,b), gouraud ? M3_SHADING_GOURAUD : M3_SHADING_FLAT);
+    if (m) g_rt->world.materials.push_back(m);
+    return (myx_material)m;
+}
+static void api_material_set_texture(myx_material m, myx_texture t) {
+    if (!m || !t) return;
+    m3_material_set_texture((m3_material*)m, ((TextureWrap*)t)->tex);
+    g_rt->world.bindings.push_back({ (m3_material*)m, (TextureWrap*)t });
+}
+static myx_texture api_texture_create(const uint8_t *rgba, int w, int h) {
+    if (!g_rt || !rgba || w <= 0 || h <= 0) return nullptr;
+    TextureWrap *tw = (TextureWrap *)malloc(sizeof(TextureWrap));
+    tw->w = w; tw->h = h;
+    tw->rgba = (uint8_t *)malloc((size_t)w * h * 4);
+    if (!tw->rgba) { free(tw); return nullptr; }
+    memcpy(tw->rgba, rgba, (size_t)w * h * 4);
+    m3_texture_desc td = {};
+    td.pixels = tw->rgba; td.width = (uint32_t)w; td.height = (uint32_t)h; td.format = M3_TEXTURE_RGBA8;
+    tw->tex = m3_texture_create(&td);
+    g_rt->world.textures.push_back(tw);
+    return (myx_texture)tw;
+}
+static void api_texture_update(myx_texture t, const uint8_t *rgba, int w, int h) {
+    if (!t || !rgba || w <= 0 || h <= 0) return;
+    TextureWrap *tw = (TextureWrap *)t;
+    uint8_t *fresh = (uint8_t *)malloc((size_t)w * h * 4);
+    if (!fresh) return; /* keep the old texture on allocation failure */
+    m3_texture *ntex;
+    m3_texture_desc td = {};
+    td.pixels = fresh; td.width = (uint32_t)w; td.height = (uint32_t)h; td.format = M3_TEXTURE_RGBA8;
+    ntex = m3_texture_create(&td);
+    if (!ntex) { free(fresh); return; }
+    if (tw->tex) m3_texture_destroy(tw->tex);
+    free(tw->rgba);
+    tw->w = w; tw->h = h;
+    tw->rgba = fresh;
+    tw->tex = ntex;
+    /* re-bind to any material that referenced this texture (ADR 0002) */
+    for (auto &b : g_rt->world.bindings)
+        if (b.second == tw) m3_material_set_texture(b.first, tw->tex);
+}
+
+static void api_camera_perspective(float fov_y_deg, float aspect, float near, float far) {
+    if (!g_rt || !g_rt->world.camera) return;
+    m3_camera_set_fov(g_rt->world.camera, fov_y_deg);
+    m3_camera_set_aspect(g_rt->world.camera, aspect);
+    m3_camera_set_near_far(g_rt->world.camera, near, far);
+}
+static void api_camera_look_at(float ex,float ey,float ez, float tx,float ty,float tz, float ux,float uy,float uz) {
+    if (!g_rt || !g_rt->world.camera) return;
+    m3_camera_look_at(g_rt->world.camera, M3_VEC3(ex,ey,ez), M3_VEC3(tx,ty,tz), M3_VEC3(ux,uy,uz));
+}
+
+static const myx_character *api_get_active_character(void) {
+    return g_rt ? g_rt->character : nullptr;
+}
+static int api_get_part_skin(const myx_character *c, int part, const uint8_t **out_rgba, int *w, int *h) {
+    if (!c || part < 0 || part >= MYX_PART_COUNT) return 0;
+    const uint8_t *skin = myx_character_skin(c, (myx_part)part);
+    if (!skin) return 0;
+    if (out_rgba) *out_rgba = skin;
+    if (w) *w = MYX_SKIN_W;
+    if (h) *h = MYX_SKIN_H;
+    return 1;
+}
+
+static void api_input_get_move(float *fwd, float *strafe) {
+    if (!g_rt) { *fwd = 0; *strafe = 0; return; }
+    *fwd = g_rt->move_fwd; *strafe = g_rt->move_strafe;
+}
+static int api_input_is_down(int action) {
+    if (!g_rt || action < 0 || action >= 8) return 0;
+    return g_rt->action_down[action];
+}
+
+static myx_save *api_save_open(const char *name) {
+    if (!g_rt || !save_name_ok(name, 63)) return nullptr;
+    /* directory: <save_root>/<game_id>/<name> */
+    std::string gid = g_rt->game_id.empty() ? "game" : g_rt->game_id;
+    std::string dir = g_rt->save_root + "/" + gid + "/" + name;
+    MYX_MKDIR(g_rt->save_root.c_str());
+    MYX_MKDIR((g_rt->save_root + "/" + gid).c_str());
+    MYX_MKDIR(dir.c_str());
+    myx_save *h = new (std::nothrow) myx_save();
+    if (!h) return nullptr;
+    h->dir = dir;
+    return (myx_save *)h;
+}
+static size_t api_save_read(myx_save *s, const char *key, void *buf, size_t cap) {
+    if (!s || !save_name_ok(key, 255) || !buf || cap == 0) return 0;
+    std::string path = ((myx_save*)s)->dir + "/" + key;
+    FILE *f = fopen(path.c_str(), "rb");
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+    if (sz <= 0) { fclose(f); return 0; }
+    size_t toread = (size_t)sz; if (toread > cap) toread = cap;
+    size_t rd = fread(buf, 1, toread, f);
+    fclose(f);
+    return rd;
+}
+static int api_save_write(myx_save *s, const char *key, const void *buf, size_t len) {
+    if (!s || !save_name_ok(key, 255) || !buf) return -1;
+    std::string path = ((myx_save*)s)->dir + "/" + key;
+    FILE *f = fopen(path.c_str(), "wb");
+    if (!f) return -1;
+    size_t w = fwrite(buf, 1, len, f);
+    fclose(f);
+    return (w == len) ? 0 : -1;
+}
+static int api_save_list(myx_save *s, char keys[][64], int max_keys) {
+    if (!s) return 0;
+    /* minimal: list files in dir */
+    std::string dir = ((myx_save*)s)->dir;
+    int n = 0;
+#ifdef _WIN32
+    /* skip dir listing on windows for brevity; return 0 */
+#else
+    DIR *d = opendir(dir.c_str());
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d)) && n < max_keys) {
+            if (e->d_name[0] == '.') continue;
+            snprintf(keys[n], 64, "%.63s", e->d_name); /* bounded copy */
+            n++;
+        }
+        closedir(d);
+    }
+#endif
+    return n;
+}
+static int api_save_delete(myx_save *s, const char *key) {
+    if (!s || !save_name_ok(key, 255)) return -1;
+    std::string path = ((myx_save*)s)->dir + "/" + key;
+    return remove(path.c_str()) == 0 ? 0 : -1;
+}
+static void api_save_close(myx_save *s) { delete s; }
+
+static int api_present(void) {
+    if (!g_rt || !g_rt->renderer) return -1;
+    g_rt->renderer->set_scene(g_rt->world.scene);
+    g_rt->renderer->set_camera(g_rt->world.camera);
+    g_rt->renderer->set_lighting(&g_rt->world.light);
+    return g_rt->renderer->render();
+}
+static double api_get_time(void) {
+    if (!g_rt) return 0.0;
+    return monotonic_seconds() - g_rt->start_time;
+}
+static int api_audio_play_sfx(const char *name) { (void)name; return 0; }
+static int api_audio_play_music(const char *name, int loop) { (void)name;(void)loop; return 0; }
+static void api_audio_set_volume(float v) { (void)v; }
+
+/* ----------------------------- runtime API ----------------------------- */
+extern "C" {
+
+myx_runtime *myx_runtime_create(const char *save_root, const char *active_char_dir) {
+    myx_runtime *rt = new (std::nothrow) myx_runtime();
+    if (!rt) return nullptr;
+    rt->save_root = save_root ? save_root : "/tmp/myox_saves";
+    rt->char_dir  = active_char_dir ? active_char_dir : "/tmp/myox_chars";
+    rt->renderer = new (std::nothrow) MyxRenderer(320, 320);
+    if (!rt->renderer || !rt->renderer->valid()) {
+        delete rt->renderer; rt->renderer = nullptr;
+        /* still allow construction; present() will fail gracefully */
+    }
+    /* populate API table */
+    myx_game_api &a = rt->api;
+    a.struct_size = sizeof(myx_game_api);
+    a.api_version = MYX_API_VERSION;
+    a.log = api_log;
+    a.world_create = api_world_create;
+    a.world_add_node = api_world_add_node;
+    a.node_set_transform = api_node_set_transform;
+    a.node_set_mesh = api_node_set_mesh;
+    a.node_set_material = api_node_set_material;
+    a.mesh_box = api_mesh_box;
+    a.mesh_cube = api_mesh_cube;
+    a.mesh_plane = api_mesh_plane;
+    a.material_create = api_material_create;
+    a.material_set_texture = api_material_set_texture;
+    a.texture_create = api_texture_create;
+    a.texture_update = api_texture_update;
+    a.camera_perspective = api_camera_perspective;
+    a.camera_look_at = api_camera_look_at;
+    a.get_active_character = api_get_active_character;
+    a.build_character_model = api_build_character_model;
+    a.get_part_skin = api_get_part_skin;
+    a.input_get_move = api_input_get_move;
+    a.input_is_down = api_input_is_down;
+    a.save_open = api_save_open;
+    a.save_read = api_save_read;
+    a.save_write = api_save_write;
+    a.save_list = api_save_list;
+    a.save_delete = api_save_delete;
+    a.save_close = api_save_close;
+    a.present = api_present;
+    a.get_time = api_get_time;
+    a.audio_play_sfx = api_audio_play_sfx;
+    a.audio_play_music = api_audio_play_music;
+    a.audio_set_volume = api_audio_set_volume;
+
+    g_rt = rt;
+    rt->state = MYX_RT_INITIALIZED;
+    rt->start_time = monotonic_seconds();
+    return rt;
+}
+
+void myx_runtime_set_game_id(myx_runtime *rt, const char *game_id) {
+    if (!rt) return;
+    /* The game id is used as a directory name under save_root; keep only
+     * filesystem-safe characters so an untrusted game cannot escape its
+     * per-game save directory. */
+    std::string clean;
+    if (game_id) {
+        for (const char *p = game_id; *p; p++) {
+            char c = *p;
+            bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                      (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+            clean.push_back(ok ? c : '_');
+        }
+    }
+    if (clean.empty() || clean == "." || clean == "..") clean = "game";
+    rt->game_id = clean;
+}
+
+void myx_runtime_destroy(myx_runtime *rt) {
+    if (!rt) return;
+    world_reset(&rt->world);
+    if (rt->character) myx_character_destroy(rt->character);
+    delete rt->renderer;
+    if (g_rt == rt) g_rt = nullptr;
+    delete rt;
+}
+
+int myx_runtime_load_active_character(myx_runtime *rt) {
+    if (!rt) return -1;
+    /* Load active character from store at rt->char_dir. We use the character
+     * store directly; on any failure fall back to default. */
+    myx_character_store *st = myx_character_store_open(rt->char_dir.c_str());
+    if (!st) { rt->character = myx_character_create_default(); return -1; }
+    int active = myx_character_store_active(st);
+    if (active < 0) active = 0;
+    if (rt->character) myx_character_destroy(rt->character);
+    rt->character = myx_character_store_get(st, active);
+    myx_character_store_close(st);
+    return rt->character ? 0 : -1;
+}
+
+const myx_game_api *myx_runtime_api(myx_runtime *rt) { return rt ? &rt->api : nullptr; }
+
+myx_runtime_state_e myx_runtime_state(const myx_runtime *rt) { return rt ? rt->state : MYX_RT_UNINITIALIZED; }
+
+void myx_runtime_set_move(myx_runtime *rt, float fwd, float strafe) {
+    if (!rt) return;
+    rt->move_fwd = fwd; rt->move_strafe = strafe;
+}
+void myx_runtime_set_action(myx_runtime *rt, int action, int down) {
+    if (!rt || action < 0 || action >= 8) return;
+    rt->action_down[action] = down ? 1 : 0;
+}
+
+int myx_runtime_tick(myx_runtime *rt, myx_game_entry_info *entry, void *user, double dt) {
+    if (!rt || !entry) return -1;
+    if (rt->state == MYX_RT_INITIALIZED) rt->state = MYX_RT_RUNNING;
+    if (entry->on_update) entry->on_update(user, &rt->api, dt);
+    if (entry->on_render) entry->on_render(user, &rt->api);
+    return api_present();
+}
+
+int myx_runtime_present(myx_runtime *rt) { (void)rt; return api_present(); }
+
+int myx_runtime_write_screenshot(myx_runtime *rt, const char *path) {
+    if (!rt || !rt->renderer) return -1;
+    return rt->renderer->write_png(path) ? 0 : -1;
+}
+
+char *myx_runtime_diagnostics(myx_runtime *rt) {
+    (void)rt;
+    const char *s = "Myoxmyox runtime diagnostics:\n"
+                    "  mini3 version: 0.1.0\n"
+                    "  backends available: mock, software\n"
+                    "  native GPU backend: absent (CPU software backend used)\n"
+                    "  shading modes: flat, gouraud\n"
+                    "  max directional lights: 4\n"
+                    "  texture update: recreate-only (see ADR 0002)\n";
+    char *out = (char *)malloc(strlen(s) + 1);
+    if (out) strcpy(out, s);
+    return out;
+}
+
+void myx_runtime_install_crash_handler(const char *game_id, const char *report_path) {
+    /* Write a minimal crash report via the write() syscall (async-signal-safe).
+     * Used on the host where the game shares the launcher process; on Android the
+     * game runs in its own process and the launcher supervises it (ADR 0003). */
+    static char report_path_buf[1024];
+    static char game_id_buf[256];
+    if (game_id) { strncpy(game_id_buf, game_id, sizeof(game_id_buf) - 1); game_id_buf[sizeof(game_id_buf)-1] = 0; }
+    if (report_path) { strncpy(report_path_buf, report_path, sizeof(report_path_buf) - 1); report_path_buf[sizeof(report_path_buf)-1] = 0; }
+    else { strncpy(report_path_buf, "/tmp/myox_crash.log", sizeof(report_path_buf) - 1); report_path_buf[sizeof(report_path_buf)-1] = 0; }
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = [](int sig) {
+        int fd = open(report_path_buf, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) {
+            const char *hdr = "Myoxmyox crash report\n";
+            write(fd, hdr, strlen(hdr));
+            const char *g = "game_id: ";
+            write(fd, g, strlen(g)); write(fd, game_id_buf, strlen(game_id_buf));
+            write(fd, "\n", 1);
+            char sigbuf[32]; int n = snprintf(sigbuf, sizeof(sigbuf), "signal: %d\n", sig);
+            write(fd, sigbuf, (unsigned)n);
+            close(fd);
+        }
+        /* Re-raise with default disposition so the process truly dies from
+         * the signal: the supervising launcher then sees WIFSIGNALED() and can
+         * report "GAME CRASHED (signal N)" (ADR 0003). */
+        signal(sig, SIG_DFL);
+        raise(sig);
+    };
+    sigaction(SIGSEGV, &sa, nullptr);
+    sigaction(SIGABRT, &sa, nullptr);
+    sigaction(SIGBUS,  &sa, nullptr);
+    sigaction(SIGILL,  &sa, nullptr);
+    sigaction(SIGFPE,  &sa, nullptr);
+}
+
+} /* extern "C" */

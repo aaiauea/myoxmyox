@@ -1,0 +1,116 @@
+# Building Myoxmyox V0.1
+
+## 1. Requirements
+
+### Host (desktop Linux) — used for development, unit tests, and the end-to-end demo
+
+| Tool            | Version / Notes                                   |
+|-----------------|---------------------------------------------------|
+| C / C++ compiler | GCC ≥ 11 or Clang ≥ 14 (C11 + C++17)            |
+| CMake           | ≥ 3.20                                           |
+| GNU Make        | any (used by vendored mini3 `Makefile`, optional)|
+| Python          | ≥ 3.8 (for `tools/myxm-pack` / `myxm-inspect`)   |
+| ninja (optional)| any — faster builds                              |
+
+No GPU, no `apt`, and no network access to Debian mirrors are required for the
+host build: rendering uses mini3's **software** (CPU) backend. PNG support uses
+vendored `stb` (no system `libpng`/`zlib` needed).
+
+Install on a Debian/Ubuntu dev box (these are **not** required in the sandbox,
+where the toolchain is pre-provisioned):
+
+```bash
+sudo apt-get update
+sudo apt-get install -y cmake ninja-build build-essential python3
+```
+
+### Android (target) — not executed in the sandbox; build is configured
+
+| Tool                          | Pinned version (see `platform/android/build.gradle`) |
+|------------------------------|------------------------------------------------------|
+| Android Gradle Plugin (AGP)  | 8.5.2                                               |
+| Gradle                       | 8.9 (wrapper-provided)                              |
+| Android NDK                  | r27 (side-by-side; `ndkVersion`)                   | 
+| `minSdk`                     | 24 (Android 7.0)                                    |
+| `targetSdk`                  | 34                                                   |
+| CMake (Android)              | 3.22.1 (SDK-side)                                   |
+
+ABIs: `arm64-v8a` (required), `x86_64` (optional, for emulators).
+
+## 2. Host build & tests
+
+```bash
+git clone <this repo> myoxmyox && cd myoxmyox
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+```
+
+This builds:
+
+- `libmyx_package` — `.myxm` parser/validator + builder (C).
+- `libmyx_character` — character model, skin editor logic, hats, persistence (C++).
+- `libmyx_runtime` — lifecycle, fixed-timestep loop, save storage, crash handler (C++).
+- `libmyx_renderer` + `libmyxmini3` — mini3 wrapper (software backend), compiled
+  from the vendored mini3 sources (its own CMakeLists/Makefile reference
+  example/test files that are intentionally not vendored, so Myoxmyox builds the
+  needed sources itself).
+- `hello_character` (example game `.so`).
+- `host_launcher` — the desktop harness driver (install → launch → play → quit).
+
+### Run the end-to-end demo
+
+```bash
+# 1. pack the example game for the host ABI (x86_64)
+python3 tools/myxm-pack --game examples/hello_character \
+        --out build/hello_character.myxm
+
+# 2. run the host launcher: validate, extract, launch in a supervised child
+#    process, drive 120 fixed-timestep frames (2 s at 60 Hz), write a PNG
+./build/host_launcher --run build/hello_character.myxm \
+        --frames 120 --out build/shot.png
+
+# 3. inspect / verify a package (prints every field + integrity result)
+python3 tools/myxm-inspect build/hello_character.myxm
+```
+
+`host_launcher --run` validates the package, extracts the host-ABI binary,
+`fork()`s a child process, `dlopen`s the game there, runs the game loop
+(fixed-timestep update + render) against the active character, and writes a PNG
+screenshot from the child. It prints a structured result; exit code 0 on
+success, 5 if the game crashed (the harness itself survives — ADR 0003).
+`--save-root D` and `--char-dir D` override the default `/tmp/myox_saves` /
+`/tmp/myox_chars` locations.
+
+## 3. Android build (configured; run on a machine with the Android SDK/NDK)
+
+```bash
+cd platform/android
+gradle wrapper --gradle-version 8.9   # one-time (wrapper JAR is not committed)
+./gradlew assembleDebug               # builds the launcher app + native core
+```
+
+The Android app is a **skeleton**: Gradle + NDK config, a JNI bridge that
+reuses `libmyx_package` and `libmyx_runtime`, and activities that mirror the
+host Install → Launch → Play → Quit flow (each game in its own process,
+ADR 0003). It is **not compiled in this sandbox** because the Android SDK/NDK
+and an emulator are unavailable here; the CI android job compiles it on
+GitHub-hosted runners. Importing a `.myxm` uses the same `libmyx_package`
+parser as the host.
+
+## 4. Audio (V0.1 = silent)
+
+The Game API declares `myx_audio_*` but V0.1 ships a no-op backend (ADR 0004).
+To enable real audio, vendor **miniaudio** (single-header) and implement
+`runtime/audio/miniaudio_backend.c` selected by `MYX_AUDIO_MINIAUDIO`. This is
+documented as the next step, not wired in V0.1.
+
+## 5. CI
+
+`.github/workflows/ci.yml`:
+
+1. **host** job (ubuntu-latest): install `cmake`, build, run `ctest`. Also runs
+   `myxm-pack` + `host_launcher` as a full end-to-end check.
+2. **android** job: set up JDK + Android SDK/NDK, `./gradlew assembleDebug`.
+
+See the Final Report for what ran where.

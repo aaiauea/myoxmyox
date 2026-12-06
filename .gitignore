@@ -1,0 +1,10 @@
+skills/
+node_modules/
+upload/
+build*/
+*.o
+*.a
+*.so
+out/
+.gradle/
+local.properties

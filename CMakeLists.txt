@@ -1,0 +1,133 @@
+# SPDX-License-Identifier: GPL-3.0-only
+#
+# Myoxmyox V0.1 — top-level build.
+#
+# Host build (Linux) produces the libraries, the example game module, the
+# host_launcher harness and the test suite:
+#
+#   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+#   cmake --build build -j
+#   ctest --test-dir build --output-on-failure
+#
+# The Android app has its own Gradle/NDK build under platform/android (see
+# docs/building.md for its verification status).
+#
+# Note on mini3: third_party/mini3 is vendored READ-ONLY. Its own CMakeLists /
+# Makefile reference example and test files that are deliberately not vendored,
+# so we compile the mini3 sources we need into the 'myxmini3' wrapper target
+# instead of add_subdirectory()-ing the upstream build. We never modify mini3.
+
+cmake_minimum_required(VERSION 3.20)
+project(myoxmyox VERSION 0.1.0 LANGUAGES C CXX
+        DESCRIPTION "Myoxmyox V0.1 - blocky-character game platform")
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+add_compile_options(-Wall -Wextra)
+
+# ---------------------------------------------------------------- options
+option(MYX_BUILD_TESTS "Build the test suite" ON)
+option(MYX_WARNINGS_AS_ERRORS "Treat warnings as errors" OFF)
+if(MYX_WARNINGS_AS_ERRORS)
+  add_compile_options(-Werror)
+endif()
+
+# ---------------------------------------------------------------- mini3 (vendored, read-only)
+# mini3 core + the software (CPU) reference backend. Compiled here because the
+# upstream build files reference files that are not vendored (see header note).
+add_library(myxmini3 STATIC
+  third_party/mini3/src/m3_math.c
+  third_party/mini3/src/m3_scene.c
+  third_party/mini3/src/m3_geometry.c
+  third_party/mini3/src/m3_texture.c
+  third_party/mini3/src/m3_material.c
+  third_party/mini3/src/m3_light.c
+  third_party/mini3/src/m3_camera.c
+  third_party/mini3/src/m3_renderer.c
+  third_party/mini3/src/m3_frame.c
+  third_party/mini3/backends/software/m3_software.c
+)
+# -Wconversion etc. are upstream's business; keep vendored code warning-quiet.
+target_compile_options(myxmini3 PRIVATE -w)
+target_include_directories(myxmini3 PUBLIC
+  ${CMAKE_SOURCE_DIR}/third_party/mini3/include
+  # consumers of the software backend include "backends/software/m3_software.h"
+  ${CMAKE_SOURCE_DIR}/third_party/mini3
+)
+target_link_libraries(myxmini3 PUBLIC m)
+# Vendored third-party code: no -Werror even when MYX_WARNINGS_AS_ERRORS is on.
+set_target_properties(myxmini3 PROPERTIES COMPILE_OPTIONS "")
+
+# ---------------------------------------------------------------- .myxm package (C)
+add_library(myx_package STATIC
+  package/myx_package.c
+  package/myx_package_write.c
+  package/sha256.c
+)
+target_include_directories(myx_package PUBLIC ${CMAKE_SOURCE_DIR}/package)
+
+# ---------------------------------------------------------------- character (C++)
+add_library(myx_character STATIC
+  character/myx_character.cpp
+  character/myx_character_store.cpp
+)
+target_include_directories(myx_character PUBLIC ${CMAKE_SOURCE_DIR}/character)
+
+# ---------------------------------------------------------------- renderer wrapper (C++)
+add_library(myx_renderer STATIC
+  renderer/myx_renderer.cpp
+)
+target_include_directories(myx_renderer PUBLIC
+  ${CMAKE_SOURCE_DIR}/renderer
+  ${CMAKE_SOURCE_DIR}/third_party/stb
+)
+target_link_libraries(myx_renderer PUBLIC myxmini3)
+
+# ---------------------------------------------------------------- runtime (C++)
+add_library(myx_runtime STATIC
+  runtime/myx_runtime.cpp
+)
+# myx_runtime.h includes myx_game_api.h, so the game_api dir is PUBLIC here.
+target_include_directories(myx_runtime PUBLIC
+  ${CMAKE_SOURCE_DIR}/runtime
+  ${CMAKE_SOURCE_DIR}/game_api
+)
+target_link_libraries(myx_runtime PUBLIC myx_character myx_renderer myx_package)
+
+# ---------------------------------------------------------------- example game
+add_library(hello_character MODULE examples/hello_character/hello_character.c)
+set_target_properties(hello_character PROPERTIES
+  PREFIX "lib"                 # libhello_character.so on Linux
+  C_STANDARD 11
+)
+target_include_directories(hello_character PRIVATE ${CMAKE_SOURCE_DIR}/game_api)
+
+# ---------------------------------------------------------------- host launcher
+add_executable(host_launcher launcher/host_launcher.cpp)
+target_include_directories(host_launcher PRIVATE
+  ${CMAKE_SOURCE_DIR}/launcher
+  ${CMAKE_SOURCE_DIR}/game_api
+)
+target_link_libraries(host_launcher PRIVATE
+  myx_runtime myx_character myx_package ${CMAKE_DL_LIBS}
+)
+
+# ---------------------------------------------------------------- tests
+if(MYX_BUILD_TESTS)
+  enable_testing()
+  add_subdirectory(tests)
+endif()
+
+# ---------------------------------------------------------------- install (host convenience)
+install(TARGETS host_launcher hello_character
+        RUNTIME DESTINATION bin
+        LIBRARY DESTINATION lib)
