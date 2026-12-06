@@ -125,9 +125,12 @@ documented as the next step, not wired in V0.1.
 1. **host** job (ubuntu-latest): install `cmake`, build, run `ctest`. Also runs
    `myxm-pack` + `host_launcher` as a full end-to-end check.
 2. **android** job: set up JDK + Android SDK/NDK, `./gradlew assembleDebug`,
-   then `tools/verify-apk-classes.sh` — fails CI if the APK's `classes*.dex`
-   lacks `MainActivity`, `GameActivity` or `MyxNative` (audit B1 regression
-   guard). The `android-release` workflow runs the same assertion before
-   publishing an APK.
+   then `tools/verify-apk-classes.sh` with `VERIFY_APK_REQUIRE_DEXDUMP=1` —
+   requires successful `dexdump` inspection of every DEX and fails CI if the
+   APK lacks `MainActivity`, `GameActivity` or `MyxNative` (audit B1 guard).
+   The `android-release` workflow runs the same strict assertion before
+   publishing an APK. Local runs may omit the flag for a best-effort
+   string-table fallback, which is not authoritative because it can also
+   match referenced descriptors.
 
 See the Final Report for what ran where.
