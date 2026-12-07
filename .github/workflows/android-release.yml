@@ -4,7 +4,6 @@ name: Android APK release
 on:
   release:
     types: [published]
-  workflow_dispatch:
 
 permissions:
   contents: write
@@ -13,36 +12,29 @@ jobs:
   build-and-publish:
     runs-on: ubuntu-latest
     steps:
-      - name: Check out release source
+      - name: Check out release tag
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'release' && github.event.release.tag_name || github.sha }}
-
-      - name: Move stable tag to selected commit
-        if: github.event_name == 'workflow_dispatch'
-        run: |
-          git tag --force stable "$GITHUB_SHA"
-          git push --force origin refs/tags/stable
+          ref: ${{ github.event.release.tag_name }}
 
       - name: Resolve Android version and release title
         id: release_meta
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || 'stable' }}
-          RELEASE_NAME: ${{ github.event_name == 'release' && github.event.release.name || 'Myoxmyox Stable' }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_NAME: ${{ github.event.release.name }}
         run: |
-          if [ "$EVENT_NAME" = "release" ] && [ "$RELEASE_TAG" != "stable" ]; then
-            echo "::error::Publish Android builds using the rolling 'stable' tag, not version-number tags."
-            exit 1
-          fi
-
-          VERSION="$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' platform/android/app/build.gradle.kts | head -n 1)"
+          VERSION="$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\\1/p' platform/android/app/build.gradle.kts | head -n 1)"
           if [ -z "$VERSION" ]; then
             echo "::error::Could not read versionName from app/build.gradle.kts"
             exit 1
           fi
 
-          RELEASE_TITLE="${RELEASE_NAME//\{version\}/$VERSION}"
+          if [ -z "$RELEASE_NAME" ]; then
+            RELEASE_TITLE="Version $VERSION"
+          else
+            RELEASE_TITLE="${RELEASE_NAME//\{version\}/$VERSION}"
+          fi
+
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "title=$RELEASE_TITLE" >> "$GITHUB_OUTPUT"
           echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
@@ -113,15 +105,11 @@ jobs:
           cd dist
           sha256sum *.apk > SHA256SUMS
 
-      - name: Create or update rolling stable release
+      - name: Update release title and attach APK
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.release_meta.outputs.tag }}
           RELEASE_TITLE: ${{ steps.release_meta.outputs.title }}
         run: |
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release edit "$RELEASE_TAG" --title "$RELEASE_TITLE"
-          else
-            gh release create "$RELEASE_TAG" --title "$RELEASE_TITLE" --notes "Rolling stable release. The APK filename contains the app version."
-          fi
+          gh release edit "$RELEASE_TAG" --title "$RELEASE_TITLE"
           gh release upload "$RELEASE_TAG" dist/*.apk dist/SHA256SUMS --clobber
