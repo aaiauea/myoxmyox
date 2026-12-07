@@ -36,7 +36,7 @@ jobs:
           fi
 
           if [ -z "$RELEASE_NAME" ]; then
-            RELEASE_TITLE="Version $VERSION"
+            RELEASE_TITLE=""
           else
             RELEASE_TITLE="${RELEASE_NAME//\{version\}/$VERSION}"
           fi
@@ -44,7 +44,11 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "title=$RELEASE_TITLE" >> "$GITHUB_OUTPUT"
           echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
-          echo "Release title: $RELEASE_TITLE"
+          if [ -n "$RELEASE_TITLE" ]; then
+            echo "Release title: $RELEASE_TITLE"
+          else
+            echo "Keeping the existing release title."
+          fi
           echo "Android version: $VERSION"
 
       - name: Set up JDK 17
@@ -117,5 +121,7 @@ jobs:
           RELEASE_TAG: ${{ steps.release_meta.outputs.tag }}
           RELEASE_TITLE: ${{ steps.release_meta.outputs.title }}
         run: |
-          gh release edit "$RELEASE_TAG" --title "$RELEASE_TITLE"
+          if [ -n "$RELEASE_TITLE" ]; then
+            gh release edit "$RELEASE_TAG" --title "$RELEASE_TITLE"
+          fi
           gh release upload "$RELEASE_TAG" dist/*.apk dist/SHA256SUMS --clobber
