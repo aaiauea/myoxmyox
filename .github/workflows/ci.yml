@@ -79,7 +79,7 @@ jobs:
       - name: Verify application classes are defined in DEX
         working-directory: platform/android
         env:
-          VERIFY_APK_REQUIRE_DEX DUMP: '1'
+          VERIFY_APK_REQUIRE_DEXDUMP: '1'
         run: bash tools/verify-apk-classes.sh
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
