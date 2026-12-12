@@ -59,6 +59,8 @@ jobs:
           cache: gradle
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: ''
       - name: Install Android SDK components
         run: |
           yes | sdkmanager --licenses >/dev/null
