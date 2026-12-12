@@ -35,6 +35,13 @@ jobs:
           python3 tools/myxm-pack --game examples/hello_character --out build/hello_character.myxm
           ./build/host_launcher --run build/hello_character.myxm --frames 120 --out build/shot.png --save-root build/saves --char-dir build/chars
           python3 tools/myxm-inspect build/hello_character.myxm
+      - name: Upload example MYXM package
+        uses: actions/upload-artifact@v4
+        with:
+          name: myoxmyox-example-game
+          path: build/hello_character.myxm
+          if-no-files-found: error
+          retention-days: 14
       - name: Upload smoke-test screenshot
         uses: actions/upload-artifact@v4
         with:
@@ -72,7 +79,7 @@ jobs:
       - name: Verify application classes are defined in DEX
         working-directory: platform/android
         env:
-          VERIFY_APK_REQUIRE_DEXDUMP: '1'
+          VERIFY_APK_REQUIRE_DEX DUMP: '1'
         run: bash tools/verify-apk-classes.sh
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
