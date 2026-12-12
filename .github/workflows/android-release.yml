@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-name: Android APK release
+name: Android APK Release
 
 on:
   release:
@@ -7,119 +7,93 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Existing release tag to build and attach the APK to"
+        description: Existing GitHub Release tag to build and attach the APK to
         required: true
         type: string
 
 permissions:
   contents: write
 
+concurrency:
+  group: android-release-${{ github.event.release.tag_name || inputs.release_tag }}
+  cancel-in-progress: false
+
 jobs:
-  build-and-publish:
+  build-and-attach:
+    name: Build and attach APK
     runs-on: ubuntu-latest
     steps:
-      - name: Check out release tag
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.release.tag_name || inputs.release_tag }}
-
-      - name: Resolve Android version
-        id: release_meta
+      - name: Resolve release tag
+        id: release
         env:
-          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
         run: |
-          VERSION="$(grep -m1 -oE 'versionName[[:space:]]*=[[:space:]]*"[^"]+"' platform/android/app/build.gradle.kts | cut -d '"' -f2)"
-          if [ -z "$VERSION" ]; then
-            echo "::error::Could not read versionName from app/build.gradle.kts"
+          set -euo pipefail
+          TAG="${EVENT_TAG:-${INPUT_TAG}}"
+          if [ -z "$TAG" ]; then
+            echo "::error::No release tag was supplied"
             exit 1
           fi
-
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
-          echo "Android version: $VERSION"
-          echo "Release tag: $RELEASE_TAG"
-
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+      - name: Check out release source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.release.outputs.tag }}
+      - name: Read Android version
+        id: version
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' platform/android/app/build.gradle.kts | head -n 1)"
+          if [ -z "$VERSION" ]; then
+            echo "::error::Could not read versionName from platform/android/app/build.gradle.kts"
+            exit 1
+          fi
+          echo "value=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Building Myoxmyox $VERSION from tag ${{ steps.release.outputs.tag }}"
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
-
-      - name: Verify preinstalled Android SDK
+          java-version: '17'
+          cache: gradle
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: ''
+      - name: Install Android SDK components
         run: |
-          echo "ANDROID_HOME=${ANDROID_HOME}"
-          echo "ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT}"
-          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
-          if [ -z "$SDK_ROOT" ]; then
-            echo "::error::ANDROID_HOME and ANDROID_SDK_ROOT are both unset"
-            exit 1
-          fi
-          if [ ! -d "$SDK_ROOT" ]; then
-            echo "::error::Android SDK directory not found: $SDK_ROOT"
-            exit 1
-          fi
-          ls "$SDK_ROOT"
-          if command -v sdkmanager >/dev/null 2>&1; then
-            sdkmanager --version
-          elif [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
-            "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --version
-          else
-            echo "::error::sdkmanager not found in PATH or $SDK_ROOT/cmdline-tools/latest/bin"
-            exit 1
-          fi
-
-      - name: Set up Gradle 8.9
+          yes | sdkmanager --licenses >/dev/null
+          sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;27.0.12077973" "cmake;3.22.1"
+      - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: "8.9"
-
-      - name: Install Android SDK packages
-        run: |
-          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
-          if command -v sdkmanager >/dev/null 2>&1; then
-            SDKMANAGER=sdkmanager
-          else
-            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
-          fi
-          yes | "$SDKMANAGER" --licenses >/dev/null || true
-          "$SDKMANAGER" "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;27.0.12077973" "cmake;3.22.1"
-
-      - name: Build installable debug APK
+          gradle-version: '8.9'
+      - name: Build debug APK
         working-directory: platform/android
         run: gradle --no-daemon --stacktrace assembleDebug
-
-      - name: Assert application classes are in the APK DEX (audit B1 guard)
+      - name: Verify application classes are defined in DEX
         working-directory: platform/android
         env:
-          VERIFY_APK_REQUIRE_DEXDUMP: "1"
+          VERIFY_APK_REQUIRE_DEXDUMP: '1'
         run: bash tools/verify-apk-classes.sh
-
-      - name: Prepare release files
+      - name: Prepare APK and checksum
         env:
-          VERSION: ${{ steps.release_meta.outputs.version }}
+          VERSION: ${{ steps.version.outputs.value }}
         run: |
+          set -euo pipefail
           mkdir -p dist
           cp platform/android/app/build/outputs/apk/debug/app-debug.apk "dist/myoxmyox-${VERSION}-debug.apk"
           cd dist
-          sha256sum *.apk > SHA256SUMS
-
-      - name: Attach APK to release
+          sha256sum "myoxmyox-${VERSION}-debug.apk" > SHA256SUMS
+      - name: Attach files to existing GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ steps.release_meta.outputs.tag }}
-          VERSION: ${{ steps.release_meta.outputs.version }}
+          TAG: ${{ steps.release.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.value }}
         run: |
           set -euo pipefail
-
           APK="dist/myoxmyox-${VERSION}-debug.apk"
-
-          echo "Release tag: $RELEASE_TAG"
-          echo "Expected APK: $APK"
-          ls -lah dist/
-
-          if [ ! -f "$APK" ]; then
-            echo "::error::APK not found: $APK"
-            exit 1
-          fi
-
-          gh release upload "$RELEASE_TAG" "$APK" dist/SHA256SUMS --clobber
+          test -s "$APK"
+          test -s dist/SHA256SUMS
+          gh release upload "$TAG" "$APK" dist/SHA256SUMS --clobber
