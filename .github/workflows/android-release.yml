@@ -23,11 +23,10 @@ jobs:
         with:
           ref: ${{ github.event.release.tag_name || inputs.release_tag }}
 
-      - name: Resolve Android version and release title
+      - name: Resolve Android version
         id: release_meta
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
-          RELEASE_NAME: ${{ github.event.release.name }}
         run: |
           VERSION="$(grep -m1 -oE 'versionName[[:space:]]*=[[:space:]]*"[^"]+"' platform/android/app/build.gradle.kts | cut -d '"' -f2)"
           if [ -z "$VERSION" ]; then
@@ -35,21 +34,10 @@ jobs:
             exit 1
           fi
 
-          if [ -z "$RELEASE_NAME" ]; then
-            RELEASE_TITLE=""
-          else
-            RELEASE_TITLE="${RELEASE_NAME//\{version\}/$VERSION}"
-          fi
-
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "title=$RELEASE_TITLE" >> "$GITHUB_OUTPUT"
           echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
-          if [ -n "$RELEASE_TITLE" ]; then
-            echo "Release title: $RELEASE_TITLE"
-          else
-            echo "Keeping the existing release title."
-          fi
           echo "Android version: $VERSION"
+          echo "Release tag: $RELEASE_TAG"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -115,13 +103,23 @@ jobs:
           cd dist
           sha256sum *.apk > SHA256SUMS
 
-      - name: Update release title and attach APK
+      - name: Attach APK to release
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.release_meta.outputs.tag }}
-          RELEASE_TITLE: ${{ steps.release_meta.outputs.title }}
+          VERSION: ${{ steps.release_meta.outputs.version }}
         run: |
-          if [ -n "$RELEASE_TITLE" ]; then
-            gh release edit "$RELEASE_TAG" --title "$RELEASE_TITLE"
+          set -euo pipefail
+
+          APK="dist/myoxmyox-${VERSION}-debug.apk"
+
+          echo "Release tag: $RELEASE_TAG"
+          echo "Expected APK: $APK"
+          ls -lah dist/
+
+          if [ ! -f "$APK" ]; then
+            echo "::error::APK not found: $APK"
+            exit 1
           fi
-          gh release upload "$RELEASE_TAG" dist/*.apk dist/SHA256SUMS --clobber
+
+          gh release upload "$RELEASE_TAG" "$APK" dist/SHA256SUMS --clobber
