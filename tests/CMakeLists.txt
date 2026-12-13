@@ -68,3 +68,7 @@ add_test(NAME mini3_software COMMAND test_mini3)
 add_executable(test_2d test_2d.c)
 target_link_libraries(test_2d PRIVATE myx_2d)
 add_test(NAME renderer_2d COMMAND test_2d)
+
+add_executable(test_clip_boundary test_clip_boundary.c)
+target_link_libraries(test_clip_boundary PRIVATE myxmini3)
+add_test(NAME clip_boundary COMMAND test_clip_boundary)

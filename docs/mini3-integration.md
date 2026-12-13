@@ -6,8 +6,8 @@ a direct read of mini3's public headers
 (`third_party/mini3/include/mini3/*.h`) and a successful headless render of a lit
 cube through the `software` backend.
 
-mini3 is vendored read-only under `third_party/mini3` (see `THIRD_PARTY_NOTICES`).
-Myoxmyox **wraps** it and never modifies it.
+mini3 is vendored under `third_party/mini3` (see `THIRD_PARTY_NOTICES`).
+The only downstream patch is the software clip boundary fix described below.
 
 The vendored subset previously matched `d243ad89a53883d97dce29bb21f6987715e768cb`.
 The current pin is `ea8313398cec57a0414a6474d05d62635e90e80a` (still 0.1.0).
@@ -16,12 +16,31 @@ interpolation. The only changed production file is `backends/software/m3_softwar
 `tests/test.h` and `tests/test_software_render.c` are copied verbatim too;
 `ctest -R mini3_software` runs the upstream regressions against `myxmini3`.
 Both builds compile committed sources without fetching a moving branch.
-To verify the snapshot against a local upstream clone from the repo root:
+### Local software clip boundary patch
+
+A partial clipping pass can produce `w = 0` with nonzero coordinates. Dropping
+it too early changes what later planes intersect. For a screen-linear color C,
+the homogeneous numerator is `(1-t) wA CA + t wB CB`. At a zero-w intersection
+we retain that numerator (not a projected color) for subsequent cuts. Ordinary
+edges keep their original projected fraction; UVs still use homogeneous `t`.
+Only **after** all six planes do we know `|x|, |y|, |z| <= w`: the only
+zero-w point remaining is the origin. Adding it to a convex combination of
+other points merely scales the homogeneous vector, so removing it before fan
+triangulation loses no projected area. No epsilon plane is needed. Run
+`ctest -R clip_boundary` for downstream cases.
+
+To compare the local patch and verify all other files against a local upstream
+clone from the repo root:
 
 ```sh
 rev=ea8313398cec57a0414a6474d05d62635e90e80a
 for file in $(git ls-files third_party/mini3); do
-    git -C ../mini3 show "$rev:${file#third_party/mini3/}" | cmp - "$file" || exit 1
+    path=${file#third_party/mini3/}
+    if [ "$path" = backends/software/m3_software.c ]; then
+        git -C ../mini3 show "$rev:$path" | diff -u - "$file"
+    else
+        git -C ../mini3 show "$rev:$path" | cmp - "$file" || exit 1
+    fi
 done
 ```
 

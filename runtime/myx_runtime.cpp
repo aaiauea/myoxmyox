@@ -4,8 +4,7 @@
 #include "myx_character.h"
 #include "myx_character_store.h"
 
-/* mini3 public API - plain C headers; extern "C" prevents C++ name mangling
- * (mini3 itself is never modified). */
+/* mini3 public API - plain C headers; extern "C" prevents C++ name mangling. */
 #ifdef __cplusplus
 extern "C" {
 #endif

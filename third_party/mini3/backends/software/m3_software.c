@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <float.h>
 #include <stdio.h>
 
 #define M3_MAX_VERTICES 65536
@@ -153,7 +154,7 @@ static void sw_clip_transform(m3_mat4 composite, m3_vec3 local, float out[4]) {
 
 typedef struct {
     float clip[4];
-    float color[3];
+    double color[3]; /* straight RGB, or its homogeneous numerator at w == 0 */
     float uv[2];
 } sw_vertex;
 
@@ -171,9 +172,9 @@ static int sw_same_vertex(const sw_vertex* a, const sw_vertex* b) {
     return 1;
 }
 
-/* Clip position and perspective-correct UVs use the homogeneous edge
-   parameter t. Gouraud color is intentionally screen-linear in the rasterizer,
-   so convert t to the projected edge fraction before interpolating it. */
+/* Screen-linear C(t) = ((1-t) wA CA + t wB CB) / w(t). At a temporary
+   w == 0 intersection keep the numerator instead of dividing. It can be
+   nonzero and must participate in subsequent clipping passes. */
 static int sw_interpolate_vertex(const sw_vertex* a, const sw_vertex* b, double clip_t,
                                  sw_vertex* out) {
     if (clip_t <= 0.0) {
@@ -187,14 +188,33 @@ static int sw_interpolate_vertex(const sw_vertex* a, const sw_vertex* b, double 
     for (int i = 0; i < 4; i++)
         out->clip[i] = (float)((1.0 - clip_t) * (double)a->clip[i] + clip_t * (double)b->clip[i]);
 
-    /* For clip point (1-t)A+tB, screen fraction from A to B is
-       s=t*wB/w(t). Using t for colors would disagree with the rasterizer's
-       affine screen-space Gouraud interpolation whenever endpoint w differs. */
-    if (out->clip[3] == 0.0f) return 0;
-    double screen_t = clip_t * (double)b->clip[3] / (double)out->clip[3];
-    if (!isfinite(screen_t)) return 0;
-    for (int i = 0; i < 3; i++)
-        out->color[i] = (float)((1.0 - screen_t) * (double)a->color[i] + screen_t * (double)b->color[i]);
+    double wa = a->clip[3], wb = b->clip[3], w = out->clip[3];
+    if (w == 0.0) {
+        for (int i = 0; i < 3; i++) {
+            double na = wa == 0.0 ? a->color[i] : wa * a->color[i];
+            double nb = wb == 0.0 ? b->color[i] : wb * b->color[i];
+            out->color[i] = (1.0 - clip_t) * na + clip_t * nb;
+        }
+    } else {
+        /* Retain the existing projected fraction and float rounding for
+           ordinary edges. A zero-w endpoint already stores its numerator. */
+        double fa, fb;
+        if (wa == 0.0) {
+            fa = (1.0 - clip_t) / w;
+            fb = 1.0;
+        } else if (wb == 0.0) {
+            fa = 1.0;
+            fb = clip_t / w;
+        } else {
+            fb = clip_t * wb / w;
+            fa = 1.0 - fb;
+        }
+        for (int i = 0; i < 3; i++) {
+            double color = fa * a->color[i] + fb * b->color[i];
+            if (!isfinite(color) || fabs(color) > FLT_MAX) return 0;
+            out->color[i] = (float)color;
+        }
+    }
     for (int i = 0; i < 2; i++)
         out->uv[i] = (float)((1.0 - clip_t) * (double)a->uv[i] + clip_t * (double)b->uv[i]);
     return sw_vertex_is_finite(out);
@@ -248,9 +268,7 @@ static int sw_clip_append(sw_vertex polygon[SW_CLIP_MAX_VERTICES], size_t* count
     return 1;
 }
 
-/* One Sutherland-Hodgman pass. Positions and UVs use the homogeneous edge
-   parameter; Gouraud colors are converted to the projected edge parameter by
-   sw_interpolate_vertex to preserve the renderer's screen-linear convention. */
+/* One Sutherland-Hodgman pass, including points on the plane. */
 static size_t sw_clip_polygon_plane(const sw_vertex* input, size_t input_count,
                                     sw_vertex output[SW_CLIP_MAX_VERTICES],
                                     sw_clip_plane plane) {
@@ -290,24 +308,45 @@ static size_t sw_clip_polygon_plane(const sw_vertex* input, size_t input_count,
     return output_count;
 }
 
+/* After all six planes, |x|, |y|, |z| <= w. A vertex with w == 0
+   can only be the origin: it contributes no projected extent. Remove it
+   before choosing the fan anchor, never during intermediate passes. */
+static size_t sw_finish_polygon(sw_vertex* polygon, size_t count) {
+    size_t kept = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (polygon[i].clip[3] > 0.0f) polygon[kept++] = polygon[i];
+    }
+    return kept;
+}
+
 static size_t sw_clip_triangle(const sw_vertex triangle[3],
                                sw_vertex polygon[SW_CLIP_MAX_VERTICES]) {
     sw_vertex scratch[SW_CLIP_MAX_VERTICES];
-    memcpy(polygon, triangle, sizeof(sw_vertex) * 3);
+    for (int i = 0; i < 3; i++) {
+        if (!sw_vertex_is_finite(&triangle[i])) return 0;
+        polygon[i] = triangle[i];
+        /* An original eye-plane vertex has finite color, hence w*C = 0. */
+        if (polygon[i].clip[3] == 0.0f)
+            memset(polygon[i].color, 0, sizeof(polygon[i].color));
+    }
     size_t count = 3;
     for (int plane = SW_CLIP_LEFT; plane <= SW_CLIP_FAR && count; plane++) {
         count = sw_clip_polygon_plane(polygon, count, scratch, (sw_clip_plane)plane);
         memcpy(polygon, scratch, sizeof(sw_vertex) * count);
     }
-    return count;
+    return sw_finish_polygon(polygon, count);
 }
 
 static void sw_rasterize_triangle(m3_software* backend, int width, int height,
                                   const m3_texture* texture, const sw_vertex triangle[3]) {
-    float inv_w[3], ndc_x[3], ndc_y[3], ndc_z[3], sx[3], sy[3];
+    double inv_w[3];
+    float ndc_x[3], ndc_y[3], ndc_z[3], sx[3], sy[3];
     for (int i = 0; i < 3; i++) {
         if (!sw_vertex_is_finite(&triangle[i]) || !(triangle[i].clip[3] > 0.0f)) return;
-        inv_w[i] = 1.0f / triangle[i].clip[3];
+        /* Keep ordinary float rounding; tiny positive w may need a wider
+           reciprocal. Do not move the clip boundary to a fixed epsilon. */
+        float w = triangle[i].clip[3];
+        inv_w[i] = w < FLT_MIN ? 1.0 / (double)w : 1.0f / w;
         if (!isfinite(inv_w[i])) return;
         ndc_x[i] = triangle[i].clip[0] * inv_w[i];
         ndc_y[i] = triangle[i].clip[1] * inv_w[i];
@@ -498,7 +537,8 @@ static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_it
             for (int k = 0; k < 3; k++) {
                 size_t color_index = (size_t)indices[k] * 3;
                 for (int c = 0; c < 3; c++)
-                    triangle[k].color[c] *= geometry->colors[color_index + (size_t)c];
+                    triangle[k].color[c] = (float)triangle[k].color[c] *
+                                           geometry->colors[color_index + (size_t)c];
             }
         }
 

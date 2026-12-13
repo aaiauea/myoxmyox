@@ -16,7 +16,7 @@ license, and its upstream location.
 
 | Component | License | Compatibility with GPL-3.0-only | Notes |
 |-----------|---------|----------------------------------|-------|
-| **mini3** (`aaiauea/mini3`) | **MIT** (see `third_party/mini3/LICENSE`) | **Compatible.** MIT is a permissive license; combining MIT-licensed code into a GPL-3.0-only work is permitted, provided the MIT copyright + permission notice is preserved (it is, in `THIRD_PARTY_NOTICES`). | Vendored read-only. Myoxmyox **wraps** it and never modifies it (ADR 0005). GPL-3.0-only is preserved for the Myoxmyox work itself. |
+| **mini3** (`aaiauea/mini3`) | **MIT** (see `third_party/mini3/LICENSE`) | **Compatible.** MIT is a permissive license; combining MIT-licensed code into a GPL-3.0-only work is permitted, provided the MIT copyright + permission notice is preserved (it is, in `THIRD_PARTY_NOTICES`). | Vendored with a [software clipping patch](mini3-integration.md). GPL-3.0-only is preserved for the Myoxmyox work itself. |
 | **stb_image / stb_image_write** (`nothings/stb`) | **Public Domain / MIT** (dual, see `third_party/stb/*.h`) | **Compatible** (public-domain dedication). | Used for 2D texture PNG decoding and screenshot export. |
 
 ### Are games built against the Game API derivative works? (open question)

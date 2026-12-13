@@ -12,10 +12,10 @@
 # The Android app has its own Gradle/NDK build under platform/android (see
 # docs/building.md for its verification status).
 #
-# Note on mini3: third_party/mini3 is vendored READ-ONLY. Its own CMakeLists /
+# Note on mini3: third_party/mini3 is vendored (see docs/mini3-integration.md). Its own CMakeLists /
 # Makefile reference example and test files that are deliberately not vendored,
 # so we compile the mini3 sources we need into the 'myxmini3' wrapper target
-# instead of add_subdirectory()-ing the upstream build. We never modify mini3.
+# instead of add_subdirectory()-ing the upstream build.
 
 cmake_minimum_required(VERSION 3.20)
 project(myoxmyox VERSION 0.1.0 LANGUAGES C CXX
@@ -41,7 +41,7 @@ if(MYX_WARNINGS_AS_ERRORS)
   add_compile_options(-Werror)
 endif()
 
-# ---------------------------------------------------------------- mini3 (vendored, read-only)
+# ---------------------------------------------------------------- mini3 (vendored)
 # mini3 core + the software (CPU) reference backend. Compiled here because the
 # upstream build files reference files that are not vendored (see header note).
 add_library(myxmini3 STATIC

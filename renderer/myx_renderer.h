@@ -16,7 +16,7 @@
 #include <cstddef>
 
 /* mini3 headers are plain C without __cplusplus guards; wrap them so the
- * C++ compiler does not mangle the symbols. (mini3 itself is never modified.) */
+ * C++ compiler does not mangle the symbols. */
 #ifdef __cplusplus
 extern "C" {
 #endif
