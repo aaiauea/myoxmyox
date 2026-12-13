@@ -1,3 +1,6 @@
+#ifdef NDEBUG
+#undef NDEBUG // Keep test assertions active in Release/warnings-as-errors builds.
+#endif
 #include "myx_runtime.h"
 #include <cassert>
 #include <cstdint>
