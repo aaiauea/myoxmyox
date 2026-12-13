@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 package org.myoxmyox.launcher
 
 import android.app.Activity
@@ -37,8 +38,16 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     private val gamePaused = AtomicBoolean(false)
     private val destroyed = AtomicBoolean(false)
 
+    // Lifecycle/render coordination.
+    // lifecycleLock guards activityPaused/nativePauseApplied/gameLoaded and the
+    // decision to call nativePauseGame/nativeResumeGame/nativeShutdown so pause
+    // transitions are applied exactly once and loading cannot race with the
+    // Activity lifecycle. The render thread never takes this lock.
+    private val lifecycleLock = Object()
+    private val surfaceLock = Object()
     @Volatile private var gameLoaded = false
-    @Volatile private var activityPausedByLifecycle = false
+    private var activityPaused = false
+    private var nativePauseApplied = false
 
     // Floating-joystick state (read by render thread, written by UI thread).
     @Volatile private var moveFwd = 0f
@@ -46,8 +55,6 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     private var joystickPointerId = -1
     private var joystickAnchorX = 0f
     private var joystickAnchorY = 0f
-
-    private val surfaceLock = Object()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -64,23 +71,24 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         setContentView(surfaceView)
 
         // Load the game off the UI thread; start rendering once both the
-        // surface and the game are ready.
+        // surface and the game are ready. If the Activity is already paused or
+        // destroyed when loading completes, synchronize native state before any
+        // render tick can run.
         Thread({
             val err = loadGame(gamePath)
             if (err != null) {
                 runOnUiThread { if (!destroyed.get()) showError(err) }
             } else {
                 var shouldStart = false
-                synchronized(surfaceLock) {
+                synchronized(lifecycleLock) {
                     if (destroyed.get()) {
-                        try {
-                            MyxNative.nativeShutdown()
-                        } catch (_: Throwable) {
-                        }
+                        shutdownNativeLocked()
                     } else {
                         gameLoaded = true
-                        shouldStart = true
-                        surfaceLock.notifyAll()
+                        if (activityPaused && !nativePauseApplied) {
+                            applyNativePauseLocked()
+                        }
+                        shouldStart = !destroyed.get()
                     }
                 }
                 if (shouldStart) maybeStartRenderThread()
@@ -142,43 +150,95 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onResume() {
         super.onResume()
-        if (gameLoaded && activityPausedByLifecycle) {
-            MyxNative.nativeResumeGame()
-            gamePaused.set(false)
-            activityPausedByLifecycle = false
+        synchronized(lifecycleLock) {
+            activityPaused = false
+            if (gameLoaded && nativePauseApplied) {
+                applyNativeResumeLocked()
+            }
         }
     }
 
     override fun onPause() {
-        if (gameLoaded && !activityPausedByLifecycle) {
-            activityPausedByLifecycle = true
-            gamePaused.set(true)
-            MyxNative.nativePauseGame()
+        synchronized(lifecycleLock) {
+            activityPaused = true
+            if (gameLoaded && !nativePauseApplied) {
+                applyNativePauseLocked()
+            }
         }
         super.onPause()
     }
 
     override fun onDestroy() {
         destroyed.set(true)
+        // Stop the render thread before native shutdown so no tick/readFrame can
+        // race with teardown.
         stopRenderThread()
-        if (gameLoaded) {
-            try {
-                MyxNative.nativeShutdown()
-            } catch (_: Throwable) {
-                // Best-effort; process isolation limits blast radius.
+        synchronized(lifecycleLock) {
+            if (gameLoaded) {
+                shutdownNativeLocked()
             }
-            gameLoaded = false
         }
         super.onDestroy()
+    }
+
+    // Caller must hold lifecycleLock.
+    private fun applyNativePauseLocked() {
+        if (nativePauseApplied) return
+        nativePauseApplied = true
+        gamePaused.set(true)
+        try {
+            MyxNative.nativePauseGame()
+        } catch (_: Throwable) {
+            // Native pause is best-effort; the render thread is already paused.
+        }
+    }
+
+    // Caller must hold lifecycleLock.
+    private fun applyNativeResumeLocked() {
+        if (!nativePauseApplied) return
+        try {
+            MyxNative.nativeResumeGame()
+        } catch (_: Throwable) {
+            // Best-effort: still clear local pause so UI/render state stays coherent.
+        } finally {
+            nativePauseApplied = false
+            gamePaused.set(false)
+        }
+    }
+
+    // Caller must hold lifecycleLock.
+    private fun shutdownNativeLocked() {
+        try {
+            MyxNative.nativeShutdown()
+        } catch (_: Throwable) {
+            // Best-effort; process isolation limits blast radius.
+        } finally {
+            gameLoaded = false
+            nativePauseApplied = false
+            gamePaused.set(false)
+        }
     }
 
     // ---------------- Render loop ----------------
 
     private fun maybeStartRenderThread() {
         synchronized(surfaceLock) {
-            if (gameLoaded && surfaceReady.get() && renderThread == null && !isFinishing) {
+            val existing = renderThread
+            if (existing != null && !existing.isAlive) {
+                // Defensive cleanup if a previous thread died unexpectedly.
+                renderThread = null
+            }
+            if (gameLoaded && surfaceReady.get() && renderThread == null && !destroyed.get() && !isFinishing) {
                 running.set(true)
-                val t = Thread({ renderLoop() }, "myx-render")
+                val t = Thread({
+                    try {
+                        renderLoop()
+                    } catch (_: InterruptedException) {
+                        // Thread interrupted during shutdown; exit cleanly.
+                    } catch (_: Throwable) {
+                        // A runtime/render failure should not leave a stale thread state.
+                    }
+                }, "myx-render")
                 renderThread = t
                 t.start()
             }
@@ -187,17 +247,25 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
 
     private fun stopRenderThread() {
         running.set(false)
-        val t: Thread?
-        synchronized(surfaceLock) {
-            t = renderThread
-            renderThread = null
-        }
-        if (t != null) {
-            t.interrupt()
+        val t = synchronized(surfaceLock) { renderThread } ?: return
+        t.interrupt()
+        var interrupted = false
+        while (true) {
             try {
-                t.join(2000)
+                t.join()
+                break
             } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
+                // Keep waiting for the render thread to exit so a replacement
+                // cannot overlap with an active tick/readFrame.
+                interrupted = true
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt()
+        }
+        synchronized(surfaceLock) {
+            if (renderThread === t) {
+                renderThread = null
             }
         }
     }

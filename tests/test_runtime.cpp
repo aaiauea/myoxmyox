@@ -17,6 +17,7 @@
 #include <unistd.h>
 #include <sys/wait.h>
 #include <cstdint>
+#include <vector>
 
 static int failures = 0;
 
@@ -248,6 +249,64 @@ static void test_lifecycle_and_loop(const char *save_root, const char *char_dir)
     CHECK(true, "runtime destroy (no crash / no leak under sanitizers)");
 }
 
+static void test_pause_resume_and_read_pixels(const char *save_root, const char *char_dir) {
+    /* Isolated runtime for pause/readback contract (used by Android lifecycle). */
+    g_ts = TestState{};
+    const myx_game_entry *e = make_test_entry();
+
+    myx_runtime *rt = myx_runtime_create(save_root, char_dir);
+    CHECK(rt != nullptr, "pause/readback: runtime create");
+    CHECK(myx_runtime_width(rt) == 320, "pause/readback: width is 320");
+    CHECK(myx_runtime_height(rt) == 320, "pause/readback: height is 320");
+    CHECK(myx_runtime_load_active_character(rt) == 0, "pause/readback: load character");
+    myx_runtime_set_game_id(rt, e->game_id);
+    e->on_init(nullptr, myx_runtime_api(rt));
+
+    /* Render one frame so the framebuffer is populated. */
+    int vis = myx_runtime_tick(rt, (myx_game_entry_info *)e, nullptr, 1.0 / 60.0);
+    CHECK(vis >= 0, "pause/readback: initial tick renders");
+    CHECK(g_ts.updates == 1, "pause/readback: one update before pause");
+
+    size_t n = (size_t)myx_runtime_width(rt) * (size_t)myx_runtime_height(rt) * 4;
+    std::vector<uint8_t> px(n, 0);
+    CHECK(myx_runtime_read_pixels(rt, px.data(), 320, 320) == 0, "pause/readback: read_pixels succeeds");
+    /* Framebuffer should contain non-zero content (scene rendered). */
+    size_t nonzero = 0;
+    for (size_t i = 0; i < n; i++) { if (px[i] != 0) { nonzero++; break; } }
+    CHECK(nonzero > 0, "pause/readback: framebuffer not empty");
+
+    /* Wrong size / bad args are rejected. */
+    CHECK(myx_runtime_read_pixels(rt, px.data(), 319, 320) == -1, "pause/readback: wrong width rejected");
+    CHECK(myx_runtime_read_pixels(rt, px.data(), 320, 319) == -1, "pause/readback: wrong height rejected");
+    CHECK(myx_runtime_read_pixels(rt, nullptr, 320, 320) == -1, "pause/readback: null buffer rejected");
+
+    /* Pause: tick becomes a no-op and does not advance updates. */
+    myx_runtime_pause(rt);
+    CHECK(myx_runtime_state(rt) == MYX_RT_PAUSED, "pause/readback: state paused");
+    int paused_vis = myx_runtime_tick(rt, (myx_game_entry_info *)e, nullptr, 1.0 / 60.0);
+    CHECK(paused_vis == 0, "pause/readback: tick while paused returns 0");
+    CHECK(g_ts.updates == 1, "pause/readback: no update while paused");
+    myx_runtime_pause(rt); /* idempotent */
+    CHECK(myx_runtime_state(rt) == MYX_RT_PAUSED, "pause/readback: double-pause still paused");
+
+    /* Framebuffer remains readable while paused (last frame preserved). */
+    std::vector<uint8_t> px2(n, 0);
+    CHECK(myx_runtime_read_pixels(rt, px2.data(), 320, 320) == 0, "pause/readback: read_pixels works while paused");
+    CHECK(px2 == px, "pause/readback: paused frame preserved");
+
+    /* Resume: ticking advances again. */
+    myx_runtime_resume(rt);
+    CHECK(myx_runtime_state(rt) == MYX_RT_RUNNING, "pause/readback: resumed to running");
+    myx_runtime_resume(rt); /* idempotent */
+    CHECK(myx_runtime_state(rt) == MYX_RT_RUNNING, "pause/readback: double-resume still running");
+    int vis2 = myx_runtime_tick(rt, (myx_game_entry_info *)e, nullptr, 1.0 / 60.0);
+    CHECK(vis2 >= 0, "pause/readback: tick after resume renders");
+    CHECK(g_ts.updates == 2, "pause/readback: update advances after resume");
+
+    e->on_shutdown(nullptr, myx_runtime_api(rt));
+    myx_runtime_destroy(rt);
+}
+
 static void test_crash_handler(const char *save_root) {
     /* The crash handler must write a report and exit non-zero when the game
      * process takes a fatal signal. Run in a forked child so this test
@@ -304,6 +363,7 @@ int main(void) {
     g_ts = TestState{};
 
     test_lifecycle_and_loop(save_root, char_dir);
+    test_pause_resume_and_read_pixels(save_root, char_dir);
     test_crash_handler(save_root);
 
     char cmd[600];
