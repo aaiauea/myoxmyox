@@ -24,6 +24,7 @@
 #include "mini3/m3_light.h"
 #include "mini3/m3_camera.h"
 #include "mini3/m3_scene.h"
+#include "mini3/m3_skybox.h"
 #include <stddef.h>
 
 typedef struct m3_draw_item {
@@ -39,6 +40,7 @@ typedef struct m3_frame {
     m3_mat4 view;
     m3_mat4 proj;
     m3_lighting lights;
+    const m3_skybox* skybox; /* borrowed; NULL preserves the legacy clear color */
 } m3_frame;
 
 /* ---- construction ---- */
@@ -49,6 +51,8 @@ int m3_frame_build(m3_frame* out, m3_scene* scene, const m3_camera* camera,
 
 /* Destroys the frame's draw storage. Does NOT touch meshes/materials. */
 void m3_frame_free(m3_frame* frame);
+/* Assign a borrowed skybox for this frame. The resource must outlive rendering. */
+void m3_frame_set_skybox(m3_frame* frame, const m3_skybox* skybox);
 
 /* ---- manual construction (for callers that do not use a scene) ---- */
 /* Appends a draw with borrowed mesh/material. Returns 0 on success. */

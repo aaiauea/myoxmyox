@@ -21,6 +21,7 @@ add_library(m3core STATIC
   src/m3_texture.c
   src/m3_material.c
   src/m3_light.c
+  src/m3_skybox.c
   src/m3_camera.c
   src/m3_renderer.c
   src/m3_frame.c
@@ -57,6 +58,7 @@ set(M3_TESTS
   test_software_render
   test_texture
   test_texture_render
+  test_lighting_skybox
 )
 
 install(TARGETS cube_native texture_native m3core m3mock m3software

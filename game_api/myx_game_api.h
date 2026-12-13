@@ -42,6 +42,7 @@ typedef struct myx_node_impl *myx_node;
 typedef struct myx_mesh_impl *myx_mesh;
 typedef struct myx_material_impl *myx_material;
 typedef struct myx_texture_impl *myx_texture;
+typedef struct myx_skybox_impl *myx_skybox;
 typedef struct myx_save      myx_save;
 
 /* Forward decl of the character (defined in character/myx_character.h). */
@@ -65,6 +66,36 @@ typedef enum {
     MYX_ACTION_JUMP,
     MYX_ACTION_BACK
 } myx_action;
+
+typedef enum { MYX_INPUT_DIRECTION_2D=0, MYX_INPUT_DIRECTION_3D, MYX_INPUT_AXIS, MYX_INPUT_BUTTON, MYX_INPUT_TRIGGER, MYX_INPUT_ACTION, MYX_INPUT_CUSTOM } myx_input_kind;
+typedef enum { MYX_INPUT_PRESSED=0, MYX_INPUT_HELD, MYX_INPUT_RELEASED, MYX_INPUT_CANCELLED, MYX_INPUT_VALUE } myx_input_phase;
+typedef enum { MYX_INPUT_PASS=0, MYX_INPUT_CONSUME=1 } myx_input_disposition;
+typedef enum { MYX_INPUT_POLICY_OPEN=0, MYX_INPUT_POLICY_RESTRICTED=1, MYX_INPUT_POLICY_NONE=2 } myx_input_policy;
+/* Event strings/custom data are borrowed and valid only during the callback.
+ * Direction components are in [-1,1], amount in [0,1], axes use [-1,1],
+ * trigger scalars use [0,1]. */
+typedef struct {
+    uint32_t struct_size;
+    int32_t kind, phase;
+    float direction[3], amount, scalar;
+    int32_t active;
+    const char *control, *custom_type, *method_id, *player_id, *device;
+    const char *remap_control; /* interceptor may set a replacement control name */
+    uint64_t sequence;
+    double timestamp_seconds;
+    const uint8_t *custom_data;
+    size_t custom_size;
+} myx_input_event;
+typedef struct {
+    float camera_position[3], camera_rotation_xyzw[4];
+    int32_t camera_valid;
+    uint64_t frame;
+    double time_seconds;
+} myx_input_context;
+typedef void (*myx_input_subscriber_fn)(const myx_input_event *event,
+                                        const myx_input_context *context, void *user);
+typedef int (*myx_input_interceptor_fn)(myx_input_event *event,
+                                        const myx_input_context *context, void *user);
 
 /* ---- the function table (see top comment for ownership rules) ---- */
 typedef struct myx_game_api myx_game_api;
@@ -136,6 +167,41 @@ struct myx_game_api {
     void (*audio_set_volume)(float v);
     /* Optional tail: check struct_size before use. NULL disables the overlay. */
     void (*set_overlay)(myx_overlay_fn draw, void *user);
+
+    /* Optional rendering tail (check struct_size). Point lights and emissive
+     * materials use Mini3's software-lighting path; skyboxes are world-owned
+     * borrowed references and are rendered behind scene geometry. */
+    void (*lighting_set_ambient)(myx_world *w, float r, float g, float b);
+    int  (*lighting_add_directional)(myx_world *w, float dx, float dy, float dz,
+                                     float r, float g, float b);
+    int  (*lighting_add_point)(myx_world *w, float x, float y, float z,
+                               float r, float g, float b, float constant_attenuation,
+                               float linear_attenuation, float quadratic_attenuation);
+    void (*material_set_emissive)(myx_material m, float r, float g, float b);
+    myx_skybox (*skybox_create_solid)(float r, float g, float b);
+    myx_skybox (*skybox_create_gradient)(float bottom_r, float bottom_g, float bottom_b,
+                                         float top_r, float top_g, float top_b);
+    void (*skybox_destroy)(myx_skybox sky);
+    void (*world_set_skybox)(myx_world *w, myx_skybox sky);
+
+    /* Optional typed input stream. Interceptors run by ascending priority,
+     * then registration order; returning CONSUME stops later hooks/subscribers.
+     * Existing subscribers see transformations from all passing interceptors. */
+    uint64_t (*input_subscribe)(myx_input_subscriber_fn callback, void *user);
+    uint64_t (*input_intercept)(int priority, myx_input_interceptor_fn callback, void *user);
+    void (*input_unsubscribe)(uint64_t token);
+    void (*input_set_policy)(myx_input_policy policy);
+    myx_input_policy (*input_get_policy)(void);
+    int (*input_register_custom_type)(const char *type_id);
+    /* Game-defined C source methods. Emit only after attach/select; custom
+     * payload types must first be registered above. */
+    int (*input_method_register)(const char *id, const char *display_name,
+                                 int developer_allowed, int player_configurable);
+    int (*input_method_attach)(const char *id, const char *player_id);
+    int (*input_method_detach)(const char *id, const char *player_id);
+    int (*input_method_remove)(const char *id);
+    int (*input_method_emit)(const char *id, const char *player_id,
+                             const myx_input_event *event);
 };
 
 /* ---- game entry point ----

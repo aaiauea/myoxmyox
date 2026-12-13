@@ -12,10 +12,9 @@
 # The Android app has its own Gradle/NDK build under platform/android (see
 # docs/building.md for its verification status).
 #
-# Note on mini3: third_party/mini3 is vendored (see docs/mini3-integration.md). Its own CMakeLists /
-# Makefile reference example and test files that are deliberately not vendored,
-# so we compile the mini3 sources we need into the 'myxmini3' wrapper target
-# instead of add_subdirectory()-ing the upstream build.
+# Note on mini3: third_party/mini3 is pinned and fully vendored (see
+# docs/mini3-integration.md). We build the engine's core/software sources into
+# myxmini3 and compile upstream regression tests selectively under tests/.
 
 cmake_minimum_required(VERSION 3.20)
 project(myoxmyox VERSION 0.1.0 LANGUAGES C CXX
@@ -51,6 +50,7 @@ add_library(myxmini3 STATIC
   third_party/mini3/src/m3_texture.c
   third_party/mini3/src/m3_material.c
   third_party/mini3/src/m3_light.c
+  third_party/mini3/src/m3_skybox.c
   third_party/mini3/src/m3_camera.c
   third_party/mini3/src/m3_renderer.c
   third_party/mini3/src/m3_frame.c
@@ -100,6 +100,7 @@ target_link_libraries(myx_renderer PUBLIC myxmini3 myx_2d)
 # ---------------------------------------------------------------- runtime (C++)
 add_library(myx_runtime STATIC
   runtime/myx_runtime.cpp
+  runtime/myx_input.cpp
 )
 # myx_runtime.h includes myx_game_api.h, so the game_api dir is PUBLIC here.
 target_include_directories(myx_runtime PUBLIC

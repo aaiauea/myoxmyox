@@ -28,6 +28,7 @@ extern "C" {
 struct m3_scene;
 struct m3_camera;
 struct m3_mesh;
+struct m3_skybox;
 
 #ifdef __cplusplus
 extern "C" {
@@ -51,6 +52,7 @@ public:
     void set_scene(m3_scene *scene) { scene_ = scene; }
     void set_camera(m3_camera *camera) { camera_ = camera; }
     void set_lighting(const m3_lighting *lighting) { lighting_ = lighting; }
+    void set_skybox(const m3_skybox *skybox) { skybox_ = skybox; }
 
     /* Render the current scene. Returns the number of non-clear pixels drawn,
      * or -1 on failure. */
@@ -89,6 +91,7 @@ private:
     m3_scene *scene_ = nullptr;
     m3_camera *camera_ = nullptr;
     const m3_lighting *lighting_ = nullptr;
+    const m3_skybox *skybox_ = nullptr;
 
     /* mini3 software backend */
     void *backend_ = nullptr;   /* m3_software* */

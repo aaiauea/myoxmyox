@@ -15,7 +15,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#include <float.h>
 #include <stdio.h>
 
 #define M3_MAX_VERTICES 65536
@@ -109,18 +108,24 @@ static void sw_geometry_destroy(sw_geometry* g) {
 /* Shading                                                             */
 /* ------------------------------------------------------------------ */
 
-/* Per-vertex / per-face lighting contribution: ambient + directional. */
-static void sw_light_rgb(const m3_lighting* lights, m3_vec3 n, float* out) {
-    float r = lights->ambient.x, g = lights->ambient.y, b = lights->ambient.z;
-    for (size_t i = 0; i < lights->directional_count && i < M3_MAX_DIRECTIONAL_LIGHTS; i++) {
-        float ndl = m3_vec3_dot(n, lights->directional[i].direction);
-        if (ndl > 0.0f) {
-            r += ndl * lights->directional[i].color.x;
-            g += ndl * lights->directional[i].color.y;
-            b += ndl * lights->directional[i].color.z;
-        }
+/* Diffuse illumination at a world-space position; loops have fixed bounded caps. */
+static void sw_light_rgb(const m3_lighting* lights, m3_vec3 n, m3_vec3 position, float* out) {
+    float r=lights->ambient.x,g=lights->ambient.y,b=lights->ambient.z;
+    size_t nd=lights->directional_count<M3_MAX_DIRECTIONAL_LIGHTS?lights->directional_count:M3_MAX_DIRECTIONAL_LIGHTS;
+    for(size_t i=0;i<nd;i++) {
+        float ndl=m3_vec3_dot(n,lights->directional[i].direction);
+        if(ndl>0){r+=ndl*lights->directional[i].color.x;g+=ndl*lights->directional[i].color.y;b+=ndl*lights->directional[i].color.z;}
     }
-    out[0] = r; out[1] = g; out[2] = b;
+    size_t np=lights->point_count<M3_MAX_POINT_LIGHTS?lights->point_count:M3_MAX_POINT_LIGHTS;
+    for(size_t i=0;i<np;i++) {
+        const m3_point_light* p=&lights->point[i]; m3_vec3 delta=m3_vec3_sub(p->position,position); float d=m3_vec3_len(delta);
+        m3_vec3 l; if(!m3_vec3_normalize(delta,&l)) continue;
+        float ndl=m3_vec3_dot(n,l); if(ndl<=0) continue;
+        float den=p->constant_attenuation+p->linear_attenuation*d+p->quadratic_attenuation*d*d;
+        if(den<=1e-20f || !isfinite(den)) continue;
+        float k=ndl/den; r+=k*p->color.x;g+=k*p->color.y;b+=k*p->color.z;
+    }
+    out[0]=r;out[1]=g;out[2]=b;
 }
 
 /* Clamp to [0,1]. */
@@ -133,13 +138,26 @@ static inline float sw_clamp01(float x) { return x < 0.0f ? 0.0f : (x > 1.0f ? 1
 static void sw_begin_frame(void* backend_ptr, const m3_frame* frame) {
     m3_software* backend = (m3_software*)backend_ptr;
     if (!backend || !backend->buffer) return;
-    (void)frame;
     int n = backend->width * backend->height;
     for (int i = 0; i < n; i++) {
-        backend->buffer[i * 3 + 0] = backend->clear_r;
-        backend->buffer[i * 3 + 1] = backend->clear_g;
-        backend->buffer[i * 3 + 2] = backend->clear_b;
-        backend->zbuffer[i] = 2.0f; /* farther than any ndc depth -> empty */
+        backend->buffer[i*3]=backend->clear_r; backend->buffer[i*3+1]=backend->clear_g;
+        backend->buffer[i*3+2]=backend->clear_b; backend->zbuffer[i]=2.0f;
+    }
+    /* Sky is a color-buffer background only: it never writes depth. */
+    if(frame && frame->skybox && backend->width>0 && backend->height>0) {
+        m3_mat4 inv_view; float px=frame->proj.m[0], py=frame->proj.m[5];
+        if(m3_mat4_inverse(frame->view,&inv_view) && isfinite(px)&&isfinite(py)&&fabsf(px)>1e-12f&&fabsf(py)>1e-12f) {
+            for(int y=0;y<backend->height;y++) for(int x=0;x<backend->width;x++) {
+                float nx=2.0f*((float)x+0.5f)/(float)backend->width-1.0f;
+                float ny=1.0f-2.0f*((float)y+0.5f)/(float)backend->height;
+                m3_vec3 ray; if(!m3_vec3_normalize(M3_VEC3(nx/px,ny/py,-1.0f),&ray)) ray=M3_VEC3(0,0,-1);
+                m3_vec3 world=m3_mat4_transform_direction(inv_view,ray); float rgb[3];
+                if(m3_skybox_sample(frame->skybox,world,rgb)) {
+                    int i=(y*backend->width+x)*3;
+                    backend->buffer[i]=sw_clamp01(rgb[0]);backend->buffer[i+1]=sw_clamp01(rgb[1]);backend->buffer[i+2]=sw_clamp01(rgb[2]);
+                }
+            }
+        }
     }
 }
 
@@ -154,7 +172,7 @@ static void sw_clip_transform(m3_mat4 composite, m3_vec3 local, float out[4]) {
 
 typedef struct {
     float clip[4];
-    double color[3]; /* straight RGB, or its homogeneous numerator at w == 0 */
+    float color[3];
     float uv[2];
 } sw_vertex;
 
@@ -172,9 +190,9 @@ static int sw_same_vertex(const sw_vertex* a, const sw_vertex* b) {
     return 1;
 }
 
-/* Screen-linear C(t) = ((1-t) wA CA + t wB CB) / w(t). At a temporary
-   w == 0 intersection keep the numerator instead of dividing. It can be
-   nonzero and must participate in subsequent clipping passes. */
+/* Clip position and perspective-correct UVs use the homogeneous edge
+   parameter t. Gouraud color is intentionally screen-linear in the rasterizer,
+   so convert t to the projected edge fraction before interpolating it. */
 static int sw_interpolate_vertex(const sw_vertex* a, const sw_vertex* b, double clip_t,
                                  sw_vertex* out) {
     if (clip_t <= 0.0) {
@@ -188,33 +206,14 @@ static int sw_interpolate_vertex(const sw_vertex* a, const sw_vertex* b, double 
     for (int i = 0; i < 4; i++)
         out->clip[i] = (float)((1.0 - clip_t) * (double)a->clip[i] + clip_t * (double)b->clip[i]);
 
-    double wa = a->clip[3], wb = b->clip[3], w = out->clip[3];
-    if (w == 0.0) {
-        for (int i = 0; i < 3; i++) {
-            double na = wa == 0.0 ? a->color[i] : wa * a->color[i];
-            double nb = wb == 0.0 ? b->color[i] : wb * b->color[i];
-            out->color[i] = (1.0 - clip_t) * na + clip_t * nb;
-        }
-    } else {
-        /* Retain the existing projected fraction and float rounding for
-           ordinary edges. A zero-w endpoint already stores its numerator. */
-        double fa, fb;
-        if (wa == 0.0) {
-            fa = (1.0 - clip_t) / w;
-            fb = 1.0;
-        } else if (wb == 0.0) {
-            fa = 1.0;
-            fb = clip_t / w;
-        } else {
-            fb = clip_t * wb / w;
-            fa = 1.0 - fb;
-        }
-        for (int i = 0; i < 3; i++) {
-            double color = fa * a->color[i] + fb * b->color[i];
-            if (!isfinite(color) || fabs(color) > FLT_MAX) return 0;
-            out->color[i] = (float)color;
-        }
-    }
+    /* For clip point (1-t)A+tB, screen fraction from A to B is
+       s=t*wB/w(t). Using t for colors would disagree with the rasterizer's
+       affine screen-space Gouraud interpolation whenever endpoint w differs. */
+    if (out->clip[3] == 0.0f) return 0;
+    double screen_t = clip_t * (double)b->clip[3] / (double)out->clip[3];
+    if (!isfinite(screen_t)) return 0;
+    for (int i = 0; i < 3; i++)
+        out->color[i] = (float)((1.0 - screen_t) * (double)a->color[i] + screen_t * (double)b->color[i]);
     for (int i = 0; i < 2; i++)
         out->uv[i] = (float)((1.0 - clip_t) * (double)a->uv[i] + clip_t * (double)b->uv[i]);
     return sw_vertex_is_finite(out);
@@ -268,7 +267,9 @@ static int sw_clip_append(sw_vertex polygon[SW_CLIP_MAX_VERTICES], size_t* count
     return 1;
 }
 
-/* One Sutherland-Hodgman pass, including points on the plane. */
+/* One Sutherland-Hodgman pass. Positions and UVs use the homogeneous edge
+   parameter; Gouraud colors are converted to the projected edge parameter by
+   sw_interpolate_vertex to preserve the renderer's screen-linear convention. */
 static size_t sw_clip_polygon_plane(const sw_vertex* input, size_t input_count,
                                     sw_vertex output[SW_CLIP_MAX_VERTICES],
                                     sw_clip_plane plane) {
@@ -308,45 +309,24 @@ static size_t sw_clip_polygon_plane(const sw_vertex* input, size_t input_count,
     return output_count;
 }
 
-/* After all six planes, |x|, |y|, |z| <= w. A vertex with w == 0
-   can only be the origin: it contributes no projected extent. Remove it
-   before choosing the fan anchor, never during intermediate passes. */
-static size_t sw_finish_polygon(sw_vertex* polygon, size_t count) {
-    size_t kept = 0;
-    for (size_t i = 0; i < count; i++) {
-        if (polygon[i].clip[3] > 0.0f) polygon[kept++] = polygon[i];
-    }
-    return kept;
-}
-
 static size_t sw_clip_triangle(const sw_vertex triangle[3],
                                sw_vertex polygon[SW_CLIP_MAX_VERTICES]) {
     sw_vertex scratch[SW_CLIP_MAX_VERTICES];
-    for (int i = 0; i < 3; i++) {
-        if (!sw_vertex_is_finite(&triangle[i])) return 0;
-        polygon[i] = triangle[i];
-        /* An original eye-plane vertex has finite color, hence w*C = 0. */
-        if (polygon[i].clip[3] == 0.0f)
-            memset(polygon[i].color, 0, sizeof(polygon[i].color));
-    }
+    memcpy(polygon, triangle, sizeof(sw_vertex) * 3);
     size_t count = 3;
     for (int plane = SW_CLIP_LEFT; plane <= SW_CLIP_FAR && count; plane++) {
         count = sw_clip_polygon_plane(polygon, count, scratch, (sw_clip_plane)plane);
         memcpy(polygon, scratch, sizeof(sw_vertex) * count);
     }
-    return sw_finish_polygon(polygon, count);
+    return count;
 }
 
 static void sw_rasterize_triangle(m3_software* backend, int width, int height,
                                   const m3_texture* texture, const sw_vertex triangle[3]) {
-    double inv_w[3];
-    float ndc_x[3], ndc_y[3], ndc_z[3], sx[3], sy[3];
+    float inv_w[3], ndc_x[3], ndc_y[3], ndc_z[3], sx[3], sy[3];
     for (int i = 0; i < 3; i++) {
         if (!sw_vertex_is_finite(&triangle[i]) || !(triangle[i].clip[3] > 0.0f)) return;
-        /* Keep ordinary float rounding; tiny positive w may need a wider
-           reciprocal. Do not move the clip boundary to a fixed epsilon. */
-        float w = triangle[i].clip[3];
-        inv_w[i] = w < FLT_MIN ? 1.0 / (double)w : 1.0f / w;
+        inv_w[i] = 1.0f / triangle[i].clip[3];
         if (!isfinite(inv_w[i])) return;
         ndc_x[i] = triangle[i].clip[0] * inv_w[i];
         ndc_y[i] = triangle[i].clip[1] * inv_w[i];
@@ -441,6 +421,7 @@ static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_it
     const m3_material* material = draw->material;
     if (!material) return;
     m3_vec3 diffuse = m3_material_diffuse(material);
+    m3_vec3 emissive = m3_material_emissive(material);
     const m3_texture* texture = geometry->uvs ? m3_material_texture(material) : NULL;
 
     /* composite = proj * view * model */
@@ -493,12 +474,16 @@ static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_it
             m3_vec3 world_normal = m3_mat4_transform_direction(normal_mat, local_normal);
             m3_vec3 n;
             if (!m3_vec3_normalize(world_normal, &n)) n = M3_VEC3(0.0f, 1.0f, 0.0f);
+            m3_vec3 centroid=M3_VEC3((local_pos[0].x+local_pos[1].x+local_pos[2].x)/3.0f,
+                                     (local_pos[0].y+local_pos[1].y+local_pos[2].y)/3.0f,
+                                     (local_pos[0].z+local_pos[1].z+local_pos[2].z)/3.0f);
+            m3_vec3 world_pos=m3_mat4_transform_point(draw->model,centroid);
             float intensity[3];
-            sw_light_rgb(&frame->lights, n, intensity);
-            for (int k = 0; k < 3; k++) {
-                triangle[k].color[0] = diffuse.x * intensity[0];
-                triangle[k].color[1] = diffuse.y * intensity[1];
-                triangle[k].color[2] = diffuse.z * intensity[2];
+            sw_light_rgb(&frame->lights,n,world_pos,intensity);
+            for(int k=0;k<3;k++) {
+                triangle[k].color[0]=diffuse.x*intensity[0]+emissive.x;
+                triangle[k].color[1]=diffuse.y*intensity[1]+emissive.y;
+                triangle[k].color[2]=diffuse.z*intensity[2]+emissive.z;
             }
         } else {
             for (int k = 0; k < 3; k++) {
@@ -517,17 +502,18 @@ static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_it
                 m3_vec3 world_normal = m3_mat4_transform_direction(normal_mat, local_normal);
                 m3_vec3 n;
                 if (!m3_vec3_normalize(world_normal, &n)) n = M3_VEC3(0.0f, 1.0f, 0.0f);
+                m3_vec3 world_pos=m3_mat4_transform_point(draw->model,geometry->positions[index]);
                 float intensity[3];
-                sw_light_rgb(&frame->lights, n, intensity);
+                sw_light_rgb(&frame->lights,n,world_pos,intensity);
                 float vertex_color[3] = {1.0f, 1.0f, 1.0f};
                 if (geometry->colors) {
                     vertex_color[0] = geometry->colors[(size_t)index * 3];
                     vertex_color[1] = geometry->colors[(size_t)index * 3 + 1];
                     vertex_color[2] = geometry->colors[(size_t)index * 3 + 2];
                 }
-                triangle[k].color[0] = diffuse.x * intensity[0] * vertex_color[0];
-                triangle[k].color[1] = diffuse.y * intensity[1] * vertex_color[1];
-                triangle[k].color[2] = diffuse.z * intensity[2] * vertex_color[2];
+                triangle[k].color[0] = diffuse.x * intensity[0] * vertex_color[0] + emissive.x;
+                triangle[k].color[1] = diffuse.y * intensity[1] * vertex_color[1] + emissive.y;
+                triangle[k].color[2] = diffuse.z * intensity[2] * vertex_color[2] + emissive.z;
             }
         }
 
@@ -537,8 +523,7 @@ static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_it
             for (int k = 0; k < 3; k++) {
                 size_t color_index = (size_t)indices[k] * 3;
                 for (int c = 0; c < 3; c++)
-                    triangle[k].color[c] = (float)triangle[k].color[c] *
-                                           geometry->colors[color_index + (size_t)c];
+                    triangle[k].color[c] *= geometry->colors[color_index + (size_t)c];
             }
         }
 
