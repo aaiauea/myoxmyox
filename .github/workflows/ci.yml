@@ -75,7 +75,16 @@ jobs:
           gradle-version: '8.9'
       - name: Build debug APK
         working-directory: platform/android
-        run: gradle --no-daemon --stacktrace assembleDebug
+        shell: bash
+        run: |
+          set +e
+          gradle --no-daemon --stacktrace assembleDebug > /tmp/android-build.log 2>&1
+          result=$?
+          cat /tmp/android-build.log
+          if [ "$result" -ne 0 ]; then
+            echo "::error title=Android build diagnostics::$(grep -E '(^e: |^> |error:|What went wrong:|Execution failed|Could not )' /tmp/android-build.log | tail -n 30 | tr '\n' ';' | sed 's/%/%25/g;s/;/ %0A/g')"
+          fi
+          exit "$result"
       - name: Verify application classes are defined in DEX
         working-directory: platform/android
         env:
