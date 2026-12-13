@@ -279,6 +279,18 @@ static void test_pause_resume_and_read_pixels(const char *save_root, const char 
     auto original = px;
     int overlays = 0;
     auto api = myx_runtime_api(rt);
+    api->set_overlay([](void *user, const myx_2d_api *ui, myx_2d *canvas, int, int) {
+        CHECK(myx_runtime_present(static_cast<myx_runtime *>(user)) == -1,
+              "recursive present rejected while drawing");
+        CHECK(ui->fill_rect(canvas, {0, 0, 10, 10}, 0xffffffff) == 0,
+              "throwing callback can queue commands");
+        throw 42; // also catch exceptions not derived from std::exception
+    }, rt);
+    CHECK(api->present() == -1, "overlay exception reported through C API");
+    CHECK(myx_runtime_read_pixels(rt, px.data(), 320, 320) == 0 && px == original,
+          "failed callback does not publish partial overlay");
+
+    // A fresh callback must be able to begin a frame on the same renderer.
     api->set_overlay([](void *user, const myx_2d_api *ui, myx_2d *canvas, int w, int h) {
         ++*static_cast<int *>(user);
         ui->fill_rect(canvas, {w * .5f, h * .5f, 1, 1}, 0xff000080);

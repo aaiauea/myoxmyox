@@ -39,7 +39,11 @@ on the next present. Keep user data alive until unregistered. The runtime calls
 the overlay synchronously **once per successful 3D render**, not per readback.
 Calling `present` manually in `on_render` would add another render that tick.
 Do not reenter presentation, throw exceptions, or begin/end/destroy the borrowed
-canvas. Cache texture IDs across callbacks, not the borrowed canvas pointer.
+canvas. Both host and Android builds enable C++ exceptions. As a safeguard,
+if the callback throws, the renderer closes the frame, returns `-1` from
+presentation and exposes only the underlying 3D frame. The next present can
+reuse the canvas. Texture changes are not rolled back. Cache texture IDs
+across callbacks, not the borrowed canvas pointer.
 
 ## Standalone rendering
 

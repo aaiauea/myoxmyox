@@ -2,7 +2,7 @@
 #include "myx_renderer.h"
 
 /* mini3 public API (plain C headers; keep extern "C" so the C++ compiler
-   does not mangle the symbols - mini3 itself is never modified). */
+   does not mangle the symbols). */
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -114,9 +114,19 @@ int MyxRenderer::render() {
         if (!composite_) composite_ = (uint8_t *)malloc(size_t(width_) * height_ * 4);
         if (!canvas_ || !read_pixels_into(composite_, width_, height_) ||
             api->begin(canvas_, composite_, width_, height_, size_t(width_) * 4)) return -1;
-        drawing_overlay_ = true;
-        overlay_(overlay_user_, api, canvas_, width_, height_);
-        drawing_overlay_ = false;
+        struct OverlayGuard {
+            bool &drawing;
+            explicit OverlayGuard(bool &flag) : drawing(flag) { drawing = true; }
+            ~OverlayGuard() { drawing = false; }
+        } guard(drawing_overlay_);
+        try {
+            overlay_(overlay_user_, api, canvas_, width_, height_);
+        } catch (...) {
+            // Close the borrowed frame without publishing its scratch pixels.
+            // Keep the canvas and its texture handles valid for the next present.
+            api->end(canvas_);
+            return -1;
+        }
         if (api->end(canvas_)) return -1;
         composed_ = true;
     }
