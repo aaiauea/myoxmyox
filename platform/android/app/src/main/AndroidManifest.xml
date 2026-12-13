@@ -24,10 +24,13 @@
         </activity>
 
         <!-- Each game runs in its own process; if it dies, Android restarts
-             or the launcher reports a crash. -->
+             or the launcher reports a crash. configChanges keeps the game session
+             alive across orientation/size changes; the SurfaceView is resized and
+             the frame is letterboxed. -->
         <activity
             android:name=".GameActivity"
             android:process=":game"
-            android:exported="false" />
+            android:exported="false"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize|uiMode" />
     </application>
 </manifest>

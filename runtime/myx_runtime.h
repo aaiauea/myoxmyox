@@ -59,6 +59,22 @@ int  myx_runtime_present(myx_runtime *rt);
 /* Write the current framebuffer to a PNG. */
 int  myx_runtime_write_screenshot(myx_runtime *rt, const char *path);
 
+/* Read the current framebuffer as RGBA8 (top-left origin) into a
+ * caller-provided buffer of at least buf_w * buf_h * 4 bytes. The buffer size
+ * must match the runtime render target (see myx_runtime_width/height).
+ * Returns 0 on success, -1 on failure. */
+int  myx_runtime_read_pixels(myx_runtime *rt, uint8_t *out_rgba, int buf_w, int buf_h);
+
+/* Render target dimensions in pixels (0 if unavailable). */
+int  myx_runtime_width(const myx_runtime *rt);
+int  myx_runtime_height(const myx_runtime *rt);
+
+/* Pause/resume the runtime state (does not call game callbacks; the caller is
+ * responsible for invoking entry->on_pause/on_resume). Ticking a paused runtime
+ * is a no-op that preserves the last rendered frame. */
+void myx_runtime_pause(myx_runtime *rt);
+void myx_runtime_resume(myx_runtime *rt);
+
 /* Diagnostics string (mini3 version, backend, capabilities). Caller frees. */
 char *myx_runtime_diagnostics(myx_runtime *rt);
 

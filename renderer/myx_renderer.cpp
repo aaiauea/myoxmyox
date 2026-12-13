@@ -106,6 +106,32 @@ int MyxRenderer::render() {
     return submitted > 0 ? vis : 0;
 }
 
+bool MyxRenderer::read_pixels_into(uint8_t *out_rgba, int buf_w, int buf_h) const {
+    if (!backend_ || !out_rgba) return false;
+    int w = 0, h = 0;
+    m3_software_viewport_size((const m3_software *)backend_, &w, &h);
+    if (w <= 0 || h <= 0) return false;
+    if (w != buf_w || h != buf_h) return false;
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            float rgb[3];
+            uint8_t *px = out_rgba + (size_t)(y * w + x) * 4;
+            if (m3_software_get_pixel((const m3_software *)backend_, x, y, rgb)) {
+                px[0] = (uint8_t)(rgb[0] * 255.0f);
+                px[1] = (uint8_t)(rgb[1] * 255.0f);
+                px[2] = (uint8_t)(rgb[2] * 255.0f);
+                px[3] = 255;
+            } else {
+                px[0] = 0;
+                px[1] = 0;
+                px[2] = 0;
+                px[3] = 255;
+            }
+        }
+    }
+    return true;
+}
+
 bool MyxRenderer::read_pixels(uint8_t **out_rgba, int *out_w, int *out_h) {
     if (!backend_) return false;
     int w = 0, h = 0;
@@ -114,21 +140,9 @@ bool MyxRenderer::read_pixels(uint8_t **out_rgba, int *out_w, int *out_h) {
     size_t n = (size_t)w * h * 4;
     uint8_t *buf = (uint8_t *)malloc(n);
     if (!buf) return false;
-    for (int y = 0; y < h; y++) {
-        for (int x = 0; x < w; x++) {
-            float rgb[3];
-            if (m3_software_get_pixel((const m3_software *)backend_, x, y, rgb)) {
-                buf[(y * w + x) * 4 + 0] = (uint8_t)(rgb[0] * 255.0f);
-                buf[(y * w + x) * 4 + 1] = (uint8_t)(rgb[1] * 255.0f);
-                buf[(y * w + x) * 4 + 2] = (uint8_t)(rgb[2] * 255.0f);
-                buf[(y * w + x) * 4 + 3] = 255;
-            } else {
-                buf[(y * w + x) * 4 + 0] = 0;
-                buf[(y * w + x) * 4 + 1] = 0;
-                buf[(y * w + x) * 4 + 2] = 0;
-                buf[(y * w + x) * 4 + 3] = 255;
-            }
-        }
+    if (!read_pixels_into(buf, w, h)) {
+        free(buf);
+        return false;
     }
     *out_rgba = buf;
     *out_w = w; *out_h = h;

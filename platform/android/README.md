@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-# Myoxmyox Android launcher (V0.1 skeleton)
+# Myoxmyox Android launcher
 
 Gradle + NDK project for the Android launcher. It reuses the repository's
 native core (`package/`, `character/`, `runtime/`, `renderer/`, vendored
@@ -9,9 +9,13 @@ mini3 software backend) through the JNI bridge in `app/src/main/jni`.
 
 - **Not compiled in the development sandbox** (no Android SDK/NDK there).
   The CI `android` job compiles it on GitHub-hosted runners.
-- **Not run on an emulator or physical device.** Rendering uses the mini3
-  software (CPU) backend — correct but slow (ADR 0005). A GLES backend is the
-  recommended next milestone.
+- **Device execution not confirmed in this sandbox** (no emulator/physical
+  device available here). The implementation is wired for real on-device play:
+  `GameActivity` renders the software framebuffer to a `SurfaceView` on a
+  continuous render thread and forwards touch input to the Game API as a
+  virtual joystick. Rendering uses the mini3 software (CPU) backend — correct
+  and GPU-free (ADR 0005). A GLES backend is a possible future optimization,
+  not a requirement.
 - Each game runs in its own process (`GameActivity`, `android:process=":game"`)
   and its library is extracted to the app-private code cache before `dlopen`
   (ADR 0001 / ADR 0003). There is no sandbox beyond the Android app sandbox
@@ -62,6 +66,26 @@ app-private games directory **after** the native validator (the same
 `libmyx_package` as the host) accepts it. Rejection reasons are surfaced
 directly (corrupt / incompatible API / missing ABI), matching the host
 `host_launcher --check` behavior.
+
+## Playing a game
+
+`MainActivity` -> "Play ..." launches `GameActivity` (`:game` process).
+`GameActivity` loads the package via the JNI session API, then runs a
+continuous ~60 fps loop on a dedicated render thread:
+
+1. `nativeTick(dt)` advances the game (fixed-ish cadence, dt clamped) and
+   renders into the mini3 software framebuffer.
+2. `nativeReadFrame(bitmap)` copies the RGBA8 framebuffer into a reused
+   `Bitmap`.
+3. The bitmap is drawn to a `SurfaceView` canvas, scaled to fit with
+   aspect-preserving letterboxing (no GPU/Vulkan required).
+
+Touch input is forwarded as a floating virtual joystick: drag up = forward,
+down = backward, left/right = strafe (`nativeSetMove`). Discrete actions are
+forwarded through `nativeSetAction` (which also dispatches `on_input`).
+Lifecycle events map to the game: `onPause`/`onResume` call the game's
+`on_pause`/`on_resume` callbacks, and `onDestroy` shuts the session down
+cleanly (`on_shutdown`, runtime destroy, dlclose).
 
 ## Layout
 

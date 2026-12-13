@@ -1,5 +1,6 @@
-// SPDX-License-Identifier: GPL-3.0-only
 package org.myoxmyox.launcher
+
+import android.graphics.Bitmap
 
 /**
  * JNI bridge to the Myoxmyox native core.
@@ -7,6 +8,10 @@ package org.myoxmyox.launcher
  * The native side (app/src/main/jni) links the SAME sources as the host
  * build: package/ (parser), character/, runtime/ and the mini3 software
  * backend. Validation therefore behaves identically on Android and host.
+ *
+ * The game runs as a session: load -> (tick + readFrame)* -> shutdown. The
+ * caller owns the frame pacing (GameActivity runs a continuous render loop on
+ * a background thread) and forwards touch input via setMove/setAction.
  */
 object MyxNative {
     init {
@@ -17,15 +22,44 @@ object MyxNative {
     external fun validatePackage(path: String): String
 
     /**
-     * Full Install -> Launch -> Play -> Quit run for one game, in-process of
-     * this ":game" Android process. Returns a report string (RESULT ok /
-     * PACKAGE REJECTED / GAME CRASHED ...). frames = fixed-timestep ticks.
+     * Load and initialize a game package. Extracts the host-ABI library,
+     * creates the runtime, loads the active character, and calls on_init.
+     * Returns "OK <w>x<h>" on success or "ERROR: ..." on failure.
      */
-    external fun runGame(
+    external fun nativeLoadGame(
         myxmPath: String,
         libDir: String,
         saveRoot: String,
-        charDir: String,
-        frames: Int
+        charDir: String
     ): String
+
+    /**
+     * Run one frame: on_update(dtSeconds) + on_render() + present() into the
+     * software framebuffer. Returns visible pixel count, or -1 on error/pause.
+     */
+    external fun nativeTick(dtSeconds: Double): Int
+
+    /**
+     * Copy the current software framebuffer (RGBA8) into [bitmap], which must
+     * be ARGB_8888 and match the runtime dimensions. Returns true on success.
+     */
+    external fun nativeReadFrame(bitmap: Bitmap): Boolean
+
+    external fun nativeGetWidth(): Int
+    external fun nativeGetHeight(): Int
+
+    /** Forward movement input to the Game API (fwd/strafe each in [-1, 1]). */
+    external fun nativeSetMove(fwd: Float, strafe: Float)
+
+    /** Forward a discrete action to the Game API (and dispatch on_input). */
+    external fun nativeSetAction(action: Int, down: Boolean)
+
+    /** Pause the running game (calls on_pause, halts ticking). */
+    external fun nativePauseGame()
+
+    /** Resume a paused game (calls on_resume). */
+    external fun nativeResumeGame()
+
+    /** Clean shutdown: on_shutdown, destroy runtime, unload game library. */
+    external fun nativeShutdown()
 }
