@@ -2,9 +2,11 @@
 /* Native Android GLES2 backend for Mini3's renderer vtable. */
 #ifdef __ANDROID__
 #include "myx_renderer_gles.h"
+extern "C" {
 #include "mini3/m3_geometry.h"
 #include "mini3/m3_frame.h"
 #include "mini3/m3_material.h"
+}
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
 #include <android/log.h>
