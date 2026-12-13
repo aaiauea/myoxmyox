@@ -130,6 +130,16 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         }, "myx-loader").start()
     }
 
+    private fun refreshTouchControls() {
+        val specs = MyxNative.nativeTouchControls()
+        val labels = MyxNative.nativeTouchControlLabels()
+        touchControls = (0 until specs.size / 5).map { i ->
+            val o = i * 5
+            TouchControl(specs[o].toInt(), specs[o + 1], specs[o + 2], specs[o + 3],
+                specs[o + 4] != 0f, labels.getOrElse(i) { "ACTION" })
+        }
+    }
+
     private fun showError(msg: String) {
         val tv = TextView(this).apply {
             text = msg
@@ -156,13 +166,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                 charDir.absolutePath
             )
             if (result.startsWith("OK")) {
-                val specs = MyxNative.nativeTouchControls()
-                val labels = MyxNative.nativeTouchControlLabels()
-                touchControls = (0 until specs.size / 5).map { i ->
-                    val o = i * 5
-                    TouchControl(specs[o].toInt(), specs[o + 1], specs[o + 2], specs[o + 3],
-                        specs[o + 4] != 0f, labels.getOrElse(i) { "ACTION" })
-                }
+                refreshTouchControls()
                 runOnUiThread { controlsOverlay.visibility = View.VISIBLE }
                 null
             } else result
@@ -342,6 +346,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         val targetFrameNanos = 16_666_667L // ~60 fps
         var lastNanos = System.nanoTime()
         var wasPaused = false
+        var touchConfigPoll = 0
 
         while (running.get()) {
             if (!surfaceReady.get()) {
@@ -386,6 +391,10 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             // Forward the current joystick state, then tick + render.
             MyxNative.nativeSetMove(moveFwd, moveStrafe)
             MyxNative.nativeTick(dtSec)
+            if (++touchConfigPoll >= 30) {
+                touchConfigPoll = 0
+                refreshTouchControls()
+            }
             controlsOverlay.postInvalidate()
             if (MyxNative.nativeHardwareActive()) {
                 val frameEnd = System.nanoTime()

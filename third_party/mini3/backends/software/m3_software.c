@@ -48,6 +48,7 @@ struct m3_software {
     float clear_r, clear_g, clear_b;
     float* buffer;       /* 3 floats per pixel */
     float* zbuffer;      /* 1 float per pixel; inf = empty */
+    size_t nontrivial_count;
 };
 
 /* ------------------------------------------------------------------ */
@@ -135,6 +136,7 @@ static void sw_begin_frame(void* backend_ptr, const m3_frame* frame) {
     if (!backend || !backend->buffer) return;
     (void)frame;
     size_t n = (size_t)backend->width * (size_t)backend->height;
+    backend->nontrivial_count = 0;
     if (backend->clear_r == 0.0f && backend->clear_g == 0.0f && backend->clear_b == 0.0f) {
         memset(backend->buffer, 0, n * 3 * sizeof(float));
     } else {
@@ -386,52 +388,91 @@ static void sw_rasterize_triangle(m3_software* backend, int width, int height,
     double denominator = dot00 * dot11 - dot01 * dot01;
     if (!isfinite(denominator) || fabs(denominator) < 1e-12) return;
 
+    /* Barycentric coordinates are affine over screen space. Compute one
+       coordinate at the first pixel center and step them across rows; this
+       removes four dot products and two divisions from every candidate pixel.
+       Per-row starts are evaluated directly to limit accumulated drift. */
+    const double dx1 = (dot11 * v0x - dot01 * v1x) / denominator;
+    const double dy1 = (dot11 * v0y - dot01 * v1y) / denominator;
+    const double dx2 = (dot00 * v1x - dot01 * v0x) / denominator;
+    const double dy2 = (dot00 * v1y - dot01 * v0y) / denominator;
+    const double first_px = (double)minx + 0.5 - sx[0];
+    const double first_py = (double)miny + 0.5 - sy[0];
+    const double first_dot02 = v0x * first_px + v0y * first_py;
+    const double first_dot12 = v1x * first_px + v1y * first_py;
+    const double first_lw1 = (dot11 * first_dot02 - dot01 * first_dot12) / denominator;
+    const double first_lw2 = (dot00 * first_dot12 - dot01 * first_dot02) / denominator;
+    const double dxp = dx1 * inv_w[1] + dx2 * inv_w[2] - (dx1 + dx2) * inv_w[0];
+    const double dyp = dy1 * inv_w[1] + dy2 * inv_w[2] - (dy1 + dy2) * inv_w[0];
+    const double first_perspective = first_lw1 * (inv_w[1] - inv_w[0]) +
+                                     first_lw2 * (inv_w[2] - inv_w[0]) + inv_w[0];
+    const double first_u = first_lw1 * (inv_w[1] * triangle[1].uv[0] - inv_w[0] * triangle[0].uv[0]) +
+                           first_lw2 * (inv_w[2] * triangle[2].uv[0] - inv_w[0] * triangle[0].uv[0]) +
+                           inv_w[0] * triangle[0].uv[0];
+    const double first_v = first_lw1 * (inv_w[1] * triangle[1].uv[1] - inv_w[0] * triangle[0].uv[1]) +
+                           first_lw2 * (inv_w[2] * triangle[2].uv[1] - inv_w[0] * triangle[0].uv[1]) +
+                           inv_w[0] * triangle[0].uv[1];
+    const double dup = dx1 * (inv_w[1] * triangle[1].uv[0] - inv_w[0] * triangle[0].uv[0]) +
+                       dx2 * (inv_w[2] * triangle[2].uv[0] - inv_w[0] * triangle[0].uv[0]);
+    const double dvp = dx1 * (inv_w[1] * triangle[1].uv[1] - inv_w[0] * triangle[0].uv[1]) +
+                       dx2 * (inv_w[2] * triangle[2].uv[1] - inv_w[0] * triangle[0].uv[1]);
+    const double dupy = dy1 * (inv_w[1] * triangle[1].uv[0] - inv_w[0] * triangle[0].uv[0]) +
+                        dy2 * (inv_w[2] * triangle[2].uv[0] - inv_w[0] * triangle[0].uv[0]);
+    const double dvpy = dy1 * (inv_w[1] * triangle[1].uv[1] - inv_w[0] * triangle[0].uv[1]) +
+                        dy2 * (inv_w[2] * triangle[2].uv[1] - inv_w[0] * triangle[0].uv[1]);
+
     for (int y = miny; y <= maxy; y++) {
+        const double row_lw1 = first_lw1 + dy1 * (double)(y - miny);
+        const double row_lw2 = first_lw2 + dy2 * (double)(y - miny);
+        double lw1 = row_lw1, lw2 = row_lw2;
+        double perspective_denominator = first_perspective + dyp * (double)(y - miny);
+        double u_numerator = first_u + dupy * (double)(y - miny);
+        double v_numerator = first_v + dvpy * (double)(y - miny);
+        double depth = (double)ndc_z[0] + row_lw1 * ((double)ndc_z[1] - ndc_z[0]) +
+                       row_lw2 * ((double)ndc_z[2] - ndc_z[0]);
         for (int x = minx; x <= maxx; x++) {
-            double px = (double)x + 0.5, py = (double)y + 0.5;
-            double v2x = px - sx[0], v2y = py - sy[0];
-            double dot02 = v0x * v2x + v0y * v2y;
-            double dot12 = v1x * v2x + v1y * v2y;
-            double lw1 = (dot11 * dot02 - dot01 * dot12) / denominator;
-            double lw2 = (dot00 * dot12 - dot01 * dot02) / denominator;
-            double lw0 = 1.0 - lw1 - lw2;
-            if (!isfinite(lw0) || !isfinite(lw1) || !isfinite(lw2) ||
-                lw0 < -0.001 || lw1 < -0.001 || lw2 < -0.001) continue;
-
-            float cr = (float)(triangle[0].color[0] * lw0 + triangle[1].color[0] * lw1 + triangle[2].color[0] * lw2);
-            float cg = (float)(triangle[0].color[1] * lw0 + triangle[1].color[1] * lw1 + triangle[2].color[1] * lw2);
-            float cb = (float)(triangle[0].color[2] * lw0 + triangle[1].color[2] * lw1 + triangle[2].color[2] * lw2);
-
-            /* NDC z is already divided by clip w. Unlike ordinary varyings,
-               projected depth is affine in screen space and must not be
-               perspective-corrected a second time. */
-            float depth = (float)(lw0 * ndc_z[0] + lw1 * ndc_z[1] + lw2 * ndc_z[2]);
-            if (!isfinite(cr) || !isfinite(cg) || !isfinite(cb) || !isfinite(depth)) continue;
-
-            int pixel_idx = y * width + x;
-            if (depth < backend->zbuffer[pixel_idx]) {
-                /* UVs are ordinary varyings and retain perspective correction. */
-                double perspective_denominator = lw0 * inv_w[0] + lw1 * inv_w[1] + lw2 * inv_w[2];
-                if (texture && perspective_denominator > 1e-12) {
-                    double u_numerator = lw0 * inv_w[0] * triangle[0].uv[0] +
-                                         lw1 * inv_w[1] * triangle[1].uv[0] +
-                                         lw2 * inv_w[2] * triangle[2].uv[0];
-                    double v_numerator = lw0 * inv_w[0] * triangle[0].uv[1] +
-                                         lw1 * inv_w[1] * triangle[1].uv[1] +
-                                         lw2 * inv_w[2] * triangle[2].uv[1];
-                    float u = (float)(u_numerator / perspective_denominator);
-                    float v = (float)(v_numerator / perspective_denominator);
-                    if (!isfinite(u) || !isfinite(v)) continue;
-                    float rgba[4];
-                    m3_texture_sample(texture, u, v, rgba);
-                    cr *= rgba[0]; cg *= rgba[1]; cb *= rgba[2];
+            const double lw0 = 1.0 - lw1 - lw2;
+            if (isfinite(lw0) && isfinite(lw1) && isfinite(lw2) &&
+                lw0 >= -0.001 && lw1 >= -0.001 && lw2 >= -0.001) {
+                float cr = (float)(triangle[0].color[0] * lw0 + triangle[1].color[0] * lw1 + triangle[2].color[0] * lw2);
+                float cg = (float)(triangle[0].color[1] * lw0 + triangle[1].color[1] * lw1 + triangle[2].color[1] * lw2);
+                float cb = (float)(triangle[0].color[2] * lw0 + triangle[1].color[2] * lw1 + triangle[2].color[2] * lw2);
+                float z = (float)depth;
+                if (isfinite(cr) && isfinite(cg) && isfinite(cb) && isfinite(z)) {
+                    const int pixel_idx = y * width + x;
+                    if (z < backend->zbuffer[pixel_idx]) {
+                        if (texture && perspective_denominator > 1e-12) {
+                            const float u = (float)(u_numerator / perspective_denominator);
+                            const float v = (float)(v_numerator / perspective_denominator);
+                            if (!isfinite(u) || !isfinite(v)) goto step_pixel;
+                            float rgba[4];
+                            m3_texture_sample(texture, u, v, rgba);
+                            cr *= rgba[0]; cg *= rgba[1]; cb *= rgba[2];
+                        }
+                        if (isfinite(cr) && isfinite(cg) && isfinite(cb)) {
+                            const size_t ci = (size_t)pixel_idx * 3;
+                            const int was_nontrivial = fabsf(backend->buffer[ci] - backend->clear_r) > 0.02f ||
+                                fabsf(backend->buffer[ci + 1] - backend->clear_g) > 0.02f ||
+                                fabsf(backend->buffer[ci + 2] - backend->clear_b) > 0.02f;
+                            const float nr = sw_clamp01(cr), ng = sw_clamp01(cg), nb = sw_clamp01(cb);
+                            const int is_nontrivial = fabsf(nr - backend->clear_r) > 0.02f ||
+                                fabsf(ng - backend->clear_g) > 0.02f || fabsf(nb - backend->clear_b) > 0.02f;
+                            if (!was_nontrivial && is_nontrivial) backend->nontrivial_count++;
+                            else if (was_nontrivial && !is_nontrivial) backend->nontrivial_count--;
+                            backend->zbuffer[pixel_idx] = z;
+                            backend->buffer[ci] = nr;
+                            backend->buffer[ci + 1] = ng;
+                            backend->buffer[ci + 2] = nb;
+                        }
+                    }
                 }
-                if (!isfinite(cr) || !isfinite(cg) || !isfinite(cb)) continue;
-                backend->zbuffer[pixel_idx] = depth;
-                backend->buffer[pixel_idx * 3 + 0] = sw_clamp01(cr);
-                backend->buffer[pixel_idx * 3 + 1] = sw_clamp01(cg);
-                backend->buffer[pixel_idx * 3 + 2] = sw_clamp01(cb);
             }
+step_pixel:
+            lw1 += dx1; lw2 += dx2;
+            depth += (double)ndc_z[1] * dx1 + (double)ndc_z[2] * dx2 -
+                     (double)ndc_z[0] * (dx1 + dx2);
+            perspective_denominator += dxp;
+            u_numerator += dup; v_numerator += dvp;
         }
     }
 }
@@ -688,18 +729,7 @@ int m3_software_get_pixel(const m3_software* backend, int x, int y, float rgb[3]
 }
 
 size_t m3_software_nontrivial_pixel_count(const m3_software* backend) {
-    if (!backend || !backend->buffer) return 0;
-    size_t count = 0;
-    int n = backend->width * backend->height;
-    for (int i = 0; i < n; i++) {
-        float r = backend->buffer[i * 3 + 0];
-        float g = backend->buffer[i * 3 + 1];
-        float b = backend->buffer[i * 3 + 2];
-        if (fabsf(r - backend->clear_r) > 0.02f || fabsf(g - backend->clear_g) > 0.02f ||
-            fabsf(b - backend->clear_b) > 0.02f)
-            count++;
-    }
-    return count;
+    return backend && backend->buffer ? backend->nontrivial_count : 0;
 }
 
 int m3_software_write_ppm(const m3_software* backend, const char* path) {

@@ -68,7 +68,7 @@ jobs:
       - name: Install Android SDK components
         run: |
           yes | sdkmanager --licenses >/dev/null
-          sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;27.0.12077973" "cmake;3.22.1"
+          sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;27.0.12077973" "cmake;3.22.1" "emulator" "system-images;android-34;google_apis;x86_64"
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -90,6 +90,30 @@ jobs:
         env:
           VERIFY_APK_REQUIRE_DEXDUMP: '1'
         run: bash tools/verify-apk-classes.sh
+      - name: Run GLES scene and overlay smoke test on emulator
+        env:
+          ANDROID_SERIAL: emulator-5554
+        run: |
+          echo no | avdmanager create avd -n myx-ci -k "system-images;android-34;google_apis;x86_64" --device pixel_2
+          emulator -avd myx-ci -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -accel off > /tmp/myx-emulator.log 2>&1 &
+          adb wait-for-device
+          for i in $(seq 1 120); do
+            if adb shell getprop sys.boot_completed | tr -d '\r' | grep -q '^1$'; then break; fi
+            sleep 2
+          done
+          adb shell getprop sys.boot_completed | tr -d '\r' | grep -q '^1$'
+          adb install platform/android/app/build/outputs/apk/debug/app-debug.apk
+          adb logcat -c
+          adb shell am start -W -n org.myoxmyox.launcher/.GlesSmokeActivity
+          for i in $(seq 1 60); do
+            if adb logcat -d -s myx:I myx-gles-smoke:I | grep -q 'MYX_GLES_SMOKE_OK'; then exit 0; fi
+            if adb logcat -d -s myx:E myx-gles-smoke:I | grep -q 'MYX_GLES_SMOKE_FAILED'; then adb logcat -d; exit 1; fi
+            sleep 2
+          done
+          adb logcat -d > /tmp/myx-emulator-logcat.txt
+          cat /tmp/myx-emulator-logcat.txt
+          echo "GLES smoke marker not observed" >&2
+          exit 1
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:

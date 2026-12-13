@@ -19,6 +19,14 @@
 
 #include "myx_package.h"
 #include "myx_runtime.h"
+#include "myx_renderer.h"
+extern "C" {
+#include "mini3/m3_scene.h"
+#include "mini3/m3_camera.h"
+#include "mini3/m3_geometry.h"
+#include "mini3/m3_material.h"
+#include "mini3/m3_light.h"
+}
 #include "myx_game_api.h"
 #include "myx_character.h"
 #include "myx_character_store.h"
@@ -110,6 +118,10 @@ struct MyxSession {
 
 static MyxSession g_session;
 static std::mutex g_session_mu;
+
+static void smoke_overlay(void *, const myx_2d_api *api, myx_2d *canvas, int width, int height) {
+    api->fill_rect(canvas, {float(width / 4), float(height / 4), float(width / 2), float(height / 2)}, 0x20e0ffffu);
+}
 
 static void shutdown_session_locked() {
     if (g_session.entry && g_session.rt) {
@@ -300,6 +312,33 @@ Java_org_myoxmyox_launcher_MyxNative_nativeSetSurface(JNIEnv *env, jobject, jobj
     const int result = myx_runtime_set_surface(g_session.rt, window);
     if (window) ANativeWindow_release(window);
     return result;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_org_myoxmyox_launcher_MyxNative_nativeGlesSmoke(JNIEnv *env,jobject,jobject surface) {
+    ANativeWindow *window=ANativeWindow_fromSurface(env,surface);if(!window)return JNI_FALSE;
+    const int width=ANativeWindow_getWidth(window),height=ANativeWindow_getHeight(window);
+    bool passed=false;
+    {
+        MyxRenderer renderer(width,height);
+        if(renderer.valid()&&renderer.set_native_surface(window)&&renderer.hardware_active()){
+            m3_scene *scene=m3_scene_create();m3_camera *camera=m3_camera_create(55.f,float(width)/float(height),0.1f,100.f);
+            m3_mesh *mesh=m3_mesh_cube(1.f);m3_material *mat=m3_material_create(M3_VEC3(0.2f,0.7f,0.3f),M3_SHADING_GOURAUD);
+            m3_node *node=scene?m3_scene_add_node(scene,"gles-smoke-cube"):nullptr;
+            const m3_vec3 triPos[3]={M3_VEC3(-0.65f,-0.55f,0.8f),M3_VEC3(0.65f,-0.55f,0.8f),M3_VEC3(0,0.65f,0.8f)};
+            const m3_vec3 triNorm[3]={M3_VEC3(0,0,1),M3_VEC3(0,0,1),M3_VEC3(0,0,1)};
+            const float triColor[9]={1,1,1,1,1,1,1,1,1};const float triUv[6]={0,0,1,0,0.5f,1};const uint32_t triIdx[3]={0,1,2};
+            m3_mesh_desc desc{};desc.positions=triPos;desc.normals=triNorm;desc.colors=triColor;desc.indices=triIdx;desc.vertex_count=3;desc.index_count=3;desc.uvs=triUv;
+            m3_mesh *textured=m3_mesh_create_with_uvs(&desc);m3_material *texturedMat=m3_material_create(M3_VEC3(1,1,1),M3_SHADING_FLAT);
+            const uint8_t texel[16]={255,0,0,255,0,255,0,255,0,0,255,255,255,255,0,255};m3_texture_desc td{texel,2,2,M3_TEXTURE_RGBA8};m3_texture *texture=m3_texture_create(&td);
+            m3_node *texNode=scene?m3_scene_add_node(scene,"gles-smoke-textured-triangle"):nullptr;
+            if(scene&&camera&&mesh&&mat&&node&&textured&&texturedMat&&texture&&texNode){m3_node_set_drawable(node,mesh,mat);m3_material_set_texture(texturedMat,texture);m3_node_set_drawable(texNode,textured,texturedMat);m3_camera_look_at(camera,M3_VEC3(0,0,4),M3_VEC3(0,0,0),M3_VEC3(0,1,0));m3_lighting light;m3_lighting_init(&light);m3_lighting_set_ambient(&light,M3_VEC3(1,1,1));renderer.set_scene(scene);renderer.set_camera(camera);renderer.set_lighting(&light);renderer.set_overlay(smoke_overlay,nullptr);int result=renderer.render();passed=result>=0&&renderer.hardware_active();}
+            if(scene)m3_scene_destroy(scene);if(camera)m3_camera_destroy(camera);if(mesh)m3_mesh_destroy(mesh);if(mat)m3_material_destroy(mat);if(textured)m3_mesh_destroy(textured);if(texturedMat)m3_material_destroy(texturedMat);if(texture)m3_texture_destroy(texture);
+        }
+    }
+    ANativeWindow_release(window);
+    if(passed)LOGI("MYX_GLES_SMOKE_OK %dx%d",width,height);else LOGE("MYX_GLES_SMOKE_FAILED");
+    return passed?JNI_TRUE:JNI_FALSE;
 }
 
 JNIEXPORT jfloatArray JNICALL
