@@ -96,28 +96,31 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          trap 'result=$?; timeout 10s adb -s emulator-5554 logcat -d > /tmp/myx-emulator-logcat.txt 2>/dev/null || true; echo "::error title=Emulator smoke diagnostics::$(grep -E "MYX_GLES|FATAL EXCEPTION|Error|error|failed|Failed" /tmp/myx-emulator.log /tmp/myx-emulator-logcat.txt 2>/dev/null | tail -n 40 | tr "\\n" ";" | sed "s/%/%25/g;s/;/ %0A/g")"; cat /tmp/myx-emulator.log; exit "$result"' ERR
+          smoke_failure() {
+            timeout 10s adb -s emulator-5554 logcat -d > /tmp/myx-emulator-logcat.txt 2>/dev/null || true
+            cat /tmp/myx-emulator.log || true
+            cat /tmp/myx-emulator-logcat.txt || true
+            echo "::error title=Emulator smoke diagnostics::$(grep -E 'MYX_GLES|FATAL EXCEPTION|Error|error|failed|Failed|not found' /tmp/myx-emulator.log /tmp/myx-emulator-logcat.txt 2>/dev/null | tail -n 50 | tr '\\n' ';' | sed 's/%/%25/g;s/;/ %0A/g')"
+            exit 1
+          }
           echo no | timeout 60s avdmanager create avd -n myx-ci -k "system-images;android-34;google_apis;x86_64" --device pixel_2
           emulator -avd myx-ci -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -accel off > /tmp/myx-emulator.log 2>&1 &
-          timeout 180s adb -s emulator-5554 wait-for-device || { cat /tmp/myx-emulator.log; exit 1; }
+          timeout 180s adb -s emulator-5554 wait-for-device || smoke_failure
           booted=false
           for i in $(seq 1 90); do
             if adb -s emulator-5554 shell getprop sys.boot_completed | tr -d '\r' | grep -q '^1$'; then booted=true; break; fi
             sleep 2
           done
-          if [ "$booted" != true ]; then cat /tmp/myx-emulator.log; exit 1; fi
-          adb -s emulator-5554 install platform/android/app/build/outputs/apk/debug/app-debug.apk
+          if [ "$booted" != true ]; then smoke_failure; fi
+          adb -s emulator-5554 install platform/android/app/build/outputs/apk/debug/app-debug.apk || smoke_failure
           adb -s emulator-5554 logcat -c
-          adb -s emulator-5554 shell am start -W -n org.myoxmyox.launcher/.GlesSmokeActivity
+          adb -s emulator-5554 shell am start -W -n org.myoxmyox.launcher/.GlesSmokeActivity || smoke_failure
           for i in $(seq 1 60); do
             if adb -s emulator-5554 logcat -d -s myx:I myx-gles-smoke:I | grep -q 'MYX_GLES_SMOKE_OK'; then exit 0; fi
-            if adb -s emulator-5554 logcat -d -s myx:E myx-gles-smoke:I | grep -q 'MYX_GLES_SMOKE_FAILED'; then adb -s emulator-5554 logcat -d; exit 1; fi
+            if adb -s emulator-5554 logcat -d -s myx:E myx-gles-smoke:I | grep -q 'MYX_GLES_SMOKE_FAILED'; then smoke_failure; fi
             sleep 2
           done
-          adb -s emulator-5554 logcat -d > /tmp/myx-emulator-logcat.txt
-          cat /tmp/myx-emulator-logcat.txt
-          echo "GLES smoke marker not observed" >&2
-          exit 1
+          smoke_failure
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:
