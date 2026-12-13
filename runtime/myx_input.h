@@ -46,7 +46,7 @@ struct InputEvent {
 };
 
 struct MethodSettings { std::map<std::string, double> numbers; std::map<std::string, std::string> text; };
-struct InputMethodInfo { std::string id; std::string display_name; bool selected = false; bool configurable = false; };
+struct InputMethodInfo { std::string id; std::string display_name; std::string selection_group; bool selected = false; bool configurable = false; };
 
 class InputSystem;
 class InputMethod {
@@ -60,7 +60,7 @@ public:
     virtual void on_detached(const std::string &player) { (void)player; }
     const MethodSettings &settings() const noexcept { return settings_; }
 protected:
-    void emit(InputEvent event, const std::string &player = "default");
+    bool emit(InputEvent event, const std::string &player = "default");
 private:
     friend class InputSystem;
     InputSystem *owner_ = nullptr;
@@ -74,10 +74,14 @@ public:
     const char *type_id() const noexcept override { return "myoxmyox.virtual_joystick"; }
     const char *display_name() const noexcept override { return "Virtual joystick"; }
     bool configure(const MethodSettings &settings) override;
+    float sensitivity() const noexcept { return sensitivity_; }
     void on_detached(const std::string &player) override;
     /* Submit normalized stick displacement. Coordinates use x=right, y=forward. */
-    void set_displacement(float x, float y, const std::string &player = "default", const char *control = "move");
-    void release(const std::string &player = "default", const char *control = "move");
+    bool set_displacement(float x, float y, const std::string &player = "default", const char *control = "move");
+    /* Legacy scalar C API path: preserve its exact clamped values while still
+       passing through interceptors and the processed-event subscriber chain. */
+    bool set_legacy_move(float strafe, float forward, const std::string &player = "default");
+    bool release(const std::string &player = "default", const char *control = "move");
 private:
     float deadzone_ = 0.12f, sensitivity_ = 1.0f;
     std::map<std::pair<std::string, std::string>, bool> active_;
@@ -92,7 +96,7 @@ public:
     void on_detached(const std::string &player) override;
     /* Bit flags: up=1, down=2, left=4, right=8. Opposites cancel; diagonals
        are normalized to full total magnitude. */
-    void set_buttons(uint8_t mask, const std::string &player = "default", const char *control = "move");
+    bool set_buttons(uint8_t mask, const std::string &player = "default", const char *control = "move");
 private:
     std::map<std::string, uint8_t> previous_;
 };
@@ -110,7 +114,8 @@ public:
     void set_policy(InputPolicy policy);
     /* Developer registration/attachment is always available. IDs must be unique. */
     bool register_method(const std::string &id, std::unique_ptr<InputMethod> method,
-                         bool developer_allowed = true, bool player_configurable = false);
+                         bool developer_allowed = true, bool player_configurable = false,
+                         const std::string &selection_group = {});
     bool register_custom_type(const std::string &type_id);
     bool has_custom_type(const std::string &type_id) const;
     bool attach(const std::string &id, const std::string &player);
@@ -119,7 +124,8 @@ public:
     bool select(const std::string &id, const std::string &player, bool selected);
     bool configure(const std::string &id, const std::string &player, const MethodSettings &settings);
     /* Player-facing operations enforce policy and allowed-method metadata. */
-    bool player_add(const std::string &id, std::unique_ptr<InputMethod> method, const std::string &player);
+    bool player_add(const std::string &id, std::unique_ptr<InputMethod> method, const std::string &player,
+                    const std::string &selection_group = {});
     bool player_remove(const std::string &id, const std::string &player);
     bool player_select(const std::string &id, const std::string &player, bool selected);
     bool player_configure(const std::string &id, const std::string &player, const MethodSettings &settings);
@@ -140,11 +146,14 @@ public:
     /* Menu view model exposes the three required states without conflating them. */
     std::string menu_status(const std::string &player) const;
 private:
+    friend class InputMethod;
     struct Entry {
         std::unique_ptr<InputMethod> method;
         bool developer_allowed = true;
         bool player_configurable = false;
         bool player_created = false;
+        std::string created_for_player;
+        std::string selection_group;
         std::map<std::string, bool> attached;
     };
     struct Hook {
@@ -154,8 +163,9 @@ private:
         Subscriber subscriber;
     };
     bool allowed_for_player(const Entry &entry) const;
+    bool emit_processed(const std::string &id, const std::string &player, InputEvent event);
     void cancel_method(const std::string &id, const std::string &player);
-    void dispatch(InputEvent event, bool track_state = false);
+    bool dispatch(InputEvent event, bool track_state = false);
     InputPolicy policy_;
     InputContext context_{};
     uint64_t next_token_ = 1, sequence_ = 1;

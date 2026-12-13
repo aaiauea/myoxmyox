@@ -57,12 +57,13 @@ object MyxNative {
 
     /** In-game input menu data from the engine policy and registered methods. */
     external fun nativeInputMenuStatus(): String
-    /** Entries are encoded as id\\tname\\tselected, one method per entry. */
+    /** Entries are encoded as id\\tname\\tselected\\tselectionGroup, one method per entry. */
     external fun nativeInputMenuMethods(): Array<String>
     external fun nativeSelectInputMethod(id: String, selected: Boolean): Boolean
     external fun nativeInputMethodSelected(id: String): Boolean
     external fun nativeSetDpad(mask: Int)
     external fun nativeConfigureJoystickSensitivity(sensitivity: Float): Boolean
+    external fun nativeGetJoystickSensitivity(): Float
 
     /** Pause the running game (calls on_pause, halts ticking). */
     external fun nativePauseGame()

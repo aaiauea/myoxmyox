@@ -331,7 +331,7 @@ Java_org_myoxmyox_launcher_MyxNative_nativeInputMenuMethods(JNIEnv *env, jobject
     jobjectArray result=env->NewObjectArray((jsize)methods.size(),stringClass,nullptr);
     for(jsize i=0;i<(jsize)methods.size();++i) {
         const auto &m=methods[(size_t)i];
-        std::string encoded=m.id+"\t"+m.display_name+"\t"+(m.selected?"1":"0");
+        std::string encoded=m.id+"\t"+m.display_name+"\t"+(m.selected?"1":"0")+"\t"+m.selection_group;
         jstring item=env->NewStringUTF(encoded.c_str()); env->SetObjectArrayElement(result,i,item); env->DeleteLocalRef(item);
     }
     env->DeleteLocalRef(stringClass);
@@ -368,6 +368,14 @@ Java_org_myoxmyox_launcher_MyxNative_nativeConfigureJoystickSensitivity(JNIEnv *
     if(!g_session.rt)return JNI_FALSE;
     myx::MethodSettings settings; settings.numbers["sensitivity"]=(double)sensitivity;
     return myx_runtime_input_system(g_session.rt)->player_configure("myoxmyox.virtual_joystick","default",settings)?JNI_TRUE:JNI_FALSE;
+}
+
+JNIEXPORT jfloat JNICALL
+Java_org_myoxmyox_launcher_MyxNative_nativeGetJoystickSensitivity(JNIEnv *, jobject) {
+    std::lock_guard<std::mutex> lock(g_session_mu);
+    if(!g_session.rt) return 1.0f;
+    auto *joystick=myx_runtime_virtual_joystick(g_session.rt);
+    return joystick ? joystick->sensitivity() : 1.0f;
 }
 
 JNIEXPORT void JNICALL

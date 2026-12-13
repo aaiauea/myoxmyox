@@ -50,20 +50,54 @@ int main() {
     pipeline.add_interceptor(0,[](InputEvent&,const InputContext&){return InputDisposition::CONSUME;});
     assert(pipeline.emit("src","p",e)); assert(delivered==1);
 
+    InputSystem joystickPipeline(InputPolicy::OPEN);
+    auto transformedStick=std::make_unique<VirtualJoystick>(); auto *transformedStickPtr=transformedStick.get();
+    assert(joystickPipeline.register_method("stick",std::move(transformedStick),true,true));
+    assert(joystickPipeline.attach("stick","p"));
+    int movementEvents=0; InputEvent finalMovement;
+    joystickPipeline.add_interceptor(0,[](InputEvent &event,const InputContext &) {
+        event.direction.x=-1.0f; event.amount=0.4f; return InputDisposition::PASS;
+    });
+    joystickPipeline.subscribe([&](const InputEvent &event,const InputContext &) { ++movementEvents; finalMovement=event; });
+    assert(transformedStickPtr->set_legacy_move(0.7f,0.0f,"p"));
+    assert(movementEvents==1 && finalMovement.direction.x==-1.0f && finalMovement.amount==0.4f);
+    joystickPipeline.add_interceptor(1,[](InputEvent &,const InputContext &) { return InputDisposition::CONSUME; });
+    assert(!transformedStickPtr->set_legacy_move(0.0f,0.8f,"p"));
+    assert(movementEvents==1); // consumed input never reaches movement subscribers
+
+    InputSystem grouped(InputPolicy::OPEN);
+    assert(grouped.register_method("stick",std::make_unique<VirtualJoystick>(),true,true,"primary"));
+    assert(grouped.register_method("pad",std::make_unique<DPad>(),true,true,"primary"));
+    assert(grouped.attach("stick","p"));
+    assert(grouped.method_selected("stick","p") && !grouped.method_selected("pad","p"));
+    auto menu=grouped.menu_methods("p");
+    assert(menu.size()==2 && menu[0].selection_group=="primary" && menu[1].selection_group=="primary");
+    assert(grouped.player_select("pad","p",true));
+    assert(!grouped.method_selected("stick","p") && grouped.method_selected("pad","p"));
+    assert(grouped.available_count("p")==2); // available does not mean selected
+
     InputSystem policies(InputPolicy::OPEN);
     auto playerMethod=std::make_unique<CustomSource>();
     assert(policies.player_add("owned",std::move(playerMethod),"p"));
+    assert(policies.available_count("p")==1 && policies.available_count("q")==0);
+    assert(!policies.player_select("owned","q",false));
+    assert(!policies.player_remove("owned","q"));
     assert(policies.player_remove("owned","p"));
     assert(policies.player_add("owned2",std::make_unique<CustomSource>(),"p"));
     policies.set_policy(InputPolicy::RESTRICTED);
     assert(!policies.method_available("owned2"));
     policies.register_method("allowed",std::make_unique<CustomSource>(),true,false);
     policies.register_method("blocked",std::make_unique<CustomSource>(),false,false);
+    assert(!policies.player_configure("allowed","p",MethodSettings{}));
     assert(policies.player_select("allowed","p",true));
     assert(!policies.player_select("blocked","p",true));
+    assert(policies.register_method("managed",std::make_unique<CustomSource>(),true,true));
+    assert(policies.attach("managed","p"));
     assert(!policies.player_add("new",std::make_unique<CustomSource>(),"p"));
     policies.set_policy(InputPolicy::NONE);
     assert(policies.available_count("p")==0);
+    InputEvent managedEvent; managedEvent.kind=InputKind::ACTION; managedEvent.control="managed";
+    assert(!policies.emit("managed","p",managedEvent));
     assert(!policies.player_select("allowed","p",true));
     assert(!policies.player_configure("allowed","p",MethodSettings{}));
     assert(policies.menu_status("p")=="The developer has removed all input methods.");
@@ -100,8 +134,18 @@ int main() {
     assert(std::fabs(std::sqrt(movement.back().direction.x*movement.back().direction.x+movement.back().direction.y*movement.back().direction.y)-1)<.001f);
     dpadPtr->set_buttons(1|8,"p"); assert(movement.back().phase==InputPhase::HELD);
     dpadPtr->set_buttons(0,"p"); assert(movement.back().phase==InputPhase::RELEASED);
+    dpadPtr->set_buttons(1,"p");
+    const size_t beforeDpadDetach=movement.size();
+    assert(builtins.detach("dpad2","p"));
+    bool dpadCancelled=false;
+    for(size_t i=beforeDpadDetach;i<movement.size();++i)
+        if(movement[i].kind==InputKind::DIRECTION_2D && movement[i].control=="move" && movement[i].phase==InputPhase::CANCELLED) dpadCancelled=true;
+    assert(dpadCancelled);
     auto cfg=MethodSettings{}; cfg.numbers["deadzone"]=.2; cfg.numbers["sensitivity"]=1.2;
-    assert(builtins.configure("stick2","p",cfg)); cfg.numbers["deadzone"]=1.5; assert(!builtins.configure("stick2","p",cfg));
+    assert(builtins.configure("stick2","p",cfg));
+    assert(std::fabs(stickPtr->sensitivity()-1.2f)<0.0001f);
+    assert(builtins.player_configure("stick2","p",cfg));
+    cfg.numbers["deadzone"]=1.5; assert(!builtins.configure("stick2","p",cfg));
     CameraState camera; camera.valid=true; camera.position={1,2,3}; builtins.set_camera(camera); assert(builtins.context().ccam.valid&&builtins.context().ccam.position.y==2);
     s.unsubscribe(token);
     return 0;

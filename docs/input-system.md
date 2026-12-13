@@ -43,10 +43,15 @@ const auto subscription = input.subscribe([](const auto &event, const auto &ctx)
 `InputSystem` supports registering, attaching, detaching, removing, selecting,
 and configuring methods. Registration and direct attachment are developer
 operations. `player_add`, `player_remove`, `player_select`, and
-`player_configure` are player-facing operations and enforce policy. A method
-can be detached/removed at any time; held events are sent to consumers as
-`CANCELLED`, then source lifecycle hooks are reset. Reattaching a built-in
-method therefore begins with fresh state.
+`player_configure` are native C++ player-facing operations and enforce policy.
+Player-created methods are scoped to their creator: other players do not see
+or select/configure/remove them. A method can be detached/removed at any time;
+held events are sent to consumers as `CANCELLED`, then source lifecycle hooks
+are reset. Reattaching a built-in
+method therefore begins with fresh state. Optional selection groups make
+selection exclusive per player while keeping all grouped methods available;
+register a method with the same non-empty group identifier to opt into that
+behavior. The built-in joystick and D-pad use the `primary` group.
 
 `InputEvent` supports 2D/3D directions, axes, buttons, triggers, actions and
 custom payload bytes. Directions are component-bounded to [-1,1], `amount` is
@@ -73,7 +78,11 @@ callback affects the next event. Unsubscribe with the returned token.
 y-forward displacement. Its default 0.12 deadzone remaps remaining travel to
 [0,1]; sensitivity is configurable (`deadzone` [0,1), `sensitivity` (0,4]).
 It emits pressed/held/released direction events, and release/detach produces a
-neutral or cancelled state.
+neutral or cancelled state. The legacy `myx_runtime_set_move` C entry point
+retains its clamped scalar values (without applying joystick calibration), but
+now publishes them through the same intercept/subscribe pipeline; processed
+movement is written only by the runtime subscriber, so transformed values are
+respected and consumed events do not alter movement.
 
 `DPad::set_buttons(mask, player)` uses up=1, down=2, left=4, right=8. It emits
 individual button edges/held states and a full-strength 2D direction; opposite
@@ -100,7 +109,11 @@ selected; custom payloads require a registered type ID. C interceptors can set
 `remap_control` or transform numeric values. Event string/payload pointers are
 borrowed only during callbacks. The extended native C++ API additionally
 supports player-created method objects and source-specific lifecycle/config
-callbacks; no C++ runtime objects cross the `.myxm` module ABI.
+callbacks; no C++ runtime objects cross the `.myxm` module ABI. Player-created
+method operations are intentionally deferred from the C Game API: the current
+C ABI accepts developer-defined source descriptors and does not transfer
+ownership of native method objects or expose player-created lifecycle objects.
+Its append-only, size-checked table remains unchanged by this deferral.
 
 A C game can register a custom type/method, attach it to a player, and publish
 an action without a controller:
@@ -131,7 +144,10 @@ method removal/detachment emits cancellation for active events first.
 The Android game host adds a Menu button and lists methods registered with the
 engine rather than assuming a fixed set. It shows the exact empty-list message
 when policy/availability leaves no options, the separate “No input method
-selected.” message when options exist but are unchecked, and checkboxes/settings
-when methods are available. Joystick sensitivity is configurable; the D-pad
-control pad appears only while that method is selected. The engine enforces the
-same restrictions even if a UI control is bypassed.
+selected.” message when options exist but are unchecked, and selection/settings
+controls when methods are available. The joystick is the default selected method; joystick
+and D-pad remain available as mutually exclusive `primary` choices. The
+sensitivity slider is initialized from the native configured value and saves
+using its existing 0.25–2.25 UI range. The D-pad control pad appears only while
+that method is selected. The engine enforces policy and selection-group rules
+even if a UI control is bypassed.

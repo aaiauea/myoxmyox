@@ -37,6 +37,8 @@ import kotlin.math.min
  */
 class GameActivity : Activity(), SurfaceHolder.Callback {
 
+    private data class InputMethodOption(val id: String, val name: String, val selected: Boolean, val group: String)
+
     private lateinit var surfaceView: SurfaceView
     private lateinit var dpadPanel: LinearLayout
     @Volatile private var dpadMask = 0
@@ -178,32 +180,46 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         val status = MyxNative.nativeInputMenuStatus()
         val methods = MyxNative.nativeInputMenuMethods().mapNotNull { encoded ->
             val parts = encoded.split('\t')
-            if (parts.size < 3) null else Triple(parts[0], parts[1], parts[2] == "1")
+            if (parts.size < 3) null else InputMethodOption(parts[0], parts[1], parts[2] == "1", parts.getOrElse(3) { "" })
         }
         val builder = AlertDialog.Builder(this).setTitle("Input methods").setMessage(status)
         if (methods.isEmpty()) {
             builder.setPositiveButton("Close", null).show()
             return
         }
-        builder.setMultiChoiceItems(methods.map { it.second }.toTypedArray(), methods.map { it.third }.toBooleanArray()) { _, which, checked ->
+        builder.setMultiChoiceItems(methods.map { it.name }.toTypedArray(), methods.map { it.selected }.toBooleanArray()) { dialog, which, checked ->
             val item = methods[which]
-            MyxNative.nativeSelectInputMethod(item.first, checked)
+            val accepted = MyxNative.nativeSelectInputMethod(item.id, checked)
+            if (accepted && checked && item.group.isNotEmpty()) {
+                val list = (dialog as AlertDialog).listView
+                methods.forEachIndexed { index, other ->
+                    if (index != which && other.group == item.group) list.setItemChecked(index, false)
+                }
+            } else if (!accepted) {
+                (dialog as AlertDialog).listView.setItemChecked(which, !checked)
+            }
             refreshInputControls()
         }
         builder.setPositiveButton("Done", null)
-        if (methods.any { it.first == "myoxmyox.virtual_joystick" }) {
+        if (methods.any { it.id == "myoxmyox.virtual_joystick" }) {
             builder.setNeutralButton("Joystick settings") { _, _ -> showJoystickSettings() }
         }
         builder.show()
     }
 
     private fun showJoystickSettings() {
-        val slider = SeekBar(this).apply { max = 200; progress = 75 }
+        val slider = SeekBar(this).apply {
+            max = 200
+            progress = ((MyxNative.nativeGetJoystickSensitivity() - 0.25f) * 100f).toInt().coerceIn(0, max)
+        }
         AlertDialog.Builder(this)
             .setTitle("Joystick sensitivity")
             .setMessage("Adjust how quickly the virtual joystick reaches full input.")
             .setView(slider)
-            .setPositiveButton("Save") { _, _ -> MyxNative.nativeConfigureJoystickSensitivity(0.25f + slider.progress / 100f) }
+            .setPositiveButton("Save") { _, _ ->
+                val configured = MyxNative.nativeConfigureJoystickSensitivity(0.25f + slider.progress / 100f)
+                if (!configured) android.widget.Toast.makeText(this, "Could not save joystick sensitivity", android.widget.Toast.LENGTH_SHORT).show()
+            }
             .setNegativeButton("Cancel", null)
             .show()
     }

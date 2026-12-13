@@ -93,6 +93,10 @@ static void test_lifecycle_and_loop(const char *save_root, const char *char_dir)
     CHECK(api != nullptr, "api table");
     CHECK(api->struct_size == sizeof(myx_game_api), "api struct_size matches ABI");
     CHECK(api->api_version == MYX_API_VERSION, "api version");
+    CHECK(myx_runtime_input_system(rt)->method_available("myoxmyox.dpad") &&
+          myx_runtime_input_system(rt)->method_selected("myoxmyox.virtual_joystick", "default") &&
+          !myx_runtime_input_system(rt)->method_selected("myoxmyox.dpad", "default"),
+          "built-in joystick is default-selected while D-pad remains available");
 
     /* ABI completeness: every declared function pointer must be non-NULL. */
     const void *fns[] = {
@@ -129,7 +133,32 @@ static void test_lifecycle_and_loop(const char *save_root, const char *char_dir)
     float fwd = 9, strafe = 9;
     myx_runtime_set_move(rt, 0.5f, -0.25f);
     api->input_get_move(&fwd, &strafe);
-    CHECK(fwd == 0.5f && strafe == -0.25f, "input_get_move");
+    CHECK(fwd == 0.5f && strafe == -0.25f, "legacy input_get_move preserves scalar C API values");
+    int movementDispatches = 0;
+    auto movementObserver = myx_runtime_input_system(rt)->subscribe([&](const myx::InputEvent &event, const myx::InputContext &) {
+        if (event.kind == myx::InputKind::DIRECTION_2D && event.control == "move") movementDispatches++;
+    });
+    auto transformMove = myx_runtime_input_system(rt)->add_interceptor(0, [](myx::InputEvent &event, const myx::InputContext &) {
+        if (event.kind == myx::InputKind::DIRECTION_2D && event.control == "move") event.amount *= 0.5f;
+        return myx::InputDisposition::PASS;
+    });
+    myx_runtime_set_move(rt, 0.5f, -0.25f);
+    api->input_get_move(&fwd, &strafe);
+    CHECK(std::fabs(fwd - 0.25f) < 0.0001f && std::fabs(strafe + 0.125f) < 0.0001f,
+          "runtime movement follows transformed final joystick event");
+    CHECK(movementDispatches == 1, "one runtime movement dispatch per legacy setter call");
+    myx_runtime_input_system(rt)->unsubscribe(transformMove);
+    auto consumeMove = myx_runtime_input_system(rt)->add_interceptor(0, [](myx::InputEvent &event, const myx::InputContext &) {
+        return event.kind == myx::InputKind::DIRECTION_2D && event.control == "move" ? myx::InputDisposition::CONSUME : myx::InputDisposition::PASS;
+    });
+    myx_runtime_set_move(rt, -0.8f, 0.7f);
+    api->input_get_move(&fwd, &strafe);
+    CHECK(std::fabs(fwd - 0.25f) < 0.0001f && std::fabs(strafe + 0.125f) < 0.0001f,
+          "consumed movement leaves prior processed state unchanged");
+    CHECK(movementDispatches == 1, "consumed event is not delivered to subscribers");
+    myx_runtime_input_system(rt)->unsubscribe(consumeMove);
+    myx_runtime_input_system(rt)->unsubscribe(movementObserver);
+    myx_runtime_set_move(rt, 0, 0);
     myx_runtime_set_action(rt, MYX_ACTION_JUMP, 1);
     CHECK(api->input_is_down(MYX_ACTION_JUMP) == 1, "input_is_down");
     myx_runtime_set_move(rt, 0, 0);

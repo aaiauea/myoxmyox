@@ -742,10 +742,9 @@ myx_runtime *myx_runtime_create(const char *save_root, const char *active_char_d
     rt->start_time = monotonic_seconds();
     auto stick = std::make_unique<myx::VirtualJoystick>(); rt->joystick = stick.get();
     auto dpad = std::make_unique<myx::DPad>(); rt->dpad = dpad.get();
-    rt->input.register_method("myoxmyox.virtual_joystick",std::move(stick),true,true);
-    rt->input.register_method("myoxmyox.dpad",std::move(dpad),true,true);
+    rt->input.register_method("myoxmyox.virtual_joystick",std::move(stick),true,true,"primary");
+    rt->input.register_method("myoxmyox.dpad",std::move(dpad),true,true,"primary");
     rt->input.attach("myoxmyox.virtual_joystick","default");
-    rt->input.attach("myoxmyox.dpad","default");
     rt->input.subscribe([rt](const myx::InputEvent &e,const myx::InputContext &) {
         if(e.kind==myx::InputKind::DIRECTION_2D&&e.control=="move") {
             rt->move_strafe=e.direction.x*e.amount; rt->move_fwd=e.direction.y*e.amount;
@@ -810,17 +809,14 @@ myx::DPad *myx_runtime_dpad(myx_runtime *rt) { return rt ? rt->dpad : nullptr; }
 
 void myx_runtime_set_move(myx_runtime *rt, float fwd, float strafe) {
     if (!rt) return;
-    const bool stick=rt->input.method_selected("myoxmyox.virtual_joystick","default");
-    const bool pad=rt->input.method_selected("myoxmyox.dpad","default");
-    if(stick) {
-        if(rt->joystick) rt->joystick->set_displacement(strafe,fwd,"default");
-        /* Preserve the original scalar C Game API contract. Native consumers
-           of myx::InputSystem receive the normalized, interceptable event. */
-        rt->move_fwd=fwd; rt->move_strafe=strafe;
-    } else if(!pad) {
-        rt->move_fwd=0; rt->move_strafe=0;
-    }
+    /* Preserve the legacy scalar API as an input source, but route it through
+       the selected joystick and the same interceptor/subscriber pipeline.
+       The runtime subscriber is the sole writer of processed movement state;
+       consumed events therefore cannot overwrite movement with raw values. */
+    if (rt->input.method_selected("myoxmyox.virtual_joystick","default") && rt->joystick)
+        rt->joystick->set_legacy_move(strafe,fwd,"default");
 }
+
 void myx_runtime_set_action(myx_runtime *rt, int action, int down) {
     if (!rt || action < 0 || action >= 8) return;
     rt->action_down[action] = down ? 1 : 0;
