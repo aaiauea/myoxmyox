@@ -59,6 +59,11 @@ public:
      * free() (allocator is malloc). Returns false if unavailable. */
     bool read_pixels(uint8_t **out_rgba, int *out_w, int *out_h);
 
+    /* Write the current framebuffer as RGBA8 into a caller-provided buffer
+     * (at least buf_w * buf_h * 4 bytes). Returns false if unavailable or the
+     * size does not match the render target. */
+    bool read_pixels_into(uint8_t *out_rgba, int buf_w, int buf_h) const;
+
     /* Write the current framebuffer as a PNG file. Returns true on success. */
     bool write_png(const char *path);
 

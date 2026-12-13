@@ -641,6 +641,7 @@ void myx_runtime_set_action(myx_runtime *rt, int action, int down) {
 
 int myx_runtime_tick(myx_runtime *rt, myx_game_entry_info *entry, void *user, double dt) {
     if (!rt || !entry) return -1;
+    if (rt->state == MYX_RT_PAUSED) return 0;
     if (rt->state == MYX_RT_INITIALIZED) rt->state = MYX_RT_RUNNING;
     if (entry->on_update) entry->on_update(user, &rt->api, dt);
     if (entry->on_render) entry->on_render(user, &rt->api);
@@ -652,6 +653,29 @@ int myx_runtime_present(myx_runtime *rt) { (void)rt; return api_present(); }
 int myx_runtime_write_screenshot(myx_runtime *rt, const char *path) {
     if (!rt || !rt->renderer) return -1;
     return rt->renderer->write_png(path) ? 0 : -1;
+}
+
+int myx_runtime_read_pixels(myx_runtime *rt, uint8_t *out_rgba, int buf_w, int buf_h) {
+    if (!rt || !rt->renderer || !out_rgba) return -1;
+    return rt->renderer->read_pixels_into(out_rgba, buf_w, buf_h) ? 0 : -1;
+}
+
+int myx_runtime_width(const myx_runtime *rt) {
+    return (rt && rt->renderer) ? rt->renderer->width() : 0;
+}
+
+int myx_runtime_height(const myx_runtime *rt) {
+    return (rt && rt->renderer) ? rt->renderer->height() : 0;
+}
+
+void myx_runtime_pause(myx_runtime *rt) {
+    if (!rt) return;
+    if (rt->state == MYX_RT_RUNNING) rt->state = MYX_RT_PAUSED;
+}
+
+void myx_runtime_resume(myx_runtime *rt) {
+    if (!rt) return;
+    if (rt->state == MYX_RT_PAUSED) rt->state = MYX_RT_RUNNING;
 }
 
 char *myx_runtime_diagnostics(myx_runtime *rt) {

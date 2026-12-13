@@ -58,4 +58,5 @@ target_include_directories(myxandroid PRIVATE
 target_compile_definitions(myxandroid PRIVATE MYX_HOST_ABI=${MYX_HOST_ABI})
 
 find_library(log-lib log)
-target_link_libraries(myxandroid PRIVATE ${log-lib} ${CMAKE_DL_LIBS})
+find_library(jnigraphics-lib jnigraphics)
+target_link_libraries(myxandroid PRIVATE ${log-lib} ${jnigraphics-lib} ${CMAKE_DL_LIBS})
