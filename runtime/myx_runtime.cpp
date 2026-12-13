@@ -136,6 +136,7 @@ struct myx_runtime {
     /* input */
     float move_fwd = 0.0f, move_strafe = 0.0f;
     int action_down[8] = {0};
+    std::vector<myx_touch_control> touch_controls;
 
     /* paths */
     std::string save_root;
@@ -168,6 +169,7 @@ static myx_node api_build_character_model(myx_world *w, const myx_character *c, 
 static int api_get_part_skin(const myx_character *c, int part, const uint8_t **out_rgba, int *w, int *h);
 static void api_input_get_move(float *fwd, float *strafe);
 static int api_input_is_down(int action);
+static int api_input_touch_control(int action, const char *label, float x, float y, float size, int visible);
 static myx_save *api_save_open(const char *name);
 static size_t api_save_read(myx_save *s, const char *key, void *buf, size_t cap);
 static int api_save_write(myx_save *s, const char *key, const void *buf, size_t len);
@@ -451,6 +453,21 @@ static int api_input_is_down(int action) {
     if (!g_rt || action < 0 || action >= 8) return 0;
     return g_rt->action_down[action];
 }
+static int api_input_touch_control(int action, const char *label, float x, float y, float size, int visible) {
+    if (!g_rt || action < MYX_ACTION_NONE || action >= 8 || !std::isfinite(x) ||
+        !std::isfinite(y) || !std::isfinite(size) || x < 0.f || x > 1.f || y < 0.f || y > 1.f ||
+        size < 0.02f || size > 0.25f) return -1;
+    for (auto &c : g_rt->touch_controls) if (c.action == action) {
+        c.x=x; c.y=y; c.size=size; c.visible=visible != 0;
+        std::snprintf(c.label,sizeof(c.label),"%s",label&&*label?label:(action==MYX_ACTION_NONE?"MOVE":"ACTION"));
+        return 0;
+    }
+    if (action == MYX_ACTION_NONE || g_rt->touch_controls.size() >= 8) return -1;
+    myx_touch_control c{}; c.action=action; c.x=x; c.y=y; c.size=size; c.visible=visible != 0;
+    std::snprintf(c.label,sizeof(c.label),"%s",label&&*label?label:"ACTION");
+    g_rt->touch_controls.push_back(c);
+    return 0;
+}
 
 static myx_save *api_save_open(const char *name) {
     if (!g_rt || !save_name_ok(name, 63)) return nullptr;
@@ -541,6 +558,8 @@ myx_runtime *myx_runtime_create(const char *save_root, const char *active_char_d
     if (!rt) return nullptr;
     rt->save_root = save_root ? save_root : "/tmp/myox_saves";
     rt->char_dir  = active_char_dir ? active_char_dir : "/tmp/myox_chars";
+    rt->touch_controls = {{MYX_ACTION_NONE, "MOVE", 0.14f, 0.84f, 0.085f, 1},
+                          {MYX_ACTION_JUMP, "JUMP", 0.88f, 0.82f, 0.075f, 1}};
     rt->renderer = new (std::nothrow) MyxRenderer(320, 320);
     if (!rt->renderer || !rt->renderer->valid()) {
         delete rt->renderer; rt->renderer = nullptr;
@@ -570,6 +589,7 @@ myx_runtime *myx_runtime_create(const char *save_root, const char *active_char_d
     a.get_part_skin = api_get_part_skin;
     a.input_get_move = api_input_get_move;
     a.input_is_down = api_input_is_down;
+    a.input_touch_control = api_input_touch_control;
     a.save_open = api_save_open;
     a.save_read = api_save_read;
     a.save_write = api_save_write;
@@ -682,6 +702,14 @@ int myx_runtime_set_surface(myx_runtime *rt, void *window) {
 }
 int myx_runtime_hardware_active(const myx_runtime *rt) {
     return rt && rt->renderer && rt->renderer->hardware_active() ? 1 : 0;
+}
+size_t myx_runtime_touch_control_count(const myx_runtime *rt) {
+    return rt ? rt->touch_controls.size() : 0;
+}
+int myx_runtime_touch_control_get(const myx_runtime *rt, size_t index, myx_touch_control *out) {
+    if (!rt || !out || index >= rt->touch_controls.size()) return -1;
+    *out = rt->touch_controls[index];
+    return 0;
 }
 
 void myx_runtime_pause(myx_runtime *rt) {

@@ -136,6 +136,11 @@ struct myx_game_api {
     void (*audio_set_volume)(float v);
     /* Optional tail: check struct_size before use. NULL disables the overlay. */
     void (*set_overlay)(myx_overlay_fn draw, void *user);
+    /* Optional touch-control registration tail. x/y are normalized screen
+     * centers; size is a radius fraction of the shorter screen dimension.
+     * action MYX_ACTION_NONE configures the joystick. */
+    int (*input_touch_control)(int action, const char *label, float x, float y,
+                               float size, int visible);
 };
 
 /* ---- game entry point ----

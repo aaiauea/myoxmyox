@@ -302,6 +302,23 @@ Java_org_myoxmyox_launcher_MyxNative_nativeSetSurface(JNIEnv *env, jobject, jobj
     return result;
 }
 
+JNIEXPORT jfloatArray JNICALL
+Java_org_myoxmyox_launcher_MyxNative_nativeTouchControls(JNIEnv *env, jobject) {
+    std::lock_guard<std::mutex> lock(g_session_mu);
+    if (!g_session.rt) return env->NewFloatArray(0);
+    const size_t count=myx_runtime_touch_control_count(g_session.rt);
+    std::vector<jfloat> values(count*5);
+    for(size_t i=0;i<count;i++){myx_touch_control c{};if(myx_runtime_touch_control_get(g_session.rt,i,&c))continue;size_t o=i*5;values[o]=(jfloat)c.action;values[o+1]=c.x;values[o+2]=c.y;values[o+3]=c.size;values[o+4]=(jfloat)c.visible;}
+    jfloatArray result=env->NewFloatArray((jsize)values.size());if(result&&!values.empty())env->SetFloatArrayRegion(result,0,(jsize)values.size(),values.data());return result;
+}
+JNIEXPORT jobjectArray JNICALL
+Java_org_myoxmyox_launcher_MyxNative_nativeTouchControlLabels(JNIEnv *env,jobject){
+    std::lock_guard<std::mutex> lock(g_session_mu);jclass cls=env->FindClass("java/lang/String");if(!cls)return nullptr;
+    const jsize count=g_session.rt?(jsize)myx_runtime_touch_control_count(g_session.rt):0;jobjectArray out=env->NewObjectArray(count,cls,nullptr);
+    for(jsize i=0;out&&i<count;i++){myx_touch_control c{};if(!myx_runtime_touch_control_get(g_session.rt,(size_t)i,&c)){jstring label=env->NewStringUTF(c.label);env->SetObjectArrayElement(out,i,label);env->DeleteLocalRef(label);}}
+    env->DeleteLocalRef(cls);return out;
+}
+
 JNIEXPORT jboolean JNICALL
 Java_org_myoxmyox_launcher_MyxNative_nativeHardwareActive(JNIEnv *, jobject) {
     std::lock_guard<std::mutex> lock(g_session_mu);

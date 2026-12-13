@@ -27,6 +27,13 @@ typedef enum {
 
 typedef struct myx_runtime myx_runtime;
 
+typedef struct {
+    int action;
+    char label[32];
+    float x, y, size;
+    int visible;
+} myx_touch_control;
+
 /* Create a runtime. `save_root` is a directory where per-game save directories
  * are created; `active_char_dir` is a character-store directory (the active
  * character is loaded from it). */
@@ -73,6 +80,8 @@ int  myx_runtime_resize(myx_runtime *rt, int width, int height);
 /* Attach/detach platform native presentation surface (Android ANativeWindow). */
 int  myx_runtime_set_surface(myx_runtime *rt, void *native_window);
 int  myx_runtime_hardware_active(const myx_runtime *rt);
+size_t myx_runtime_touch_control_count(const myx_runtime *rt);
+int myx_runtime_touch_control_get(const myx_runtime *rt, size_t index, myx_touch_control *out);
 
 /* Pause/resume the runtime state (does not call game callbacks; the caller is
  * responsible for invoking entry->on_pause/on_resume). Ticking a paused runtime

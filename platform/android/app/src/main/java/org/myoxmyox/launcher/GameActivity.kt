@@ -17,7 +17,6 @@ import android.widget.TextView
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
-import kotlin.math.max
 import kotlin.math.min
 
 /**
@@ -55,17 +54,13 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     // Floating-joystick state (read by render thread, written by UI thread).
     @Volatile private var moveFwd = 0f
     @Volatile private var moveStrafe = 0f
-    @Volatile private var hardwarePresented = false
+    private data class TouchControl(val action: Int, val x: Float, val y: Float,
+                                   val size: Float, val visible: Boolean, val label: String)
+    @Volatile private var touchControls: List<TouchControl> = emptyList()
     private var joystickPointerId = -1
     private var joystickAnchorX = 0f
     private var joystickAnchorY = 0f
     private val actionPointers = mutableMapOf<Int, Int>()
-    private val controlPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0x88FFFFFF.toInt(); style = Paint.Style.FILL
-    }
-    private val controlStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xCCFFFFFF.toInt(); style = Paint.Style.STROKE; strokeWidth = 3f
-    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -84,14 +79,23 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             private val edge = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xCCFFFFFF.toInt(); style = Paint.Style.STROKE; strokeWidth = 3f }
             override fun onDraw(canvas: Canvas) {
                 super.onDraw(canvas)
-                val radius = min(width, height) * 0.085f
-                val x = radius * 1.35f; val y = height - radius * 1.35f
-                canvas.drawCircle(x, y, radius, fill); canvas.drawCircle(x, y, radius, edge)
-                canvas.drawCircle(x + moveStrafe * radius * .55f, y - moveFwd * radius * .55f, radius * .36f, edge)
-                val bx = width - radius * 1.5f; val by = height - radius * 1.5f
-                canvas.drawCircle(bx, by, radius * .78f, fill); canvas.drawCircle(bx, by, radius * .78f, edge)
-                fill.color = Color.WHITE; fill.textSize = radius * .25f
-                canvas.drawText("JUMP", bx - radius * .45f, by + radius * .08f, fill)
+                val shortSide = min(width, height).toFloat()
+                for (control in touchControls) {
+                    if (!control.visible) continue
+                    val radius = shortSide * control.size
+                    val x = width * control.x
+                    val y = height * control.y
+                    canvas.drawCircle(x, y, radius, fill)
+                    canvas.drawCircle(x, y, radius, edge)
+                    if (control.action == 0) {
+                        canvas.drawCircle(x + moveStrafe * radius * .55f, y - moveFwd * radius * .55f,
+                            radius * .36f, edge)
+                    } else {
+                        fill.color = Color.WHITE; fill.textSize = radius * .25f
+                        canvas.drawText(control.label, x - radius * .45f, y + radius * .08f, fill)
+                        fill.color = 0x88FFFFFF.toInt()
+                    }
+                }
             }
         }
         controlsOverlay.visibility = View.GONE
@@ -151,7 +155,17 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                 saveRoot.absolutePath,
                 charDir.absolutePath
             )
-            if (result.startsWith("OK")) null else result
+            if (result.startsWith("OK")) {
+                val specs = MyxNative.nativeTouchControls()
+                val labels = MyxNative.nativeTouchControlLabels()
+                touchControls = (0 until specs.size / 5).map { i ->
+                    val o = i * 5
+                    TouchControl(specs[o].toInt(), specs[o + 1], specs[o + 2], specs[o + 3],
+                        specs[o + 4] != 0f, labels.getOrElse(i) { "ACTION" })
+                }
+                runOnUiThread { controlsOverlay.visibility = View.VISIBLE }
+                null
+            } else result
         } catch (e: UnsatisfiedLinkError) {
             "Native core failed to load: ${e.message}"
         } catch (e: Throwable) {
@@ -372,22 +386,14 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             // Forward the current joystick state, then tick + render.
             MyxNative.nativeSetMove(moveFwd, moveStrafe)
             MyxNative.nativeTick(dtSec)
+            controlsOverlay.postInvalidate()
             if (MyxNative.nativeHardwareActive()) {
-                if (!hardwarePresented) {
-                    hardwarePresented = true
-                    controlsOverlay.post { controlsOverlay.visibility = View.VISIBLE }
-                }
-                controlsOverlay.postInvalidate()
                 val frameEnd = System.nanoTime()
                 val sleepNanos = targetFrameNanos - (frameEnd - frameStart)
                 if (sleepNanos > 0) Thread.sleep(sleepNanos / 1_000_000L, (sleepNanos % 1_000_000L).toInt())
                 continue
             }
 
-            if (hardwarePresented) {
-                hardwarePresented = false
-                controlsOverlay.post { controlsOverlay.visibility = View.GONE }
-            }
             if (!MyxNative.nativeReadFrame(bitmap)) {
                 // Session may be gone (shutdown) or a transient read failure.
                 try {
@@ -449,21 +455,6 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
 
         canvas.drawColor(Color.BLACK)
         canvas.drawBitmap(bitmap, null, dstRect, framePaint)
-        val radius = min(cw, ch) * 0.085f
-        val joyX = radius * 1.35f
-        val joyY = ch - radius * 1.35f
-        canvas.drawCircle(joyX, joyY, radius, controlPaint)
-        canvas.drawCircle(joyX, joyY, radius, controlStroke)
-        val knobX = joyX + moveStrafe * radius * 0.55f
-        val knobY = joyY - moveFwd * radius * 0.55f
-        canvas.drawCircle(knobX, knobY, radius * 0.36f, controlStroke)
-        val buttonX = cw - radius * 1.5f
-        val buttonY = ch - radius * 1.5f
-        canvas.drawCircle(buttonX, buttonY, radius * 0.78f, controlPaint)
-        canvas.drawCircle(buttonX, buttonY, radius * 0.78f, controlStroke)
-        canvas.drawText("JUMP", buttonX - radius * 0.45f, buttonY + radius * 0.08f,
-            Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; textSize = radius * 0.25f })
-
         // Letterbox bars are already black from drawColor; draw explicit clear
         // for safety on some devices' partial-canvas implementations.
         if (dx > 0) {
@@ -481,24 +472,41 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         val id = event.getPointerId(index)
         val x = event.getX(index)
         val y = event.getY(index)
-        val radius = min(surfaceView.width, surfaceView.height) * 0.085f
-        val bx = surfaceView.width - radius * 1.5f
-        val by = surfaceView.height - radius * 1.5f
-        if (x >= surfaceView.width * 0.62f && kotlin.math.hypot((x - bx).toDouble(), (y - by).toDouble()) < radius * 1.15) {
-            actionPointers[id] = 5
-            MyxNative.nativeSetAction(5, true)
-        } else if (joystickPointerId < 0) {
-            joystickPointerId = id
-            joystickAnchorX = x
-            joystickAnchorY = y
-            moveFwd = 0f
-            moveStrafe = 0f
+        val shortSide = min(surfaceView.width, surfaceView.height).toFloat()
+        for (control in touchControls.asReversed()) {
+            if (!control.visible || control.action == 0) continue
+            val cx = surfaceView.width * control.x
+            val cy = surfaceView.height * control.y
+            val radius = shortSide * control.size
+            if (kotlin.math.hypot((x - cx).toDouble(), (y - cy).toDouble()) <= radius * 1.2) {
+                actionPointers[id] = control.action
+                if (actionPointers.values.count { it == control.action } == 1)
+                    MyxNative.nativeSetAction(control.action, true)
+                return
+            }
+        }
+        if (joystickPointerId < 0) {
+            val stick = touchControls.firstOrNull { it.visible && it.action == 0 }
+            if (stick != null) {
+                val cx = surfaceView.width * stick.x
+                val cy = surfaceView.height * stick.y
+                val radius = shortSide * stick.size * 1.35f
+                if (kotlin.math.hypot((x - cx).toDouble(), (y - cy).toDouble()) <= radius) {
+                    joystickPointerId = id
+                    joystickAnchorX = cx
+                    joystickAnchorY = cy
+                    moveFwd = 0f
+                    moveStrafe = 0f
+                }
+            }
         }
     }
 
     private fun endPointer(event: MotionEvent, index: Int) {
         val id = event.getPointerId(index)
-        actionPointers.remove(id)?.let { MyxNative.nativeSetAction(it, false) }
+        actionPointers.remove(id)?.let { action ->
+            if (actionPointers.values.none { it == action }) MyxNative.nativeSetAction(action, false)
+        }
         if (joystickPointerId == id) {
             joystickPointerId = -1
             moveFwd = 0f
@@ -517,7 +525,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                 if (idx >= 0) {
                     val dx = event.getX(idx) - joystickAnchorX
                     val dy = event.getY(idx) - joystickAnchorY
-                    val radius = max(surfaceView.width, surfaceView.height) / 6f
+                    val stick = touchControls.firstOrNull { it.visible && it.action == 0 }
+                    val radius = stick?.size?.times(min(surfaceView.width, surfaceView.height)) ?: 0f
                     val dead = radius * 0.12f
                     val ndx = if (abs(dx) < dead) 0f else dx
                     val ndy = if (abs(dy) < dead) 0f else dy

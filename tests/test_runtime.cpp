@@ -93,6 +93,18 @@ static void test_lifecycle_and_loop(const char *save_root, const char *char_dir)
     CHECK(api != nullptr, "api table");
     CHECK(api->struct_size == sizeof(myx_game_api), "api struct_size matches ABI");
     CHECK(api->api_version == MYX_API_VERSION, "api version");
+    CHECK(myx_runtime_touch_control_count(rt) == 2, "default joystick and jump controls exist");
+    CHECK(api->input_touch_control(7, "DASH", 0.75f, 0.7f, 0.06f, 1) == 0,
+          "custom action touch control registers");
+    myx_touch_control touch{};
+    CHECK(myx_runtime_touch_control_count(rt) == 3 &&
+          myx_runtime_touch_control_get(rt, 2, &touch) == 0 && touch.action == 7 &&
+          strcmp(touch.label, "DASH") == 0 && touch.visible, "registered control layout exposed");
+    CHECK(api->input_touch_control(7, "DASH", 0.75f, 0.7f, 0.06f, 0) == 0 &&
+          myx_runtime_touch_control_get(rt, 2, &touch) == 0 && !touch.visible,
+          "registered control can be hidden");
+    CHECK(api->input_touch_control(7, "DASH", 1.5f, 0.7f, 0.06f, 1) == -1,
+          "invalid touch layout rejected");
 
     /* ABI completeness: every declared function pointer must be non-NULL. */
     const void *fns[] = {
@@ -108,6 +120,7 @@ static void test_lifecycle_and_loop(const char *save_root, const char *char_dir)
         (const void *)api->get_active_character, (const void *)api->build_character_model,
         (const void *)api->get_part_skin,
         (const void *)api->input_get_move, (const void *)api->input_is_down,
+        (const void *)api->input_touch_control,
         (const void *)api->save_open, (const void *)api->save_read,
         (const void *)api->save_write, (const void *)api->save_list,
         (const void *)api->save_delete, (const void *)api->save_close,
@@ -117,7 +130,7 @@ static void test_lifecycle_and_loop(const char *save_root, const char *char_dir)
     };
     int nulls = 0;
     for (size_t i = 0; i < sizeof(fns) / sizeof(fns[0]); i++) if (!fns[i]) nulls++;
-    CHECK(nulls == 0, "all 31 api function pointers bound");
+    CHECK(nulls == 0, "all api function pointers bound");
 
     myx_runtime_set_game_id(rt, e->game_id);
     CHECK(myx_runtime_load_active_character(rt) == 0, "load active character");

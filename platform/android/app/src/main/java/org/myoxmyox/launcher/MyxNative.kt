@@ -50,6 +50,8 @@ object MyxNative {
     external fun nativeGetHeight(): Int
     external fun nativeSetSurface(surface: android.view.Surface?): Int
     external fun nativeHardwareActive(): Boolean
+    external fun nativeTouchControls(): FloatArray
+    external fun nativeTouchControlLabels(): Array<String>
     external fun nativeResize(width: Int, height: Int): Int
 
     /** Forward movement input to the Game API (fwd/strafe each in [-1, 1]). */
