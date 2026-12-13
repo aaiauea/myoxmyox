@@ -11,6 +11,7 @@ extern "C" {
 #include "mini3/m3_camera.h"
 #include "mini3/m3_light.h"
 #include "mini3/m3_frame.h"
+#include "mini3/m3_skybox.h"
 #include "mini3/m3_material.h"
 #include "mini3/m3_geometry.h"
 #ifdef __cplusplus
@@ -89,6 +90,7 @@ int MyxRenderer::render() {
     const m3_renderer_interface *ri = (const m3_renderer_interface *)ri_;
     m3_frame frame;
     if (m3_frame_build(&frame, scene_, camera_, lighting_) != 1) return -1;
+    m3_frame_set_skybox(&frame, skybox_);
     ri->begin_frame(be_, &frame);
     int submitted = 0;
     for (size_t i = 0; i < frame.draw_count; i++) {

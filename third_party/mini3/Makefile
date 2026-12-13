@@ -15,11 +15,11 @@ CPPFLAGS  ?= -I include -I tests -I backends
 LDLIBS    ?= -lm
 
 CORE_SRC   := src/m3_math.c src/m3_scene.c src/m3_geometry.c src/m3_material.c \
-              src/m3_texture.c src/m3_light.c src/m3_camera.c src/m3_renderer.c src/m3_frame.c
+              src/m3_texture.c src/m3_light.c src/m3_skybox.c src/m3_camera.c src/m3_renderer.c src/m3_frame.c
 MOCK_SRC   := backends/mock/m3_mock_backend.c
 SW_SRC     := backends/software/m3_software.c
 
-TESTS := math scene geometry_material camera frame mock_backend software_render texture texture_render
+TESTS := math scene geometry_material camera frame mock_backend software_render texture texture_render lighting_skybox
 
 .PHONY: all test test-webgl2 demo texture-demo clean
 

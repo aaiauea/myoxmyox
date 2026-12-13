@@ -69,6 +69,10 @@ int m3_frame_build(m3_frame* out, m3_scene* scene, const m3_camera* camera,
     return 1;
 }
 
+void m3_frame_set_skybox(m3_frame* frame, const m3_skybox* skybox) {
+    if (frame) frame->skybox = skybox;
+}
+
 void m3_frame_free(m3_frame* frame) {
     if (!frame) return;
     free(frame->draws);

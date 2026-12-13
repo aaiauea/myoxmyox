@@ -25,6 +25,9 @@ void         m3_material_destroy(m3_material* material);
 
 m3_vec3          m3_material_diffuse(const m3_material* material);
 m3_shading_mode  m3_material_shading(const m3_material* material);
+/* Additive emission, independent of scene lighting. Defaults to black. */
+void m3_material_set_emissive(m3_material* material, m3_vec3 color);
+m3_vec3 m3_material_emissive(const m3_material* material);
 
 /* Borrowed reference, initially NULL. No ownership transfer or refcounting.
  * Keep the texture alive until detached from ALL materials and no draw uses it.

@@ -315,6 +315,61 @@ Java_org_myoxmyox_launcher_MyxNative_nativeSetAction(JNIEnv *, jobject, jint act
     }
 }
 
+JNIEXPORT jstring JNICALL
+Java_org_myoxmyox_launcher_MyxNative_nativeInputMenuStatus(JNIEnv *env, jobject) {
+    std::lock_guard<std::mutex> lock(g_session_mu);
+    std::string status="The developer has removed all input methods.";
+    if(g_session.rt) status=myx_runtime_input_system(g_session.rt)->menu_status("default");
+    return env->NewStringUTF(status.c_str());
+}
+
+JNIEXPORT jobjectArray JNICALL
+Java_org_myoxmyox_launcher_MyxNative_nativeInputMenuMethods(JNIEnv *env, jobject) {
+    std::lock_guard<std::mutex> lock(g_session_mu);
+    jclass stringClass=env->FindClass("java/lang/String");
+    auto methods=g_session.rt?myx_runtime_input_system(g_session.rt)->menu_methods("default"):std::vector<myx::InputMethodInfo>{};
+    jobjectArray result=env->NewObjectArray((jsize)methods.size(),stringClass,nullptr);
+    for(jsize i=0;i<(jsize)methods.size();++i) {
+        const auto &m=methods[(size_t)i];
+        std::string encoded=m.id+"\t"+m.display_name+"\t"+(m.selected?"1":"0");
+        jstring item=env->NewStringUTF(encoded.c_str()); env->SetObjectArrayElement(result,i,item); env->DeleteLocalRef(item);
+    }
+    env->DeleteLocalRef(stringClass);
+    return result;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_org_myoxmyox_launcher_MyxNative_nativeSelectInputMethod(JNIEnv *env, jobject, jstring id, jboolean selected) {
+    std::lock_guard<std::mutex> lock(g_session_mu);
+    if(!g_session.rt||!id) return JNI_FALSE;
+    const char *chars=env->GetStringUTFChars(id,nullptr); if(!chars)return JNI_FALSE;
+    bool ok=myx_runtime_input_system(g_session.rt)->player_select(chars,"default",selected==JNI_TRUE);
+    env->ReleaseStringUTFChars(id,chars); return ok?JNI_TRUE:JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_org_myoxmyox_launcher_MyxNative_nativeInputMethodSelected(JNIEnv *env, jobject, jstring id) {
+    std::lock_guard<std::mutex> lock(g_session_mu);
+    if(!g_session.rt||!id)return JNI_FALSE;
+    const char *chars=env->GetStringUTFChars(id,nullptr); if(!chars)return JNI_FALSE;
+    bool on=myx_runtime_input_system(g_session.rt)->method_selected(chars,"default");
+    env->ReleaseStringUTFChars(id,chars); return on?JNI_TRUE:JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_org_myoxmyox_launcher_MyxNative_nativeSetDpad(JNIEnv *, jobject, jint mask) {
+    std::lock_guard<std::mutex> lock(g_session_mu);
+    if(g_session.rt) if(auto *pad=myx_runtime_dpad(g_session.rt)) pad->set_buttons((uint8_t)mask,"default");
+}
+
+JNIEXPORT jboolean JNICALL
+Java_org_myoxmyox_launcher_MyxNative_nativeConfigureJoystickSensitivity(JNIEnv *, jobject, jfloat sensitivity) {
+    std::lock_guard<std::mutex> lock(g_session_mu);
+    if(!g_session.rt)return JNI_FALSE;
+    myx::MethodSettings settings; settings.numbers["sensitivity"]=(double)sensitivity;
+    return myx_runtime_input_system(g_session.rt)->player_configure("myoxmyox.virtual_joystick","default",settings)?JNI_TRUE:JNI_FALSE;
+}
+
 JNIEXPORT void JNICALL
 Java_org_myoxmyox_launcher_MyxNative_nativePauseGame(JNIEnv *, jobject) {
     std::lock_guard<std::mutex> lock(g_session_mu);

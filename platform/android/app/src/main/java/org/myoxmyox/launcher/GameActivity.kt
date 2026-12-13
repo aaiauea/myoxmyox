@@ -2,16 +2,22 @@
 package org.myoxmyox.launcher
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
 import android.os.Bundle
+import android.view.Gravity
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.widget.TextView
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.SeekBar
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
@@ -25,12 +31,16 @@ import kotlin.math.min
  * The game is rendered by the mini3 software backend (CPU) into an in-memory
  * RGBA framebuffer. Each frame the framebuffer is copied into a Bitmap and
  * drawn to a SurfaceView, so no Vulkan/GLES is required. A continuous render
- * thread drives the fixed-cadence game loop and forwards touch input as a
- * virtual joystick (drag to move: up=forward, left/right=strafe).
+ * thread drives the fixed-cadence game loop and forwards touch input through
+ * the engine's virtual joystick or D-pad methods. The in-game Menu exposes
+ * only methods allowed by the current input configuration policy.
  */
 class GameActivity : Activity(), SurfaceHolder.Callback {
 
     private lateinit var surfaceView: SurfaceView
+    private lateinit var dpadPanel: LinearLayout
+    @Volatile private var dpadMask = 0
+    @Volatile private var dpadSelectedForUi = false
     private var renderThread: Thread? = null
 
     private val running = AtomicBoolean(false)
@@ -68,7 +78,25 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         surfaceView = SurfaceView(this)
         surfaceView.holder.addCallback(this)
         surfaceView.setOnTouchListener { _, event -> handleTouch(event) }
-        setContentView(surfaceView)
+        val root = FrameLayout(this)
+        root.addView(surfaceView, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+        val menuButton = Button(this).apply {
+            text = "Menu"
+            setOnClickListener { showInputMenu() }
+        }
+        root.addView(menuButton, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP or Gravity.END
+        ).apply { setMargins(12, 24, 12, 0) })
+        dpadPanel = makeDpadPanel()
+        root.addView(dpadPanel, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM or Gravity.END
+        ).apply { setMargins(0, 0, 20, 24) })
+        setContentView(root)
+        refreshInputControls()
 
         // Load the game off the UI thread; start rendering once both the
         // surface and the game are ready. If the Activity is already paused or
@@ -91,9 +119,93 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                         shouldStart = !destroyed.get()
                     }
                 }
-                if (shouldStart) maybeStartRenderThread()
+                if (shouldStart) {
+                    runOnUiThread { if (!destroyed.get()) refreshInputControls() }
+                    maybeStartRenderThread()
+                }
             }
         }, "myx-loader").start()
+    }
+
+    private fun makeDpadPanel(): LinearLayout {
+        val panel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = android.view.View.GONE }
+        fun row(): LinearLayout = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+        val controls = listOf(
+            Triple(0, 1, 1 to "↑"), Triple(1, 0, 4 to "←"),
+            Triple(1, 2, 8 to "→"), Triple(2, 1, 2 to "↓")
+        )
+        for (rowIndex in 0..2) {
+            val controlsRow = row()
+            for (column in 0..2) {
+                val spec = controls.firstOrNull { it.first == rowIndex && it.second == column }
+                val cell = LinearLayout.LayoutParams(dp(58), dp(50)).apply { setMargins(dp(2), dp(2), dp(2), dp(2)) }
+                if (spec == null) {
+                    controlsRow.addView(android.view.View(this), cell)
+                } else {
+                    val (bit, label) = spec.third
+                    val button = Button(this).apply {
+                        text = label
+                        setOnTouchListener { _, event ->
+                            when (event.actionMasked) {
+                                MotionEvent.ACTION_DOWN -> { dpadMask = dpadMask or bit; MyxNative.nativeSetDpad(dpadMask); true }
+                                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { dpadMask = dpadMask and bit.inv(); MyxNative.nativeSetDpad(dpadMask); true }
+                                else -> true
+                            }
+                        }
+                    }
+                    controlsRow.addView(button, cell)
+                }
+            }
+            panel.addView(controlsRow)
+        }
+        return panel
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun refreshInputControls() {
+        if (!::dpadPanel.isInitialized || !gameLoaded) return
+        dpadSelectedForUi = MyxNative.nativeInputMethodSelected("myoxmyox.dpad")
+        dpadPanel.visibility = if (dpadSelectedForUi) android.view.View.VISIBLE else android.view.View.GONE
+        if (dpadPanel.visibility != android.view.View.VISIBLE && dpadMask != 0) {
+            dpadMask = 0
+            MyxNative.nativeSetDpad(0)
+        }
+    }
+
+    private fun showInputMenu() {
+        if (!gameLoaded) return
+        val status = MyxNative.nativeInputMenuStatus()
+        val methods = MyxNative.nativeInputMenuMethods().mapNotNull { encoded ->
+            val parts = encoded.split('\t')
+            if (parts.size < 3) null else Triple(parts[0], parts[1], parts[2] == "1")
+        }
+        val builder = AlertDialog.Builder(this).setTitle("Input methods").setMessage(status)
+        if (methods.isEmpty()) {
+            builder.setPositiveButton("Close", null).show()
+            return
+        }
+        builder.setMultiChoiceItems(methods.map { it.second }.toTypedArray(), methods.map { it.third }.toBooleanArray()) { _, which, checked ->
+            val item = methods[which]
+            MyxNative.nativeSelectInputMethod(item.first, checked)
+            refreshInputControls()
+        }
+        builder.setPositiveButton("Done", null)
+        if (methods.any { it.first == "myoxmyox.virtual_joystick" }) {
+            builder.setNeutralButton("Joystick settings") { _, _ -> showJoystickSettings() }
+        }
+        builder.show()
+    }
+
+    private fun showJoystickSettings() {
+        val slider = SeekBar(this).apply { max = 200; progress = 75 }
+        AlertDialog.Builder(this)
+            .setTitle("Joystick sensitivity")
+            .setMessage("Adjust how quickly the virtual joystick reaches full input.")
+            .setView(slider)
+            .setPositiveButton("Save") { _, _ -> MyxNative.nativeConfigureJoystickSensitivity(0.25f + slider.progress / 100f) }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun showError(msg: String) {
@@ -159,6 +271,15 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     }
 
     override fun onPause() {
+        if (gameLoaded) {
+            dpadMask = 0
+            moveFwd = 0f
+            moveStrafe = 0f
+            try {
+                MyxNative.nativeSetDpad(0)
+                MyxNative.nativeSetMove(0f, 0f)
+            } catch (_: Throwable) { }
+        }
         synchronized(lifecycleLock) {
             activityPaused = true
             if (gameLoaded && !nativePauseApplied) {
@@ -320,8 +441,15 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             // Clamp dt to avoid huge simulation jumps after stalls.
             val dtSec = min(dtNanos, 100_000_000L).toDouble() / 1_000_000_000.0
 
-            // Forward the current joystick state, then tick + render.
+            // Re-submit current states: held input remains explicit in the
+            // event stream, rather than being represented only by stale state.
             MyxNative.nativeSetMove(moveFwd, moveStrafe)
+            val selectedDpad = MyxNative.nativeInputMethodSelected("myoxmyox.dpad")
+            if (selectedDpad != dpadSelectedForUi) {
+                dpadSelectedForUi = selectedDpad
+                runOnUiThread { if (!destroyed.get()) refreshInputControls() }
+            }
+            if (dpadMask != 0) MyxNative.nativeSetDpad(dpadMask)
             MyxNative.nativeTick(dtSec)
 
             if (!MyxNative.nativeReadFrame(bitmap)) {

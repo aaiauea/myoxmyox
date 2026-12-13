@@ -12,6 +12,7 @@ extern "C" {
 #include "mini3/m3_camera.h"
 #include "mini3/m3_light.h"
 #include "mini3/m3_frame.h"
+#include "mini3/m3_skybox.h"
 #include "mini3/m3_material.h"
 #include "mini3/m3_geometry.h"
 #include "mini3/m3_texture.h"
@@ -32,6 +33,7 @@ extern "C" {
 #include <ctime>
 #include <vector>
 #include <string>
+#include <algorithm>
 #include <new>
 #include <csignal>
 #include <dirent.h>
@@ -98,10 +100,25 @@ struct TextureWrap {
 
 /* The opaque Game-API types get their real definitions here (the headers only
  * forward-declare them). */
+struct myx_skybox_impl { m3_skybox *value = nullptr; };
+
+class RuntimeInputMethod final : public myx::InputMethod {
+public:
+    RuntimeInputMethod(std::string id,std::string name):id_(std::move(id)),name_(std::move(name)){}
+    myx::MethodKind kind() const noexcept override { return myx::MethodKind::CUSTOM; }
+    const char *type_id() const noexcept override { return id_.c_str(); }
+    const char *display_name() const noexcept override { return name_.c_str(); }
+    bool configure(const myx::MethodSettings &) override { return true; }
+private:
+    std::string id_,name_;
+};
+
 struct myx_world {
     m3_scene *scene = nullptr;
     m3_camera *camera = nullptr;
     m3_lighting light;
+    m3_skybox *skybox = nullptr;
+    std::vector<myx_skybox_impl *> skyboxes;
     std::vector<m3_mesh *> meshes;
     std::vector<m3_material *> materials;
     std::vector<TextureWrap *> textures;
@@ -120,9 +137,10 @@ static void world_reset(myx_world *w) {
     if (w->camera) m3_camera_destroy(w->camera);
     for (auto *m : w->meshes) m3_mesh_destroy(m);
     for (auto *m : w->materials) m3_material_destroy(m);
+    for (auto *s : w->skyboxes) { if (s) { if (s->value) m3_skybox_destroy(s->value); delete s; } }
     for (auto *t : w->textures) { if (t->tex) m3_texture_destroy(t->tex); free(t->rgba); free(t); }
-    w->scene = nullptr; w->camera = nullptr;
-    w->meshes.clear(); w->materials.clear(); w->textures.clear(); w->bindings.clear();
+    w->scene = nullptr; w->camera = nullptr; w->skybox = nullptr;
+    w->skyboxes.clear(); w->meshes.clear(); w->materials.clear(); w->textures.clear(); w->bindings.clear();
 }
 
 /* ----------------------------- runtime ----------------------------- */
@@ -131,6 +149,10 @@ struct myx_runtime {
     myx_character *character = nullptr;
     MyxRenderer *renderer = nullptr;
     myx_game_api api;
+    myx::InputSystem input{myx::InputPolicy::RESTRICTED};
+    myx::VirtualJoystick *joystick = nullptr;
+    myx::DPad *dpad = nullptr;
+    std::map<std::string,RuntimeInputMethod*> game_input_methods;
     myx_runtime_state_e state = MYX_RT_UNINITIALIZED;
 
     /* input */
@@ -143,6 +165,7 @@ struct myx_runtime {
     std::string game_id;
 
     double start_time = 0.0;
+    uint64_t frame_number = 0;
 };
 
 static myx_runtime *g_rt = nullptr;
@@ -337,6 +360,9 @@ static myx_world *api_world_create(void) {
     m3_lighting_set_ambient(&w->light, M3_VEC3(0.35f,0.35f,0.4f));
     m3_lighting_add_directional(&w->light, M3_VEC3(0.4f,1.0f,0.6f), M3_VEC3(1.0f,0.95f,0.9f));
     m3_lighting_add_directional(&w->light, M3_VEC3(-0.5f,0.3f,-0.6f), M3_VEC3(0.4f,0.45f,0.6f));
+    m3_vec3 p=m3_camera_position(w->camera); m3_quat q=m3_camera_rotation(w->camera);
+    myx::CameraState c; c.position={p.x,p.y,p.z}; c.rotation_xyzw[0]=q.x;c.rotation_xyzw[1]=q.y;c.rotation_xyzw[2]=q.z;c.rotation_xyzw[3]=q.w;c.valid=true;
+    g_rt->input.set_camera(c);
     return (myx_world *)w;
 }
 
@@ -428,6 +454,9 @@ static void api_camera_perspective(float fov_y_deg, float aspect, float near, fl
 static void api_camera_look_at(float ex,float ey,float ez, float tx,float ty,float tz, float ux,float uy,float uz) {
     if (!g_rt || !g_rt->world.camera) return;
     m3_camera_look_at(g_rt->world.camera, M3_VEC3(ex,ey,ez), M3_VEC3(tx,ty,tz), M3_VEC3(ux,uy,uz));
+    m3_vec3 p=m3_camera_position(g_rt->world.camera); m3_quat q=m3_camera_rotation(g_rt->world.camera);
+    myx::CameraState c; c.position={p.x,p.y,p.z}; c.rotation_xyzw[0]=q.x;c.rotation_xyzw[1]=q.y;c.rotation_xyzw[2]=q.z;c.rotation_xyzw[3]=q.w;c.valid=true;
+    g_rt->input.set_camera(c);
 }
 
 static const myx_character *api_get_active_character(void) {
@@ -450,6 +479,78 @@ static void api_input_get_move(float *fwd, float *strafe) {
 static int api_input_is_down(int action) {
     if (!g_rt || action < 0 || action >= 8) return 0;
     return g_rt->action_down[action];
+}
+static void api_input_copy(const myx::InputEvent &src,const myx::InputContext &ctx,myx_input_event *e,myx_input_context *c) {
+    std::memset(e,0,sizeof(*e)); e->struct_size=sizeof(*e); e->kind=(int32_t)src.kind; e->phase=(int32_t)src.phase;
+    e->direction[0]=src.direction.x;e->direction[1]=src.direction.y;e->direction[2]=src.direction.z;
+    e->amount=src.amount;e->scalar=src.scalar;e->active=src.active?1:0;
+    e->control=src.control.c_str();e->custom_type=src.custom_type.c_str();e->method_id=src.method_id.c_str();e->player_id=src.player_id.c_str();e->device=src.device.c_str();
+    e->sequence=src.sequence;e->timestamp_seconds=src.timestamp_seconds;e->custom_data=src.custom.empty()?nullptr:src.custom.data();e->custom_size=src.custom.size();
+    std::memset(c,0,sizeof(*c));
+    c->camera_position[0]=ctx.ccam.position.x;c->camera_position[1]=ctx.ccam.position.y;c->camera_position[2]=ctx.ccam.position.z;
+    for(int i=0;i<4;i++)c->camera_rotation_xyzw[i]=ctx.ccam.rotation_xyzw[i];
+    c->camera_valid=ctx.ccam.valid?1:0;c->frame=ctx.frame;c->time_seconds=ctx.time_seconds;
+}
+static uint64_t api_input_subscribe(myx_input_subscriber_fn callback,void *user) {
+    if(!g_rt||!callback)return 0;
+    return g_rt->input.subscribe([callback,user](const myx::InputEvent &event,const myx::InputContext &context) {
+        myx_input_event e; myx_input_context c; api_input_copy(event,context,&e,&c); callback(&e,&c,user);
+    });
+}
+static uint64_t api_input_intercept(int priority,myx_input_interceptor_fn callback,void *user) {
+    if(!g_rt||!callback)return 0;
+    return g_rt->input.add_interceptor(priority,[callback,user](myx::InputEvent &event,const myx::InputContext &context) {
+        myx_input_event e; myx_input_context c; api_input_copy(event,context,&e,&c); int result=callback(&e,&c,user);
+        event.direction={e.direction[0],e.direction[1],e.direction[2]};event.amount=e.amount;event.scalar=e.scalar;
+        event.active=e.active!=0;
+        if(e.phase>=MYX_INPUT_PRESSED&&e.phase<=MYX_INPUT_VALUE) event.phase=(myx::InputPhase)e.phase;
+        if(e.remap_control) { size_t n=strnlen(e.remap_control,256); if(n>0&&n<256) event.control.assign(e.remap_control,n); }
+        return result==MYX_INPUT_CONSUME?myx::InputDisposition::CONSUME:myx::InputDisposition::PASS;
+    });
+}
+static void api_input_unsubscribe(uint64_t token) { if(g_rt&&token)g_rt->input.unsubscribe(token); }
+static void api_input_set_policy(myx_input_policy policy) {
+    if(!g_rt || policy<MYX_INPUT_POLICY_OPEN || policy>MYX_INPUT_POLICY_NONE) return;
+    g_rt->input.set_policy((myx::InputPolicy)policy);
+}
+static myx_input_policy api_input_get_policy(void) {
+    return g_rt ? (myx_input_policy)g_rt->input.policy() : MYX_INPUT_POLICY_RESTRICTED;
+}
+static int api_input_register_custom_type(const char *type_id) {
+    return g_rt&&type_id&&g_rt->input.register_custom_type(type_id)?1:0;
+}
+static bool input_id_valid(const char *s) {
+    if(!s||!*s||std::strlen(s)>127) return false;
+    for(const unsigned char *p=(const unsigned char*)s;*p;++p) if(*p<0x20||*p==0x7f) return false;
+    return true;
+}
+static int api_input_method_register(const char *id,const char *name,int allowed,int configurable) {
+    if(!g_rt||!input_id_valid(id)||!input_id_valid(name)||g_rt->game_input_methods.count(id)) return 0;
+    auto method=std::make_unique<RuntimeInputMethod>(id,name); auto *raw=method.get();
+    if(!g_rt->input.register_method(id,std::move(method),allowed!=0,configurable!=0)) return 0;
+    g_rt->game_input_methods.emplace(id,raw); return 1;
+}
+static int api_input_method_attach(const char *id,const char *player) {
+    return g_rt&&input_id_valid(id)&&input_id_valid(player)&&g_rt->input.attach(id,player)?1:0;
+}
+static int api_input_method_detach(const char *id,const char *player) {
+    return g_rt&&input_id_valid(id)&&input_id_valid(player)&&g_rt->input.detach(id,player)?1:0;
+}
+static int api_input_method_remove(const char *id) {
+    if(!g_rt||!input_id_valid(id)||!g_rt->input.remove_method(id)) return 0;
+    g_rt->game_input_methods.erase(id); return 1;
+}
+static int api_input_method_emit(const char *id,const char *player,const myx_input_event *src) {
+    if(!g_rt||!input_id_valid(id)||!input_id_valid(player)||!src||src->struct_size<sizeof(myx_input_event)||
+       src->kind<MYX_INPUT_DIRECTION_2D||src->kind>MYX_INPUT_CUSTOM||src->phase<MYX_INPUT_PRESSED||src->phase>MYX_INPUT_VALUE||
+       src->custom_size>1024*1024||(src->custom_size&&!src->custom_data)) return 0;
+    myx::InputEvent e; e.kind=(myx::InputKind)src->kind;e.phase=(myx::InputPhase)src->phase;
+    e.direction={src->direction[0],src->direction[1],src->direction[2]};e.amount=src->amount;e.scalar=src->scalar;e.active=src->active!=0;
+    if(src->control) e.control=src->control;
+    if(src->custom_type) e.custom_type=src->custom_type;
+    if(src->device) e.device=src->device;
+    if(src->custom_size) e.custom.assign(src->custom_data,src->custom_data+src->custom_size);
+    return g_rt->input.emit(id,player,std::move(e))?1:0;
 }
 
 static myx_save *api_save_open(const char *name) {
@@ -518,11 +619,45 @@ static void api_set_overlay(myx_overlay_fn draw, void *user) {
     if (g_rt && g_rt->renderer) g_rt->renderer->set_overlay(draw, user);
 }
 
+static void api_lighting_set_ambient(myx_world *w,float r,float g,float b) {
+    if(w) m3_lighting_set_ambient(&w->light,M3_VEC3(r,g,b));
+}
+static int api_lighting_add_directional(myx_world *w,float dx,float dy,float dz,float r,float g,float b) {
+    return w ? m3_lighting_add_directional(&w->light,M3_VEC3(dx,dy,dz),M3_VEC3(r,g,b)) : -1;
+}
+static int api_lighting_add_point(myx_world *w,float x,float y,float z,float r,float g,float b,float ca,float la,float qa) {
+    return w ? m3_lighting_add_point(&w->light,M3_VEC3(x,y,z),M3_VEC3(r,g,b),ca,la,qa) : -1;
+}
+static void api_material_set_emissive(myx_material m,float r,float g,float b) {
+    if(m) m3_material_set_emissive((m3_material*)m,M3_VEC3(r,g,b));
+}
+static myx_skybox api_skybox_create_solid(float r,float g,float b) {
+    if(!g_rt) return nullptr;
+    myx_skybox_impl *wrap=new(std::nothrow) myx_skybox_impl(); if(!wrap) return nullptr;
+    wrap->value=m3_skybox_create_solid(M3_VEC3(r,g,b)); if(!wrap->value){delete wrap;return nullptr;}
+    g_rt->world.skyboxes.push_back(wrap); return wrap;
+}
+static myx_skybox api_skybox_create_gradient(float br,float bg,float bb,float tr,float tg,float tb) {
+    if(!g_rt) return nullptr;
+    myx_skybox_impl *wrap=new(std::nothrow) myx_skybox_impl(); if(!wrap) return nullptr;
+    wrap->value=m3_skybox_create_gradient(M3_VEC3(br,bg,bb),M3_VEC3(tr,tg,tb)); if(!wrap->value){delete wrap;return nullptr;}
+    g_rt->world.skyboxes.push_back(wrap); return wrap;
+}
+static void api_skybox_destroy(myx_skybox sky) {
+    if(!sky) return;
+    if(g_rt){ if(g_rt->world.skybox==sky->value)g_rt->world.skybox=nullptr;
+        auto &v=g_rt->world.skyboxes; v.erase(std::remove(v.begin(),v.end(),sky),v.end()); }
+    if(sky->value) m3_skybox_destroy(sky->value);
+    delete sky;
+}
+static void api_world_set_skybox(myx_world *w,myx_skybox sky) { if(w)w->skybox=sky?sky->value:nullptr; }
+
 static int api_present(void) {
     if (!g_rt || !g_rt->renderer) return -1;
     g_rt->renderer->set_scene(g_rt->world.scene);
     g_rt->renderer->set_camera(g_rt->world.camera);
     g_rt->renderer->set_lighting(&g_rt->world.light);
+    g_rt->renderer->set_skybox(g_rt->world.skybox);
     return g_rt->renderer->render();
 }
 static double api_get_time(void) {
@@ -578,6 +713,25 @@ myx_runtime *myx_runtime_create(const char *save_root, const char *active_char_d
     a.save_close = api_save_close;
     a.present = api_present;
     a.set_overlay = api_set_overlay;
+    a.lighting_set_ambient = api_lighting_set_ambient;
+    a.lighting_add_directional = api_lighting_add_directional;
+    a.lighting_add_point = api_lighting_add_point;
+    a.material_set_emissive = api_material_set_emissive;
+    a.skybox_create_solid = api_skybox_create_solid;
+    a.skybox_create_gradient = api_skybox_create_gradient;
+    a.skybox_destroy = api_skybox_destroy;
+    a.world_set_skybox = api_world_set_skybox;
+    a.input_subscribe = api_input_subscribe;
+    a.input_intercept = api_input_intercept;
+    a.input_unsubscribe = api_input_unsubscribe;
+    a.input_set_policy = api_input_set_policy;
+    a.input_get_policy = api_input_get_policy;
+    a.input_register_custom_type = api_input_register_custom_type;
+    a.input_method_register = api_input_method_register;
+    a.input_method_attach = api_input_method_attach;
+    a.input_method_detach = api_input_method_detach;
+    a.input_method_remove = api_input_method_remove;
+    a.input_method_emit = api_input_method_emit;
     a.get_time = api_get_time;
     a.audio_play_sfx = api_audio_play_sfx;
     a.audio_play_music = api_audio_play_music;
@@ -586,6 +740,22 @@ myx_runtime *myx_runtime_create(const char *save_root, const char *active_char_d
     g_rt = rt;
     rt->state = MYX_RT_INITIALIZED;
     rt->start_time = monotonic_seconds();
+    auto stick = std::make_unique<myx::VirtualJoystick>(); rt->joystick = stick.get();
+    auto dpad = std::make_unique<myx::DPad>(); rt->dpad = dpad.get();
+    rt->input.register_method("myoxmyox.virtual_joystick",std::move(stick),true,true);
+    rt->input.register_method("myoxmyox.dpad",std::move(dpad),true,true);
+    rt->input.attach("myoxmyox.virtual_joystick","default");
+    rt->input.attach("myoxmyox.dpad","default");
+    rt->input.subscribe([rt](const myx::InputEvent &e,const myx::InputContext &) {
+        if(e.kind==myx::InputKind::DIRECTION_2D&&e.control=="move") {
+            rt->move_strafe=e.direction.x*e.amount; rt->move_fwd=e.direction.y*e.amount;
+        } else if(e.kind==myx::InputKind::BUTTON) {
+            int action=-1;
+            if(e.control=="up") action=MYX_ACTION_UP; else if(e.control=="down") action=MYX_ACTION_DOWN;
+            else if(e.control=="left") action=MYX_ACTION_LEFT; else if(e.control=="right") action=MYX_ACTION_RIGHT;
+            if(action>=0&&action<8) rt->action_down[action]=e.active?1:0;
+        }
+    });
     return rt;
 }
 
@@ -634,9 +804,22 @@ const myx_game_api *myx_runtime_api(myx_runtime *rt) { return rt ? &rt->api : nu
 
 myx_runtime_state_e myx_runtime_state(const myx_runtime *rt) { return rt ? rt->state : MYX_RT_UNINITIALIZED; }
 
+myx::InputSystem *myx_runtime_input_system(myx_runtime *rt) { return rt ? &rt->input : nullptr; }
+myx::VirtualJoystick *myx_runtime_virtual_joystick(myx_runtime *rt) { return rt ? rt->joystick : nullptr; }
+myx::DPad *myx_runtime_dpad(myx_runtime *rt) { return rt ? rt->dpad : nullptr; }
+
 void myx_runtime_set_move(myx_runtime *rt, float fwd, float strafe) {
     if (!rt) return;
-    rt->move_fwd = fwd; rt->move_strafe = strafe;
+    const bool stick=rt->input.method_selected("myoxmyox.virtual_joystick","default");
+    const bool pad=rt->input.method_selected("myoxmyox.dpad","default");
+    if(stick) {
+        if(rt->joystick) rt->joystick->set_displacement(strafe,fwd,"default");
+        /* Preserve the original scalar C Game API contract. Native consumers
+           of myx::InputSystem receive the normalized, interceptable event. */
+        rt->move_fwd=fwd; rt->move_strafe=strafe;
+    } else if(!pad) {
+        rt->move_fwd=0; rt->move_strafe=0;
+    }
 }
 void myx_runtime_set_action(myx_runtime *rt, int action, int down) {
     if (!rt || action < 0 || action >= 8) return;
@@ -647,6 +830,11 @@ int myx_runtime_tick(myx_runtime *rt, myx_game_entry_info *entry, void *user, do
     if (!rt || !entry) return -1;
     if (rt->state == MYX_RT_PAUSED) return 0;
     if (rt->state == MYX_RT_INITIALIZED) rt->state = MYX_RT_RUNNING;
+    rt->input.set_update_context(++rt->frame_number,monotonic_seconds()-rt->start_time);
+    if (rt->world.camera) {
+        m3_vec3 p=m3_camera_position(rt->world.camera); m3_quat q=m3_camera_rotation(rt->world.camera);
+        myx::CameraState c; c.position={p.x,p.y,p.z}; c.rotation_xyzw[0]=q.x;c.rotation_xyzw[1]=q.y;c.rotation_xyzw[2]=q.z;c.rotation_xyzw[3]=q.w;c.valid=true; rt->input.set_camera(c);
+    }
     if (entry->on_update) entry->on_update(user, &rt->api, dt);
     if (entry->on_render) entry->on_render(user, &rt->api);
     return api_present();
@@ -689,7 +877,9 @@ char *myx_runtime_diagnostics(myx_runtime *rt) {
                     "  backends available: mock, software\n"
                     "  native GPU backend: absent (CPU software backend used)\n"
                     "  shading modes: flat, gouraud\n"
-                    "  max directional lights: 4\n"
+                    "  max directional lights: 4, max point lights: 8\n"
+                    "  software skyboxes: solid, gradient, cubemap\n"
+                    "  material emission: supported\n"
                     "  texture update: recreate-only (see ADR 0002)\n";
     char *out = (char *)malloc(strlen(s) + 1);
     if (out) strcpy(out, s);
