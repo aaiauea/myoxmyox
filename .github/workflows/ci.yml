@@ -96,6 +96,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          trap 'result=$?; timeout 10s adb -s emulator-5554 logcat -d > /tmp/myx-emulator-logcat.txt 2>/dev/null || true; echo "::error title=Emulator smoke diagnostics::$(grep -E "MYX_GLES|FATAL EXCEPTION|Error|error|failed|Failed" /tmp/myx-emulator.log /tmp/myx-emulator-logcat.txt 2>/dev/null | tail -n 40 | tr "\\n" ";" | sed "s/%/%25/g;s/;/ %0A/g")"; cat /tmp/myx-emulator.log; exit "$result"' ERR
           echo no | timeout 60s avdmanager create avd -n myx-ci -k "system-images;android-34;google_apis;x86_64" --device pixel_2
           emulator -avd myx-ci -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -accel off > /tmp/myx-emulator.log 2>&1 &
           timeout 180s adb -s emulator-5554 wait-for-device || { cat /tmp/myx-emulator.log; exit 1; }
