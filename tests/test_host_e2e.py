@@ -25,7 +25,7 @@ def png_dimensions_and_variance(path):
     with open(path, "rb") as f:
         data = f.read()
     if data[:8] != b"\x89PNG\r\n\x1a\n":
-        return None, None, None
+        return None, None, None, b""
     w = h = None
     idat = b""
     p = 8
@@ -69,7 +69,7 @@ def png_dimensions_and_variance(path):
         prev = row
     flat = b"".join(pixels)
     vals = set(flat)
-    return w, h, len(vals)
+    return w, h, len(vals), flat
 
 
 def main():
@@ -126,7 +126,8 @@ def main():
         vis = int(m[0].split("visible_pixels=")[1].split()[0]) if m else 0
         check(vis > 500, "character rendered (visible pixels = %d)" % vis)
 
-        w, h, variance = png_dimensions_and_variance(shot)
+        w, h, variance, rgba = png_dimensions_and_variance(shot)
+        check(bytes.fromhex('55ffccff') in rgba, "displacement indicator composited into PNG")
         check(w == 320 and h == 320, "screenshot is 320x320")
         check(variance is not None and variance > 16,
               "screenshot decodes and is not blank (%d distinct byte values)" % (variance or 0))

@@ -21,6 +21,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "myx_2d.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -133,6 +134,8 @@ struct myx_game_api {
     int  (*audio_play_sfx)(const char *name);
     int  (*audio_play_music)(const char *name, int loop);
     void (*audio_set_volume)(float v);
+    /* Optional tail: check struct_size before use. NULL disables the overlay. */
+    void (*set_overlay)(myx_overlay_fn draw, void *user);
 };
 
 /* ---- game entry point ----

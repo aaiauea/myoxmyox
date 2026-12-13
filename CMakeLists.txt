@@ -12,10 +12,10 @@
 # The Android app has its own Gradle/NDK build under platform/android (see
 # docs/building.md for its verification status).
 #
-# Note on mini3: third_party/mini3 is vendored READ-ONLY. Its own CMakeLists /
+# Note on mini3: third_party/mini3 is vendored (see docs/mini3-integration.md). Its own CMakeLists /
 # Makefile reference example and test files that are deliberately not vendored,
 # so we compile the mini3 sources we need into the 'myxmini3' wrapper target
-# instead of add_subdirectory()-ing the upstream build. We never modify mini3.
+# instead of add_subdirectory()-ing the upstream build.
 
 cmake_minimum_required(VERSION 3.20)
 project(myoxmyox VERSION 0.1.0 LANGUAGES C CXX
@@ -41,7 +41,7 @@ if(MYX_WARNINGS_AS_ERRORS)
   add_compile_options(-Werror)
 endif()
 
-# ---------------------------------------------------------------- mini3 (vendored, read-only)
+# ---------------------------------------------------------------- mini3 (vendored)
 # mini3 core + the software (CPU) reference backend. Compiled here because the
 # upstream build files reference files that are not vendored (see header note).
 add_library(myxmini3 STATIC
@@ -82,6 +82,11 @@ add_library(myx_character STATIC
 )
 target_include_directories(myx_character PUBLIC ${CMAKE_SOURCE_DIR}/character)
 
+# ---------------------------------------------------------------- independent 2D renderer
+add_library(myx_2d STATIC renderer/myx_2d.cpp renderer/myx_2d_cpu.cpp renderer/myx_png.c)
+target_include_directories(myx_2d PUBLIC game_api)
+target_include_directories(myx_2d SYSTEM PRIVATE third_party/stb)
+
 # ---------------------------------------------------------------- renderer wrapper (C++)
 add_library(myx_renderer STATIC
   renderer/myx_renderer.cpp
@@ -90,7 +95,7 @@ target_include_directories(myx_renderer PUBLIC
   ${CMAKE_SOURCE_DIR}/renderer
   ${CMAKE_SOURCE_DIR}/third_party/stb
 )
-target_link_libraries(myx_renderer PUBLIC myxmini3)
+target_link_libraries(myx_renderer PUBLIC myxmini3 myx_2d)
 
 # ---------------------------------------------------------------- runtime (C++)
 add_library(myx_runtime STATIC

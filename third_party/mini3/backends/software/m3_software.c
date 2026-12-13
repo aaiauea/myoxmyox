@@ -7,7 +7,7 @@
  *   shading, rasterization with z-buffer
  *
  * Limitations (deliberate, for a reference backend):
- *   - no backface culling or clipping — convex geometry only
+ *   - no backface culling
  *   - no depth test precision beyond float32
  *   - fixed coordinate space: clip -> ndc -> screen (OpenGL-style, ndc z in [-1,1])
  */
@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <float.h>
 #include <stdio.h>
 
 #define M3_MAX_VERTICES 65536
@@ -151,12 +152,292 @@ static void sw_clip_transform(m3_mat4 composite, m3_vec3 local, float out[4]) {
     out[0] = x; out[1] = y; out[2] = z; out[3] = w;
 }
 
+typedef struct {
+    float clip[4];
+    double color[3]; /* straight RGB, or its homogeneous numerator at w == 0 */
+    float uv[2];
+} sw_vertex;
+
+static int sw_vertex_is_finite(const sw_vertex* vertex) {
+    for (int i = 0; i < 4; i++) if (!isfinite(vertex->clip[i])) return 0;
+    for (int i = 0; i < 3; i++) if (!isfinite(vertex->color[i])) return 0;
+    for (int i = 0; i < 2; i++) if (!isfinite(vertex->uv[i])) return 0;
+    return 1;
+}
+
+static int sw_same_vertex(const sw_vertex* a, const sw_vertex* b) {
+    for (int i = 0; i < 4; i++) if (a->clip[i] != b->clip[i]) return 0;
+    for (int i = 0; i < 3; i++) if (a->color[i] != b->color[i]) return 0;
+    for (int i = 0; i < 2; i++) if (a->uv[i] != b->uv[i]) return 0;
+    return 1;
+}
+
+/* Screen-linear C(t) = ((1-t) wA CA + t wB CB) / w(t). At a temporary
+   w == 0 intersection keep the numerator instead of dividing. It can be
+   nonzero and must participate in subsequent clipping passes. */
+static int sw_interpolate_vertex(const sw_vertex* a, const sw_vertex* b, double clip_t,
+                                 sw_vertex* out) {
+    if (clip_t <= 0.0) {
+        *out = *a;
+        return 1;
+    }
+    if (clip_t >= 1.0) {
+        *out = *b;
+        return 1;
+    }
+    for (int i = 0; i < 4; i++)
+        out->clip[i] = (float)((1.0 - clip_t) * (double)a->clip[i] + clip_t * (double)b->clip[i]);
+
+    double wa = a->clip[3], wb = b->clip[3], w = out->clip[3];
+    if (w == 0.0) {
+        for (int i = 0; i < 3; i++) {
+            double na = wa == 0.0 ? a->color[i] : wa * a->color[i];
+            double nb = wb == 0.0 ? b->color[i] : wb * b->color[i];
+            out->color[i] = (1.0 - clip_t) * na + clip_t * nb;
+        }
+    } else {
+        /* Retain the existing projected fraction and float rounding for
+           ordinary edges. A zero-w endpoint already stores its numerator. */
+        double fa, fb;
+        if (wa == 0.0) {
+            fa = (1.0 - clip_t) / w;
+            fb = 1.0;
+        } else if (wb == 0.0) {
+            fa = 1.0;
+            fb = clip_t / w;
+        } else {
+            fb = clip_t * wb / w;
+            fa = 1.0 - fb;
+        }
+        for (int i = 0; i < 3; i++) {
+            double color = fa * a->color[i] + fb * b->color[i];
+            if (!isfinite(color) || fabs(color) > FLT_MAX) return 0;
+            out->color[i] = (float)color;
+        }
+    }
+    for (int i = 0; i < 2; i++)
+        out->uv[i] = (float)((1.0 - clip_t) * (double)a->uv[i] + clip_t * (double)b->uv[i]);
+    return sw_vertex_is_finite(out);
+}
+
+/* A convex triangle clipped by one half-space gains at most one vertex.
+   Thus three initial vertices plus six clip planes require at most nine. */
+#define SW_CLIP_MAX_VERTICES (3 + 6)
+
+typedef enum {
+    SW_CLIP_LEFT,
+    SW_CLIP_RIGHT,
+    SW_CLIP_BOTTOM,
+    SW_CLIP_TOP,
+    SW_CLIP_NEAR,
+    SW_CLIP_FAR
+} sw_clip_plane;
+
+static double sw_clip_distance(const sw_vertex* vertex, sw_clip_plane plane) {
+    const double x = vertex->clip[0], y = vertex->clip[1];
+    const double z = vertex->clip[2], w = vertex->clip[3];
+    switch (plane) {
+        case SW_CLIP_LEFT:   return x + w;
+        case SW_CLIP_RIGHT:  return w - x;
+        case SW_CLIP_BOTTOM: return y + w;
+        case SW_CLIP_TOP:    return w - y;
+        case SW_CLIP_NEAR:   return z + w;
+        case SW_CLIP_FAR:    return w - z;
+    }
+    return -1.0;
+}
+
+static void sw_clip_snap_to_plane(sw_vertex* vertex, sw_clip_plane plane) {
+    /* Make generated vertices exactly satisfy the active plane, avoiding
+       round-off excursions that could reappear in later clipping passes. */
+    switch (plane) {
+        case SW_CLIP_LEFT:   vertex->clip[0] = -vertex->clip[3]; break;
+        case SW_CLIP_RIGHT:  vertex->clip[0] =  vertex->clip[3]; break;
+        case SW_CLIP_BOTTOM: vertex->clip[1] = -vertex->clip[3]; break;
+        case SW_CLIP_TOP:    vertex->clip[1] =  vertex->clip[3]; break;
+        case SW_CLIP_NEAR:   vertex->clip[2] = -vertex->clip[3]; break;
+        case SW_CLIP_FAR:    vertex->clip[2] =  vertex->clip[3]; break;
+    }
+}
+
+static int sw_clip_append(sw_vertex polygon[SW_CLIP_MAX_VERTICES], size_t* count,
+                          const sw_vertex* vertex) {
+    if (*count > 0 && sw_same_vertex(&polygon[*count - 1], vertex)) return 1;
+    if (*count >= SW_CLIP_MAX_VERTICES) return 0;
+    polygon[(*count)++] = *vertex;
+    return 1;
+}
+
+/* One Sutherland-Hodgman pass, including points on the plane. */
+static size_t sw_clip_polygon_plane(const sw_vertex* input, size_t input_count,
+                                    sw_vertex output[SW_CLIP_MAX_VERTICES],
+                                    sw_clip_plane plane) {
+    if (input_count == 0) return 0;
+    size_t output_count = 0;
+    size_t previous = input_count - 1;
+    double previous_distance = sw_clip_distance(&input[previous], plane);
+    if (!isfinite(previous_distance)) return 0;
+    int previous_inside = previous_distance >= 0.0;
+
+    for (size_t current = 0; current < input_count; current++) {
+        double current_distance = sw_clip_distance(&input[current], plane);
+        if (!isfinite(current_distance)) return 0;
+        int current_inside = current_distance >= 0.0;
+        if (previous_inside != current_inside) {
+            double denominator = previous_distance - current_distance;
+            if (!isfinite(denominator) || denominator == 0.0) return 0;
+            double clip_t = previous_distance / denominator;
+            if (!isfinite(clip_t)) return 0;
+            if (clip_t < 0.0) clip_t = 0.0;
+            if (clip_t > 1.0) clip_t = 1.0;
+            sw_vertex intersection;
+            if (!sw_interpolate_vertex(&input[previous], &input[current], clip_t,
+                                       &intersection)) return 0;
+            sw_clip_snap_to_plane(&intersection, plane);
+            if (!sw_vertex_is_finite(&intersection) ||
+                !sw_clip_append(output, &output_count, &intersection)) return 0;
+        }
+        if (current_inside &&
+            !sw_clip_append(output, &output_count, &input[current])) return 0;
+        previous = current;
+        previous_distance = current_distance;
+        previous_inside = current_inside;
+    }
+    if (output_count > 1 && sw_same_vertex(&output[0], &output[output_count - 1]))
+        output_count--;
+    return output_count;
+}
+
+/* After all six planes, |x|, |y|, |z| <= w. A vertex with w == 0
+   can only be the origin: it contributes no projected extent. Remove it
+   before choosing the fan anchor, never during intermediate passes. */
+static size_t sw_finish_polygon(sw_vertex* polygon, size_t count) {
+    size_t kept = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (polygon[i].clip[3] > 0.0f) polygon[kept++] = polygon[i];
+    }
+    return kept;
+}
+
+static size_t sw_clip_triangle(const sw_vertex triangle[3],
+                               sw_vertex polygon[SW_CLIP_MAX_VERTICES]) {
+    sw_vertex scratch[SW_CLIP_MAX_VERTICES];
+    for (int i = 0; i < 3; i++) {
+        if (!sw_vertex_is_finite(&triangle[i])) return 0;
+        polygon[i] = triangle[i];
+        /* An original eye-plane vertex has finite color, hence w*C = 0. */
+        if (polygon[i].clip[3] == 0.0f)
+            memset(polygon[i].color, 0, sizeof(polygon[i].color));
+    }
+    size_t count = 3;
+    for (int plane = SW_CLIP_LEFT; plane <= SW_CLIP_FAR && count; plane++) {
+        count = sw_clip_polygon_plane(polygon, count, scratch, (sw_clip_plane)plane);
+        memcpy(polygon, scratch, sizeof(sw_vertex) * count);
+    }
+    return sw_finish_polygon(polygon, count);
+}
+
+static void sw_rasterize_triangle(m3_software* backend, int width, int height,
+                                  const m3_texture* texture, const sw_vertex triangle[3]) {
+    double inv_w[3];
+    float ndc_x[3], ndc_y[3], ndc_z[3], sx[3], sy[3];
+    for (int i = 0; i < 3; i++) {
+        if (!sw_vertex_is_finite(&triangle[i]) || !(triangle[i].clip[3] > 0.0f)) return;
+        /* Keep ordinary float rounding; tiny positive w may need a wider
+           reciprocal. Do not move the clip boundary to a fixed epsilon. */
+        float w = triangle[i].clip[3];
+        inv_w[i] = w < FLT_MIN ? 1.0 / (double)w : 1.0f / w;
+        if (!isfinite(inv_w[i])) return;
+        ndc_x[i] = triangle[i].clip[0] * inv_w[i];
+        ndc_y[i] = triangle[i].clip[1] * inv_w[i];
+        ndc_z[i] = triangle[i].clip[2] * inv_w[i];
+        if (!isfinite(ndc_x[i]) || !isfinite(ndc_y[i]) || !isfinite(ndc_z[i])) return;
+        sx[i] = (ndc_x[i] * 0.5f + 0.5f) * (float)width;
+        sy[i] = (1.0f - (ndc_y[i] * 0.5f + 0.5f)) * (float)height;
+        if (!isfinite(sx[i]) || !isfinite(sy[i])) return;
+    }
+
+    /* Reject wholly offscreen bounds before converting to int, then clamp the
+       finite bounds so even extreme but valid projected coordinates are safe. */
+    float min_screen_x = fminf(fminf(sx[0], sx[1]), sx[2]);
+    float max_screen_x = fmaxf(fmaxf(sx[0], sx[1]), sx[2]);
+    float min_screen_y = fminf(fminf(sy[0], sy[1]), sy[2]);
+    float max_screen_y = fmaxf(fmaxf(sy[0], sy[1]), sy[2]);
+    if (max_screen_x < 0.0f || min_screen_x >= (float)width ||
+        max_screen_y < 0.0f || min_screen_y >= (float)height) return;
+    int minx = (int)floorf(fmaxf(min_screen_x, 0.0f));
+    int maxx = (int)ceilf(fminf(max_screen_x, (float)(width - 1)));
+    int miny = (int)floorf(fmaxf(min_screen_y, 0.0f));
+    int maxy = (int)ceilf(fminf(max_screen_y, (float)(height - 1)));
+    if (minx > maxx || miny > maxy) return;
+
+    /* Compute screen-space barycentrics in double precision; the denominator
+       is proportional to squared area and also rejects degenerate triangles. */
+    double v0x = (double)sx[1] - sx[0], v0y = (double)sy[1] - sy[0];
+    double v1x = (double)sx[2] - sx[0], v1y = (double)sy[2] - sy[0];
+    double dot00 = v0x * v0x + v0y * v0y;
+    double dot01 = v0x * v1x + v0y * v1y;
+    double dot11 = v1x * v1x + v1y * v1y;
+    double denominator = dot00 * dot11 - dot01 * dot01;
+    if (!isfinite(denominator) || fabs(denominator) < 1e-12) return;
+
+    for (int y = miny; y <= maxy; y++) {
+        for (int x = minx; x <= maxx; x++) {
+            double px = (double)x + 0.5, py = (double)y + 0.5;
+            double v2x = px - sx[0], v2y = py - sy[0];
+            double dot02 = v0x * v2x + v0y * v2y;
+            double dot12 = v1x * v2x + v1y * v2y;
+            double lw1 = (dot11 * dot02 - dot01 * dot12) / denominator;
+            double lw2 = (dot00 * dot12 - dot01 * dot02) / denominator;
+            double lw0 = 1.0 - lw1 - lw2;
+            if (!isfinite(lw0) || !isfinite(lw1) || !isfinite(lw2) ||
+                lw0 < -0.001 || lw1 < -0.001 || lw2 < -0.001) continue;
+
+            float cr = (float)(triangle[0].color[0] * lw0 + triangle[1].color[0] * lw1 + triangle[2].color[0] * lw2);
+            float cg = (float)(triangle[0].color[1] * lw0 + triangle[1].color[1] * lw1 + triangle[2].color[1] * lw2);
+            float cb = (float)(triangle[0].color[2] * lw0 + triangle[1].color[2] * lw1 + triangle[2].color[2] * lw2);
+
+            /* NDC z is already divided by clip w. Unlike ordinary varyings,
+               projected depth is affine in screen space and must not be
+               perspective-corrected a second time. */
+            float depth = (float)(lw0 * ndc_z[0] + lw1 * ndc_z[1] + lw2 * ndc_z[2]);
+            if (!isfinite(cr) || !isfinite(cg) || !isfinite(cb) || !isfinite(depth)) continue;
+
+            int pixel_idx = y * width + x;
+            if (depth < backend->zbuffer[pixel_idx]) {
+                /* UVs are ordinary varyings and retain perspective correction. */
+                double perspective_denominator = lw0 * inv_w[0] + lw1 * inv_w[1] + lw2 * inv_w[2];
+                if (texture && perspective_denominator > 1e-12) {
+                    double u_numerator = lw0 * inv_w[0] * triangle[0].uv[0] +
+                                         lw1 * inv_w[1] * triangle[1].uv[0] +
+                                         lw2 * inv_w[2] * triangle[2].uv[0];
+                    double v_numerator = lw0 * inv_w[0] * triangle[0].uv[1] +
+                                         lw1 * inv_w[1] * triangle[1].uv[1] +
+                                         lw2 * inv_w[2] * triangle[2].uv[1];
+                    float u = (float)(u_numerator / perspective_denominator);
+                    float v = (float)(v_numerator / perspective_denominator);
+                    if (!isfinite(u) || !isfinite(v)) continue;
+                    float rgba[4];
+                    m3_texture_sample(texture, u, v, rgba);
+                    cr *= rgba[0]; cg *= rgba[1]; cb *= rgba[2];
+                }
+                if (!isfinite(cr) || !isfinite(cg) || !isfinite(cb)) continue;
+                backend->zbuffer[pixel_idx] = depth;
+                backend->buffer[pixel_idx * 3 + 0] = sw_clamp01(cr);
+                backend->buffer[pixel_idx * 3 + 1] = sw_clamp01(cg);
+                backend->buffer[pixel_idx * 3 + 2] = sw_clamp01(cb);
+            }
+        }
+    }
+}
+
 static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_item* draw,
                       void* geometry_ptr, void* shader_ptr) {
     m3_software* backend = (m3_software*)backend_ptr;
     sw_geometry* geometry = (sw_geometry*)geometry_ptr;
     sw_shader* shader = (sw_shader*)shader_ptr;
-    if (!backend || !frame || !draw || !geometry || !shader) return;
+    if (!backend || !backend->buffer || !backend->zbuffer || !frame || !draw ||
+        !geometry || !shader) return;
     const m3_material* material = draw->material;
     if (!material) return;
     m3_vec3 diffuse = m3_material_diffuse(material);
@@ -165,60 +446,47 @@ static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_it
     /* composite = proj * view * model */
     m3_mat4 view_model = m3_mat4_multiply(frame->view, draw->model);
     m3_mat4 composite = m3_mat4_multiply(frame->proj, view_model);
-
     m3_mat4 normal_mat = m3_mat4_normal_matrix(draw->model);
 
-    int w = backend->width, h = backend->height;
-    if (w <= 0 || h <= 0) return;
+    int width = backend->width, height = backend->height;
+    if (width <= 0 || height <= 0) return;
 
-    size_t vc = geometry->vertex_count;
-    /* clip-space per-vertex transform (points, w=1) */
-    float (*clips)[4] = malloc(sizeof(float[4]) * vc);
+    size_t vertex_count = geometry->vertex_count;
+    float (*clips)[4] = malloc(sizeof(float[4]) * vertex_count);
     if (!clips) return;
-    for (size_t i = 0; i < vc; i++) {
+    for (size_t i = 0; i < vertex_count; i++)
         sw_clip_transform(composite, geometry->positions[i], clips[i]);
-    }
 
-    for (size_t t = 0; t < geometry->index_count; t += 3) {
-        uint32_t i0 = geometry->indices[t];
-        uint32_t i1 = geometry->indices[t + 1];
-        uint32_t i2 = geometry->indices[t + 2];
-        if (i0 >= vc || i1 >= vc || i2 >= vc) continue;
-        if (clips[i0][3] <= 0.0f || clips[i1][3] <= 0.0f || clips[i2][3] <= 0.0f) continue;
+    for (size_t t = 0; t + 2 < geometry->index_count; t += 3) {
+        uint32_t indices[3] = {
+            geometry->indices[t], geometry->indices[t + 1], geometry->indices[t + 2]
+        };
+        if (indices[0] >= vertex_count || indices[1] >= vertex_count ||
+            indices[2] >= vertex_count) continue;
 
-        /* clip-space w per vertex, ndc */
-        float clip_w[3] = { clips[i0][3], clips[i1][3], clips[i2][3] };
-        float ndc_x[3] = { clips[i0][0] / clips[i0][3], clips[i1][0] / clips[i1][3], clips[i2][0] / clips[i2][3] };
-        float ndc_y[3] = { clips[i0][1] / clips[i0][3], clips[i1][1] / clips[i1][3], clips[i2][1] / clips[i2][3] };
-        float ndc_z[3] = { clips[i0][2] / clips[i0][3], clips[i1][2] / clips[i1][3], clips[i2][2] / clips[i2][3] };
+        sw_vertex triangle[3] = {0};
+        int valid = 1;
+        for (int k = 0; k < 3; k++) {
+            uint32_t index = indices[k];
+            memcpy(triangle[k].clip, clips[index], sizeof(triangle[k].clip));
+            if (geometry->uvs) {
+                triangle[k].uv[0] = geometry->uvs[(size_t)index * 2];
+                triangle[k].uv[1] = geometry->uvs[(size_t)index * 2 + 1];
+            }
+            for (int c = 0; c < 4; c++)
+                if (!isfinite(triangle[k].clip[c])) valid = 0;
+            if (!isfinite(triangle[k].uv[0]) || !isfinite(triangle[k].uv[1])) valid = 0;
+        }
+        if (!valid) continue;
 
-        /* screen coords */
-        float sx[3] = { (ndc_x[0] * 0.5f + 0.5f) * (float)w, (ndc_x[1] * 0.5f + 0.5f) * (float)w, (ndc_x[2] * 0.5f + 0.5f) * (float)w };
-        float sy[3] = { (1.0f - (ndc_y[0] * 0.5f + 0.5f)) * (float)h, (1.0f - (ndc_y[1] * 0.5f + 0.5f)) * (float)h, (1.0f - (ndc_y[2] * 0.5f + 0.5f)) * (float)h };
-
-        int minx = (int)floorf(fminf(fminf(sx[0], sx[1]), sx[2]));
-        int maxx = (int)ceilf(fmaxf(fmaxf(sx[0], sx[1]), sx[2]));
-        int miny = (int)floorf(fminf(fminf(sy[0], sy[1]), sy[2]));
-        int maxy = (int)ceilf(fmaxf(fmaxf(sy[0], sy[1]), sy[2]));
-        if (maxx < 0 || minx >= w || maxy < 0 || miny >= h) continue;
-        if (minx < 0) minx = 0;
-        if (maxx >= w) maxx = w - 1;
-        if (miny < 0) miny = 0;
-        if (maxy >= h) maxy = h - 1;
-
-        /* edge vectors for barycentric */
-        float v0x = sx[1] - sx[0], v0y = sy[1] - sy[0];
-        float v1x = sx[2] - sx[0], v1y = sy[2] - sy[0];
-        float dot00 = v0x * v0x + v0y * v0y;
-        float dot01 = v0x * v1x + v0y * v1y;
-        float dot11 = v1x * v1x + v1y * v1y;
-        float denom = dot00 * dot11 - dot01 * dot01;
-        if (fabsf(denom) < 1e-12f) continue;
-
-        /* per-vertex shading colors */
-        float vcolor[3][3];
+        /* Shade original vertices first. The clipping stage then interpolates
+           these varyings at each generated near-plane vertex. */
         if (shader->mode == M3_SHADING_FLAT) {
-            m3_vec3 local_pos[3] = { geometry->positions[i0], geometry->positions[i1], geometry->positions[i2] };
+            m3_vec3 local_pos[3] = {
+                geometry->positions[indices[0]],
+                geometry->positions[indices[1]],
+                geometry->positions[indices[2]]
+            };
             m3_vec3 edge1 = m3_vec3_sub(local_pos[1], local_pos[0]);
             m3_vec3 edge2 = m3_vec3_sub(local_pos[2], local_pos[0]);
             m3_vec3 local_normal = m3_vec3_cross(edge1, edge2);
@@ -228,23 +496,22 @@ static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_it
             float intensity[3];
             sw_light_rgb(&frame->lights, n, intensity);
             for (int k = 0; k < 3; k++) {
-                vcolor[k][0] = diffuse.x * intensity[0];
-                vcolor[k][1] = diffuse.y * intensity[1];
-                vcolor[k][2] = diffuse.z * intensity[2];
+                triangle[k].color[0] = diffuse.x * intensity[0];
+                triangle[k].color[1] = diffuse.y * intensity[1];
+                triangle[k].color[2] = diffuse.z * intensity[2];
             }
         } else {
             for (int k = 0; k < 3; k++) {
-                int idx = (k == 0) ? i0 : (k == 1) ? i1 : i2;
-                const m3_vec3* local_normal_s = geometry->normals ? &geometry->normals[idx] : NULL;
+                uint32_t index = indices[k];
+                const m3_vec3* local_normal_s = geometry->normals ? &geometry->normals[index] : NULL;
                 m3_vec3 local_normal;
                 if (local_normal_s) {
                     local_normal = *local_normal_s;
                 } else {
-                    m3_vec3 local_pos0 = geometry->positions[i0];
-                    m3_vec3 local_pos1 = geometry->positions[i1];
-                    m3_vec3 local_pos2 = geometry->positions[i2];
-                    m3_vec3 edge1 = m3_vec3_sub(local_pos1, local_pos0);
-                    m3_vec3 edge2 = m3_vec3_sub(local_pos2, local_pos0);
+                    m3_vec3 edge1 = m3_vec3_sub(geometry->positions[indices[1]],
+                                                geometry->positions[indices[0]]);
+                    m3_vec3 edge2 = m3_vec3_sub(geometry->positions[indices[2]],
+                                                geometry->positions[indices[0]]);
                     local_normal = m3_vec3_cross(edge1, edge2);
                 }
                 m3_vec3 world_normal = m3_mat4_transform_direction(normal_mat, local_normal);
@@ -252,69 +519,37 @@ static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_it
                 if (!m3_vec3_normalize(world_normal, &n)) n = M3_VEC3(0.0f, 1.0f, 0.0f);
                 float intensity[3];
                 sw_light_rgb(&frame->lights, n, intensity);
-                float vcolor_rgb[3] = { 1.0f, 1.0f, 1.0f };
+                float vertex_color[3] = {1.0f, 1.0f, 1.0f};
                 if (geometry->colors) {
-                    vcolor_rgb[0] = geometry->colors[idx * 3 + 0];
-                    vcolor_rgb[1] = geometry->colors[idx * 3 + 1];
-                    vcolor_rgb[2] = geometry->colors[idx * 3 + 2];
+                    vertex_color[0] = geometry->colors[(size_t)index * 3];
+                    vertex_color[1] = geometry->colors[(size_t)index * 3 + 1];
+                    vertex_color[2] = geometry->colors[(size_t)index * 3 + 2];
                 }
-                vcolor[k][0] = diffuse.x * intensity[0] * vcolor_rgb[0];
-                vcolor[k][1] = diffuse.y * intensity[1] * vcolor_rgb[1];
-                vcolor[k][2] = diffuse.z * intensity[2] * vcolor_rgb[2];
+                triangle[k].color[0] = diffuse.x * intensity[0] * vertex_color[0];
+                triangle[k].color[1] = diffuse.y * intensity[1] * vertex_color[1];
+                triangle[k].color[2] = diffuse.z * intensity[2] * vertex_color[2];
             }
         }
 
-        /* Legacy flat draws ignore vertex color; textured flat draws modulate it. */
+        /* Preserve legacy flat shading: vertex colors only modulate flat draws
+           when a texture is present. */
         if (texture && shader->mode == M3_SHADING_FLAT && geometry->colors) {
-            uint32_t ids[3] = {i0, i1, i2};
-            for (int k = 0; k < 3; k++) for (int c = 0; c < 3; c++)
-                vcolor[k][c] *= geometry->colors[3*(size_t)ids[k]+c];
-        }
-        /* perspective-correct depth interpolation */
-        float inv_w[3] = { 1.0f / clip_w[0], 1.0f / clip_w[1], 1.0f / clip_w[2] };
-
-        for (int y = miny; y <= maxy; y++) {
-            for (int x = minx; x <= maxx; x++) {
-                float px = (float)x + 0.5f;
-                float py = (float)y + 0.5f;
-                float v2x = px - sx[0], v2y = py - sy[0];
-                float dot02 = v0x * v2x + v0y * v2y;
-                float dot12 = v1x * v2x + v1y * v2y;
-                float lw1 = (dot11 * dot02 - dot01 * dot12) / denom;
-                float lw2 = (dot00 * dot12 - dot01 * dot02) / denom;
-                float lw0 = 1.0f - lw1 - lw2;
-                if (lw0 < -0.001f || lw1 < -0.001f || lw2 < -0.001f) continue;
-
-                /* per-pixel color (Gouraud: plain screen-space barycentric) */
-                float cr = vcolor[0][0] * lw0 + vcolor[1][0] * lw1 + vcolor[2][0] * lw2;
-                float cg = vcolor[0][1] * lw0 + vcolor[1][1] * lw1 + vcolor[2][1] * lw2;
-                float cb = vcolor[0][2] * lw0 + vcolor[1][2] * lw1 + vcolor[2][2] * lw2;
-
-                /* perspective-correct depth */
-                float num = 0.0f, den = 0.0f;
-                for (int k = 0; k < 3; k++) {
-                    float l = (k == 0) ? lw0 : (k == 1) ? lw1 : lw2;
-                    num += l * ndc_z[k] * inv_w[k];
-                    den += l * inv_w[k];
-                }
-                float depth = den > 1e-12f ? num / den : (ndc_z[0] * lw0 + ndc_z[1] * lw1 + ndc_z[2] * lw2);
-
-                int pixel_idx = y * w + x;
-                if (depth < backend->zbuffer[pixel_idx]) {
-                    if (texture && den > 1e-12f) {
-                        float a = lw0 * inv_w[0], b = lw1 * inv_w[1], c = lw2 * inv_w[2];
-                        float u = (a * geometry->uvs[2*i0] + b * geometry->uvs[2*i1] + c * geometry->uvs[2*i2]) / den;
-                        float v = (a * geometry->uvs[2*i0+1] + b * geometry->uvs[2*i1+1] + c * geometry->uvs[2*i2+1]) / den;
-                        float rgba[4];
-                        m3_texture_sample(texture, u, v, rgba);
-                        cr *= rgba[0]; cg *= rgba[1]; cb *= rgba[2];
-                    }
-                    backend->zbuffer[pixel_idx] = depth;
-                    backend->buffer[pixel_idx * 3 + 0] = sw_clamp01(cr);
-                    backend->buffer[pixel_idx * 3 + 1] = sw_clamp01(cg);
-                    backend->buffer[pixel_idx * 3 + 2] = sw_clamp01(cb);
-                }
+            for (int k = 0; k < 3; k++) {
+                size_t color_index = (size_t)indices[k] * 3;
+                for (int c = 0; c < 3; c++)
+                    triangle[k].color[c] = (float)triangle[k].color[c] *
+                                           geometry->colors[color_index + (size_t)c];
             }
+        }
+
+        sw_vertex polygon[SW_CLIP_MAX_VERTICES];
+        size_t polygon_count = sw_clip_triangle(triangle, polygon);
+        if (polygon_count < 3) continue;
+
+        /* The clipped convex polygon is triangulated as a fan. */
+        for (size_t i = 1; i + 1 < polygon_count; i++) {
+            sw_vertex clipped_triangle[3] = {polygon[0], polygon[i], polygon[i + 1]};
+            sw_rasterize_triangle(backend, width, height, texture, clipped_triangle);
         }
     }
     free(clips);

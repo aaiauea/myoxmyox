@@ -32,6 +32,9 @@ add_library(myxandroid SHARED
   ${MYX_ROOT}/character/myx_character_store.cpp
   ${MYX_ROOT}/runtime/myx_runtime.cpp
   ${MYX_ROOT}/renderer/myx_renderer.cpp
+  ${MYX_ROOT}/renderer/myx_2d.cpp
+  ${MYX_ROOT}/renderer/myx_2d_cpu.cpp
+  ${MYX_ROOT}/renderer/myx_png.c
   ${MYX_ROOT}/third_party/mini3/src/m3_math.c
   ${MYX_ROOT}/third_party/mini3/src/m3_scene.c
   ${MYX_ROOT}/third_party/mini3/src/m3_geometry.c

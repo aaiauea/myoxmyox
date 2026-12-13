@@ -51,6 +51,18 @@ static void save_position(const GameState *s, const myx_game_api *api) {
     api->save_close(sv);
 }
 
+/* Top-down displacement indicator, composited after the 3D pass. */
+static void draw_map(void *user, const myx_2d_api *ui, myx_2d *canvas, int w, int h) {
+    const GameState *s = user;
+    ui->viewport(canvas, w - 52, h - 52, 42, 42);
+    ui->fill_rect(canvas, (myx_2d_rect){0, 0, 42, 42}, 0x101828bc);
+    ui->outline_rect(canvas, (myx_2d_rect){0, 0, 42, 42}, 1, 0xffffff80);
+    ui->line(canvas, 21.5f, 4, 21.5f, 38, 1, 0xffffff50);
+    ui->line(canvas, 4, 21.5f, 38, 21.5f, 1, 0xffffff50);
+    ui->circle(canvas, 21.5f + 16 * tanhf(s->pos_x / 4),
+               21.5f - 16 * tanhf(s->pos_z / 4), 3, 0x55ffccff);
+}
+
 static void on_init(void *user, const myx_game_api *api) {
     (void)user; /* the game owns its state; the launcher's user pointer is opaque */
     GameState *s = &g_state;
@@ -70,6 +82,8 @@ static void on_init(void *user, const myx_game_api *api) {
                         0.0f, 1.0f, 0.0f); /* up */
 
     load_position(s, api);
+    if (api->struct_size >= offsetof(myx_game_api, set_overlay) + sizeof(api->set_overlay)
+        && api->set_overlay) api->set_overlay(draw_map, s);
     s->initialized = 1;
 }
 

@@ -11,8 +11,9 @@ mini3
 Component : mini3 (renderer-agnostic 3D engine core + backends)
 Upstream  : https://github.com/aaiauea/mini3
 Version   : 0.1.0
+Revision  : ea8313398cec57a0414a6474d05d62635e90e80a
 License   : MIT License
-Vendored  : third_party/mini3 (read-only; Myoxmyox wraps it and does not modify it)
+Vendored  : third_party/mini3 (local software clipping fix; see docs/mini3-integration.md)
 Used for  : All 3D rendering (scene graph, geometry, materials, cameras,
             lighting, frame building) via the mini3 renderer contract. On the
             host/CI the 'software' CPU backend is used for headless rendering.
@@ -42,7 +43,7 @@ Upstream  : https://github.com/nothings/stb
 Version   : vendored 2024-ish single-header drop
 License   : Public Domain (or MIT, at the user's option) — see headers
 Vendored  : third_party/stb/stb_image.h, third_party/stb/stb_image_write.h
-Used for  : PNG decode (skin import) and PNG encode (skin/texture export,
+Used for  : PNG decode (2D textures) and PNG encode (skin/texture export,
             screenshot output) without a system libpng/zlib dependency.
 
 ------------------------------------------------------------------------

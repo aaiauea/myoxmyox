@@ -6,8 +6,43 @@ a direct read of mini3's public headers
 (`third_party/mini3/include/mini3/*.h`) and a successful headless render of a lit
 cube through the `software` backend.
 
-mini3 is vendored read-only under `third_party/mini3` (see `THIRD_PARTY_NOTICES`).
-Myoxmyox **wraps** it and never modifies it.
+mini3 is vendored under `third_party/mini3` (see `THIRD_PARTY_NOTICES`).
+The only downstream patch is the software clip boundary fix described below.
+
+The vendored subset previously matched `d243ad89a53883d97dce29bb21f6987715e768cb`.
+The current pin is `ea8313398cec57a0414a6474d05d62635e90e80a` (still 0.1.0).
+It includes homogeneous six-plane clipping and corrected depth, UV and Gouraud
+interpolation. The only changed production file is `backends/software/m3_software.c`.
+`tests/test.h` and `tests/test_software_render.c` are copied verbatim too;
+`ctest -R mini3_software` runs the upstream regressions against `myxmini3`.
+Both builds compile committed sources without fetching a moving branch.
+### Local software clip boundary patch
+
+A partial clipping pass can produce `w = 0` with nonzero coordinates. Dropping
+it too early changes what later planes intersect. For a screen-linear color C,
+the homogeneous numerator is `(1-t) wA CA + t wB CB`. At a zero-w intersection
+we retain that numerator (not a projected color) for subsequent cuts. Ordinary
+edges keep their original projected fraction; UVs still use homogeneous `t`.
+Only **after** all six planes do we know `|x|, |y|, |z| <= w`: the only
+zero-w point remaining is the origin. Adding it to a convex combination of
+other points merely scales the homogeneous vector, so removing it before fan
+triangulation loses no projected area. No epsilon plane is needed. Run
+`ctest -R clip_boundary` for downstream cases.
+
+To compare the local patch and verify all other files against a local upstream
+clone from the repo root:
+
+```sh
+rev=ea8313398cec57a0414a6474d05d62635e90e80a
+for file in $(git ls-files third_party/mini3); do
+    path=${file#third_party/mini3/}
+    if [ "$path" = backends/software/m3_software.c ]; then
+        git -C ../mini3 show "$rev:$path" | diff -u - "$file"
+    else
+        git -C ../mini3 show "$rev:$path" | cmp - "$file" || exit 1
+    fi
+done
+```
 
 ## What exists (used by Myoxmyox)
 
@@ -35,7 +70,8 @@ flat + Gouraud shading. It writes into an in-memory framebuffer and exposes:
 - `m3_software_write_ppm(backend, path)` (P6 binary PPM export)
 
 Myoxmyox reads the framebuffer and converts RGB floats → 8-bit → PNG (via stb)
-for the desktop harness and for test assertions.
+for the desktop harness and for test assertions. Android uses the same RGBA8
+conversion. See [native 2D composition](renderer-2d.md) for the optional UI pass.
 
 ## What does NOT exist (gaps Myoxmyox must own)
 
@@ -43,13 +79,13 @@ mini3 is a **renderer core only**. The following are out of mini3's scope and ar
 implemented by Myoxmyox:
 
 1. **Windowing / presentation.** No `GLSurfaceView`, no SDL, no swapchain.
-   Myoxmyox owns the window (Android `GLSurfaceView`/`Surface`; host framebuffer
+   Myoxmyox owns the window (Android `SurfaceView`/Bitmap; host framebuffer
    + PNG). mini3 never presents.
 2. **Input.** None. Myoxmyox owns touch/gamepad/keyboard and feeds the game via
    the Game API input callback + pollable state (see `game_api`).
 3. **Audio.** None. Myoxmyox owns the (silent in V0.1) audio backend (ADR 0004).
-4. **Text / fonts / GUI.** None. All launcher UI, skin-editor canvas, and
-   settings are Myoxmyox + Android framework code.
+4. **Text / fonts / GUI.** Mini3 provides none. Myoxmyox owns bitmap fonts,
+   sprites and game overlays; Android owns launcher UI.
 5. **Runtime texture upload.** Textures are immutable (ADR 0002). Myoxmyox's
    `TextureWrap` layer (in `runtime/myx_runtime.cpp`) recreates the `m3_texture`
    on update and re-attaches it to the material. Cost is trivial at 32×32 per

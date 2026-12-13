@@ -275,6 +275,36 @@ static void test_pause_resume_and_read_pixels(const char *save_root, const char 
     for (size_t i = 0; i < n; i++) { if (px[i] != 0) { nonzero++; break; } }
     CHECK(nonzero > 0, "pause/readback: framebuffer not empty");
 
+    // Compare against the actual Mini3 character, not a synthetic background.
+    auto original = px;
+    int overlays = 0;
+    auto api = myx_runtime_api(rt);
+    api->set_overlay([](void *user, const myx_2d_api *ui, myx_2d *canvas, int, int) {
+        CHECK(myx_runtime_present(static_cast<myx_runtime *>(user)) == -1,
+              "recursive present rejected while drawing");
+        CHECK(ui->fill_rect(canvas, {0, 0, 10, 10}, 0xffffffff) == 0,
+              "throwing callback can queue commands");
+        throw 42; // also catch exceptions not derived from std::exception
+    }, rt);
+    CHECK(api->present() == -1, "overlay exception reported through C API");
+    CHECK(myx_runtime_read_pixels(rt, px.data(), 320, 320) == 0 && px == original,
+          "failed callback does not publish partial overlay");
+
+    // A fresh callback must be able to begin a frame on the same renderer.
+    api->set_overlay([](void *user, const myx_2d_api *ui, myx_2d *canvas, int w, int h) {
+        ++*static_cast<int *>(user);
+        ui->fill_rect(canvas, {w * .5f, h * .5f, 1, 1}, 0xff000080);
+    }, &overlays);
+    CHECK(myx_runtime_present(rt) == vis && vis > 0, "overlay preserves 3D visibility count");
+    CHECK(myx_runtime_read_pixels(rt, px.data(), 320, 320) == 0, "composite readback");
+    auto expected = original;
+    size_t center = (160 * 320 + 160) * 4;
+    for (int i = 0; i < 3; ++i) {
+        int src = i == 0 ? 255 : 0;
+        expected[center+i] = (src * 128 + original[center+i] * 127 + 127) / 255;
+    }
+    CHECK(px == expected && px != original, "source-over affects only the selected pixel");
+
     /* Wrong size / bad args are rejected. */
     CHECK(myx_runtime_read_pixels(rt, px.data(), 319, 320) == -1, "pause/readback: wrong width rejected");
     CHECK(myx_runtime_read_pixels(rt, px.data(), 320, 319) == -1, "pause/readback: wrong height rejected");
@@ -294,12 +324,18 @@ static void test_pause_resume_and_read_pixels(const char *save_root, const char 
     CHECK(myx_runtime_read_pixels(rt, px2.data(), 320, 320) == 0, "pause/readback: read_pixels works while paused");
     CHECK(px2 == px, "pause/readback: paused frame preserved");
 
+    CHECK(overlays == 1, "pause and readback never repeat overlay");
+    api->set_overlay(nullptr, nullptr);
+    CHECK(myx_runtime_read_pixels(rt, px2.data(), 320, 320) == 0 && px2 == px,
+          "overlay removal takes effect on next present");
     /* Resume: ticking advances again. */
     myx_runtime_resume(rt);
     CHECK(myx_runtime_state(rt) == MYX_RT_RUNNING, "pause/readback: resumed to running");
     myx_runtime_resume(rt); /* idempotent */
     CHECK(myx_runtime_state(rt) == MYX_RT_RUNNING, "pause/readback: double-resume still running");
     int vis2 = myx_runtime_tick(rt, (myx_game_entry_info *)e, nullptr, 1.0 / 60.0);
+    CHECK(myx_runtime_read_pixels(rt, px2.data(), 320, 320) == 0 && px2 == original,
+          "unregister restores unmodified 3D frame");
     CHECK(vis2 >= 0, "pause/readback: tick after resume renders");
     CHECK(g_ts.updates == 2, "pause/readback: update advances after resume");
 

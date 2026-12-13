@@ -4,8 +4,7 @@
 #include "myx_character.h"
 #include "myx_character_store.h"
 
-/* mini3 public API - plain C headers; extern "C" prevents C++ name mangling
- * (mini3 itself is never modified). */
+/* mini3 public API - plain C headers; extern "C" prevents C++ name mangling. */
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -515,6 +514,10 @@ static int api_save_delete(myx_save *s, const char *key) {
 }
 static void api_save_close(myx_save *s) { delete s; }
 
+static void api_set_overlay(myx_overlay_fn draw, void *user) {
+    if (g_rt && g_rt->renderer) g_rt->renderer->set_overlay(draw, user);
+}
+
 static int api_present(void) {
     if (!g_rt || !g_rt->renderer) return -1;
     g_rt->renderer->set_scene(g_rt->world.scene);
@@ -574,6 +577,7 @@ myx_runtime *myx_runtime_create(const char *save_root, const char *active_char_d
     a.save_delete = api_save_delete;
     a.save_close = api_save_close;
     a.present = api_present;
+    a.set_overlay = api_set_overlay;
     a.get_time = api_get_time;
     a.audio_play_sfx = api_audio_play_sfx;
     a.audio_play_music = api_audio_play_music;
