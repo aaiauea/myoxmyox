@@ -672,6 +672,18 @@ int myx_runtime_height(const myx_runtime *rt) {
     return (rt && rt->renderer) ? rt->renderer->height() : 0;
 }
 
+int myx_runtime_resize(myx_runtime *rt, int width, int height) {
+    if (!rt || !rt->renderer || width <= 0 || height <= 0) return -1;
+    if (rt->renderer->width() == width && rt->renderer->height() == height) return 0;
+    return rt->renderer->resize(width, height) ? 0 : -1;
+}
+int myx_runtime_set_surface(myx_runtime *rt, void *window) {
+    return rt && rt->renderer && rt->renderer->set_native_surface(window) ? 0 : -1;
+}
+int myx_runtime_hardware_active(const myx_runtime *rt) {
+    return rt && rt->renderer && rt->renderer->hardware_active() ? 1 : 0;
+}
+
 void myx_runtime_pause(myx_runtime *rt) {
     if (!rt) return;
     if (rt->state == MYX_RT_RUNNING) rt->state = MYX_RT_PAUSED;

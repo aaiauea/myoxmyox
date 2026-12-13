@@ -55,6 +55,10 @@ public:
     /* Render the current scene. Returns the number of non-clear pixels drawn,
      * or -1 on failure. */
     int render();
+    bool resize(int width, int height);
+    /* Android only: attach a native window for GPU presentation; nullptr selects software. */
+    bool set_native_surface(void *native_window);
+    bool hardware_active() const { return hardware_active_; }
     void set_overlay(myx_overlay_fn draw, void *user) {
         overlay_ = draw;
         overlay_user_ = user;
@@ -86,6 +90,7 @@ private:
     bool composed_ = false, drawing_overlay_ = false;
 
     int width_, height_;
+    bool hardware_active_ = false;
     m3_scene *scene_ = nullptr;
     m3_camera *camera_ = nullptr;
     const m3_lighting *lighting_ = nullptr;

@@ -68,6 +68,11 @@ int  myx_runtime_read_pixels(myx_runtime *rt, uint8_t *out_rgba, int buf_w, int 
 /* Render target dimensions in pixels (0 if unavailable). */
 int  myx_runtime_width(const myx_runtime *rt);
 int  myx_runtime_height(const myx_runtime *rt);
+/* Resize the render target to the actual surface dimensions. */
+int  myx_runtime_resize(myx_runtime *rt, int width, int height);
+/* Attach/detach platform native presentation surface (Android ANativeWindow). */
+int  myx_runtime_set_surface(myx_runtime *rt, void *native_window);
+int  myx_runtime_hardware_active(const myx_runtime *rt);
 
 /* Pause/resume the runtime state (does not call game callbacks; the caller is
  * responsible for invoking entry->on_pause/on_resume). Ticking a paused runtime

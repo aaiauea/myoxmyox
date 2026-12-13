@@ -15,6 +15,7 @@
 #include <jni.h>
 #include <android/log.h>
 #include <android/bitmap.h>
+#include <android/native_window_jni.h>
 
 #include "myx_package.h"
 #include "myx_runtime.h"
@@ -288,13 +289,35 @@ Java_org_myoxmyox_launcher_MyxNative_nativeReadFrame(JNIEnv *env, jobject, jobje
 JNIEXPORT jint JNICALL
 Java_org_myoxmyox_launcher_MyxNative_nativeGetWidth(JNIEnv *, jobject) {
     std::lock_guard<std::mutex> lock(g_session_mu);
-    return (jint)g_session.width;
+    return g_session.rt ? (jint)myx_runtime_width(g_session.rt) : 0;
+}
+
+JNIEXPORT jint JNICALL
+Java_org_myoxmyox_launcher_MyxNative_nativeSetSurface(JNIEnv *env, jobject, jobject surface) {
+    ANativeWindow *window = surface ? ANativeWindow_fromSurface(env, surface) : nullptr;
+    std::lock_guard<std::mutex> lock(g_session_mu);
+    if (!g_session.rt) { if(window) ANativeWindow_release(window); return -1; }
+    const int result = myx_runtime_set_surface(g_session.rt, window);
+    if (window) ANativeWindow_release(window);
+    return result;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_org_myoxmyox_launcher_MyxNative_nativeHardwareActive(JNIEnv *, jobject) {
+    std::lock_guard<std::mutex> lock(g_session_mu);
+    return g_session.rt && myx_runtime_hardware_active(g_session.rt) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jint JNICALL
+Java_org_myoxmyox_launcher_MyxNative_nativeResize(JNIEnv *, jobject, jint width, jint height) {
+    std::lock_guard<std::mutex> lock(g_session_mu);
+    return g_session.rt ? myx_runtime_resize(g_session.rt, width, height) : -1;
 }
 
 JNIEXPORT jint JNICALL
 Java_org_myoxmyox_launcher_MyxNative_nativeGetHeight(JNIEnv *, jobject) {
     std::lock_guard<std::mutex> lock(g_session_mu);
-    return (jint)g_session.height;
+    return g_session.rt ? (jint)myx_runtime_height(g_session.rt) : 0;
 }
 
 JNIEXPORT void JNICALL

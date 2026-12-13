@@ -270,6 +270,14 @@ static void test_pause_resume_and_read_pixels(const char *save_root, const char 
     size_t n = (size_t)myx_runtime_width(rt) * (size_t)myx_runtime_height(rt) * 4;
     std::vector<uint8_t> px(n, 0);
     CHECK(myx_runtime_read_pixels(rt, px.data(), 320, 320) == 0, "pause/readback: read_pixels succeeds");
+    CHECK(myx_runtime_resize(rt, 480, 270) == 0, "resize: landscape 16:9 succeeds");
+    CHECK(myx_runtime_width(rt) == 480 && myx_runtime_height(rt) == 270, "resize: reports actual landscape dimensions");
+    std::vector<uint8_t> resized(480u * 270u * 4u);
+    CHECK(myx_runtime_read_pixels(rt, resized.data(), 480, 270) == 0, "resize: resized readback succeeds");
+    CHECK(myx_runtime_read_pixels(rt, resized.data(), 270, 480) == -1, "resize: rejects mismatched readback dimensions");
+    CHECK(myx_runtime_resize(rt, 270, 480) == 0, "resize: portrait succeeds");
+    CHECK(myx_runtime_width(rt) == 270 && myx_runtime_height(rt) == 480, "resize: portrait dimensions retained");
+    CHECK(myx_runtime_resize(rt, 320, 320) == 0, "resize: square restore succeeds");
     /* Framebuffer should contain non-zero content (scene rendered). */
     size_t nonzero = 0;
     for (size_t i = 0; i < n; i++) { if (px[i] != 0) { nonzero++; break; } }

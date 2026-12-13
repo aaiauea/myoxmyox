@@ -9,6 +9,8 @@ import android.graphics.Paint
 import android.graphics.Rect
 import android.os.Bundle
 import android.view.MotionEvent
+import android.view.View
+import android.widget.FrameLayout
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.widget.TextView
@@ -31,6 +33,7 @@ import kotlin.math.min
 class GameActivity : Activity(), SurfaceHolder.Callback {
 
     private lateinit var surfaceView: SurfaceView
+    private lateinit var controlsOverlay: View
     private var renderThread: Thread? = null
 
     private val running = AtomicBoolean(false)
@@ -52,9 +55,17 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     // Floating-joystick state (read by render thread, written by UI thread).
     @Volatile private var moveFwd = 0f
     @Volatile private var moveStrafe = 0f
+    @Volatile private var hardwarePresented = false
     private var joystickPointerId = -1
     private var joystickAnchorX = 0f
     private var joystickAnchorY = 0f
+    private val actionPointers = mutableMapOf<Int, Int>()
+    private val controlPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0x88FFFFFF.toInt(); style = Paint.Style.FILL
+    }
+    private val controlStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xCCFFFFFF.toInt(); style = Paint.Style.STROKE; strokeWidth = 3f
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -68,7 +79,26 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         surfaceView = SurfaceView(this)
         surfaceView.holder.addCallback(this)
         surfaceView.setOnTouchListener { _, event -> handleTouch(event) }
-        setContentView(surfaceView)
+        controlsOverlay = object : View(this) {
+            private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x88FFFFFF.toInt(); style = Paint.Style.FILL }
+            private val edge = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xCCFFFFFF.toInt(); style = Paint.Style.STROKE; strokeWidth = 3f }
+            override fun onDraw(canvas: Canvas) {
+                super.onDraw(canvas)
+                val radius = min(width, height) * 0.085f
+                val x = radius * 1.35f; val y = height - radius * 1.35f
+                canvas.drawCircle(x, y, radius, fill); canvas.drawCircle(x, y, radius, edge)
+                canvas.drawCircle(x + moveStrafe * radius * .55f, y - moveFwd * radius * .55f, radius * .36f, edge)
+                val bx = width - radius * 1.5f; val by = height - radius * 1.5f
+                canvas.drawCircle(bx, by, radius * .78f, fill); canvas.drawCircle(bx, by, radius * .78f, edge)
+                fill.color = Color.WHITE; fill.textSize = radius * .25f
+                canvas.drawText("JUMP", bx - radius * .45f, by + radius * .08f, fill)
+            }
+        }
+        controlsOverlay.visibility = View.GONE
+        val root = FrameLayout(this)
+        root.addView(surfaceView, FrameLayout.LayoutParams(-1, -1))
+        root.addView(controlsOverlay, FrameLayout.LayoutParams(-1, -1))
+        setContentView(root)
 
         // Load the game off the UI thread; start rendering once both the
         // surface and the game are ready. If the Activity is already paused or
@@ -132,18 +162,24 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     // ---------------- SurfaceHolder.Callback ----------------
 
     override fun surfaceCreated(holder: SurfaceHolder) {
+        if (gameLoaded) MyxNative.nativeSetSurface(holder.surface)
         surfaceReady.set(true)
         maybeStartRenderThread()
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        // Nothing to do: the software framebuffer is a fixed size and is scaled
-        // to fit the surface while preserving aspect ratio.
+        if (width > 0 && height > 0 && gameLoaded) {
+            stopRenderThread()
+            MyxNative.nativeResize(width, height)
+            if (holder.surface.isValid) MyxNative.nativeSetSurface(holder.surface)
+            maybeStartRenderThread()
+        }
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         surfaceReady.set(false)
         stopRenderThread()
+        if (gameLoaded) MyxNative.nativeSetSurface(null)
     }
 
     // ---------------- Lifecycle ----------------
@@ -229,6 +265,12 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                 renderThread = null
             }
             if (gameLoaded && surfaceReady.get() && renderThread == null && !destroyed.get() && !isFinishing) {
+                if (surfaceView.holder.surface.isValid) {
+                    MyxNative.nativeSetSurface(surfaceView.holder.surface)
+                }
+                if (surfaceView.width > 0 && surfaceView.height > 0) {
+                    MyxNative.nativeResize(surfaceView.width, surfaceView.height)
+                }
                 running.set(true)
                 val t = Thread({
                     try {
@@ -275,7 +317,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         val h = MyxNative.nativeGetHeight()
         if (w <= 0 || h <= 0) return
 
-        val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        var bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val dstRect = Rect()
         val clearPaint = Paint().apply { color = Color.BLACK; style = Paint.Style.FILL }
         val framePaint = Paint().apply {
@@ -320,10 +362,32 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             // Clamp dt to avoid huge simulation jumps after stalls.
             val dtSec = min(dtNanos, 100_000_000L).toDouble() / 1_000_000_000.0
 
+            val targetW = MyxNative.nativeGetWidth()
+            val targetH = MyxNative.nativeGetHeight()
+            if (targetW > 0 && targetH > 0 && (bitmap.width != targetW || bitmap.height != targetH)) {
+                bitmap.recycle()
+                bitmap = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+            }
+
             // Forward the current joystick state, then tick + render.
             MyxNative.nativeSetMove(moveFwd, moveStrafe)
             MyxNative.nativeTick(dtSec)
+            if (MyxNative.nativeHardwareActive()) {
+                if (!hardwarePresented) {
+                    hardwarePresented = true
+                    controlsOverlay.post { controlsOverlay.visibility = View.VISIBLE }
+                }
+                controlsOverlay.postInvalidate()
+                val frameEnd = System.nanoTime()
+                val sleepNanos = targetFrameNanos - (frameEnd - frameStart)
+                if (sleepNanos > 0) Thread.sleep(sleepNanos / 1_000_000L, (sleepNanos % 1_000_000L).toInt())
+                continue
+            }
 
+            if (hardwarePresented) {
+                hardwarePresented = false
+                controlsOverlay.post { controlsOverlay.visibility = View.GONE }
+            }
             if (!MyxNative.nativeReadFrame(bitmap)) {
                 // Session may be gone (shutdown) or a transient read failure.
                 try {
@@ -385,6 +449,20 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
 
         canvas.drawColor(Color.BLACK)
         canvas.drawBitmap(bitmap, null, dstRect, framePaint)
+        val radius = min(cw, ch) * 0.085f
+        val joyX = radius * 1.35f
+        val joyY = ch - radius * 1.35f
+        canvas.drawCircle(joyX, joyY, radius, controlPaint)
+        canvas.drawCircle(joyX, joyY, radius, controlStroke)
+        val knobX = joyX + moveStrafe * radius * 0.55f
+        val knobY = joyY - moveFwd * radius * 0.55f
+        canvas.drawCircle(knobX, knobY, radius * 0.36f, controlStroke)
+        val buttonX = cw - radius * 1.5f
+        val buttonY = ch - radius * 1.5f
+        canvas.drawCircle(buttonX, buttonY, radius * 0.78f, controlPaint)
+        canvas.drawCircle(buttonX, buttonY, radius * 0.78f, controlStroke)
+        canvas.drawText("JUMP", buttonX - radius * 0.45f, buttonY + radius * 0.08f,
+            Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; textSize = radius * 0.25f })
 
         // Letterbox bars are already black from drawColor; draw explicit clear
         // for safety on some devices' partial-canvas implementations.
@@ -399,19 +477,40 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
 
     // ---------------- Touch input -> virtual joystick ----------------
 
+    private fun beginPointer(event: MotionEvent, index: Int) {
+        val id = event.getPointerId(index)
+        val x = event.getX(index)
+        val y = event.getY(index)
+        val radius = min(surfaceView.width, surfaceView.height) * 0.085f
+        val bx = surfaceView.width - radius * 1.5f
+        val by = surfaceView.height - radius * 1.5f
+        if (x >= surfaceView.width * 0.62f && kotlin.math.hypot((x - bx).toDouble(), (y - by).toDouble()) < radius * 1.15) {
+            actionPointers[id] = 5
+            MyxNative.nativeSetAction(5, true)
+        } else if (joystickPointerId < 0) {
+            joystickPointerId = id
+            joystickAnchorX = x
+            joystickAnchorY = y
+            moveFwd = 0f
+            moveStrafe = 0f
+        }
+    }
+
+    private fun endPointer(event: MotionEvent, index: Int) {
+        val id = event.getPointerId(index)
+        actionPointers.remove(id)?.let { MyxNative.nativeSetAction(it, false) }
+        if (joystickPointerId == id) {
+            joystickPointerId = -1
+            moveFwd = 0f
+            moveStrafe = 0f
+        }
+    }
+
     private fun handleTouch(event: MotionEvent): Boolean {
         when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                joystickPointerId = event.getPointerId(0)
-                joystickAnchorX = event.x
-                joystickAnchorY = event.y
-                moveFwd = 0f
-                moveStrafe = 0f
-            }
+            MotionEvent.ACTION_DOWN -> beginPointer(event, 0)
 
-            MotionEvent.ACTION_POINTER_DOWN -> {
-                // Only the primary joystick finger is tracked.
-            }
+            MotionEvent.ACTION_POINTER_DOWN -> beginPointer(event, event.actionIndex)
 
             MotionEvent.ACTION_MOVE -> {
                 val idx = event.findPointerIndex(joystickPointerId)
@@ -428,7 +527,10 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                 }
             }
 
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+            MotionEvent.ACTION_UP -> endPointer(event, 0)
+            MotionEvent.ACTION_CANCEL -> {
+                actionPointers.values.toSet().forEach { MyxNative.nativeSetAction(it, false) }
+                actionPointers.clear()
                 joystickPointerId = -1
                 moveFwd = 0f
                 moveStrafe = 0f
@@ -436,6 +538,9 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
 
             MotionEvent.ACTION_POINTER_UP -> {
                 val ptrIdx = event.actionIndex
+                if (ptrIdx >= 0 && ptrIdx < event.pointerCount) {
+                    actionPointers.remove(event.getPointerId(ptrIdx))?.let { MyxNative.nativeSetAction(it, false) }
+                }
                 if (ptrIdx >= 0 && ptrIdx < event.pointerCount &&
                     event.getPointerId(ptrIdx) == joystickPointerId
                 ) {

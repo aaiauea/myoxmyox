@@ -32,6 +32,7 @@ add_library(myxandroid SHARED
   ${MYX_ROOT}/character/myx_character_store.cpp
   ${MYX_ROOT}/runtime/myx_runtime.cpp
   ${MYX_ROOT}/renderer/myx_renderer.cpp
+  ${MYX_ROOT}/renderer/myx_renderer_gles.cpp
   ${MYX_ROOT}/renderer/myx_2d.cpp
   ${MYX_ROOT}/renderer/myx_2d_cpu.cpp
   ${MYX_ROOT}/renderer/myx_png.c
@@ -62,4 +63,6 @@ target_compile_definitions(myxandroid PRIVATE MYX_HOST_ABI=${MYX_HOST_ABI})
 
 find_library(log-lib log)
 find_library(jnigraphics-lib jnigraphics)
-target_link_libraries(myxandroid PRIVATE ${log-lib} ${jnigraphics-lib} ${CMAKE_DL_LIBS})
+find_library(egl-lib EGL)
+find_library(gles-lib GLESv2)
+target_link_libraries(myxandroid PRIVATE ${log-lib} ${jnigraphics-lib} ${egl-lib} ${gles-lib} android ${CMAKE_DL_LIBS})

@@ -134,13 +134,18 @@ static void sw_begin_frame(void* backend_ptr, const m3_frame* frame) {
     m3_software* backend = (m3_software*)backend_ptr;
     if (!backend || !backend->buffer) return;
     (void)frame;
-    int n = backend->width * backend->height;
-    for (int i = 0; i < n; i++) {
-        backend->buffer[i * 3 + 0] = backend->clear_r;
-        backend->buffer[i * 3 + 1] = backend->clear_g;
-        backend->buffer[i * 3 + 2] = backend->clear_b;
-        backend->zbuffer[i] = 2.0f; /* farther than any ndc depth -> empty */
+    size_t n = (size_t)backend->width * (size_t)backend->height;
+    if (backend->clear_r == 0.0f && backend->clear_g == 0.0f && backend->clear_b == 0.0f) {
+        memset(backend->buffer, 0, n * 3 * sizeof(float));
+    } else {
+        for (size_t i = 0; i < n; i++) {
+            backend->buffer[i * 3 + 0] = backend->clear_r;
+            backend->buffer[i * 3 + 1] = backend->clear_g;
+            backend->buffer[i * 3 + 2] = backend->clear_b;
+        }
     }
+    for (size_t i = 0; i < n; i++)
+        backend->zbuffer[i] = 2.0f; /* farther than any ndc depth -> empty */
 }
 
 /* Clip-space transform via the composite matrix (point, w=1). */
@@ -667,6 +672,10 @@ size_t m3_software_viewport_size(const m3_software* backend, int* w, int* h) {
     if (w) *w = backend->width;
     if (h) *h = backend->height;
     return (size_t)backend->width * backend->height;
+}
+
+const float* m3_software_pixels(const m3_software* backend) {
+    return backend ? backend->buffer : NULL;
 }
 
 int m3_software_get_pixel(const m3_software* backend, int x, int y, float rgb[3]) {
