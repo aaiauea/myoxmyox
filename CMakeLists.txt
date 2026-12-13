@@ -82,6 +82,11 @@ add_library(myx_character STATIC
 )
 target_include_directories(myx_character PUBLIC ${CMAKE_SOURCE_DIR}/character)
 
+# ---------------------------------------------------------------- independent 2D renderer
+add_library(myx_2d STATIC renderer/myx_2d.cpp renderer/myx_2d_cpu.cpp renderer/myx_png.c)
+target_include_directories(myx_2d PUBLIC game_api)
+target_include_directories(myx_2d SYSTEM PRIVATE third_party/stb)
+
 # ---------------------------------------------------------------- renderer wrapper (C++)
 add_library(myx_renderer STATIC
   renderer/myx_renderer.cpp
@@ -90,7 +95,7 @@ target_include_directories(myx_renderer PUBLIC
   ${CMAKE_SOURCE_DIR}/renderer
   ${CMAKE_SOURCE_DIR}/third_party/stb
 )
-target_link_libraries(myx_renderer PUBLIC myxmini3)
+target_link_libraries(myx_renderer PUBLIC myxmini3 myx_2d)
 
 # ---------------------------------------------------------------- runtime (C++)
 add_library(myx_runtime STATIC

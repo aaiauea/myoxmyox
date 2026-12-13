@@ -48,6 +48,8 @@ MyxRenderer::MyxRenderer(int width, int height)
 }
 
 MyxRenderer::~MyxRenderer() {
+    myx_2d_get_api()->destroy(canvas_);
+    free(composite_);
     release_resources();
 }
 
@@ -83,7 +85,7 @@ void *MyxRenderer::geometry_for(m3_mesh *mesh) {
 }
 
 int MyxRenderer::render() {
-    if (!be_ || !scene_ || !camera_) return -1;
+    if (drawing_overlay_ || !be_ || !scene_ || !camera_) return -1;
     const m3_renderer_interface *ri = (const m3_renderer_interface *)ri_;
     m3_frame frame;
     if (m3_frame_build(&frame, scene_, camera_, lighting_) != 1) return -1;
@@ -103,6 +105,21 @@ int MyxRenderer::render() {
     ri->end_frame(be_, &frame);
     int vis = (int)m3_software_nontrivial_pixel_count((m3_software *)backend_);
     m3_frame_free(&frame);
+    // Mini3 exposes RGB floats, not a writable RGBA surface. Convert once
+    // per present with an overlay, keeping repeated/paused readbacks pure.
+    composed_ = false;
+    if (overlay_) {
+        const auto *api = myx_2d_get_api();
+        if (!canvas_) canvas_ = api->create();
+        if (!composite_) composite_ = (uint8_t *)malloc(size_t(width_) * height_ * 4);
+        if (!canvas_ || !read_pixels_into(composite_, width_, height_) ||
+            api->begin(canvas_, composite_, width_, height_, size_t(width_) * 4)) return -1;
+        drawing_overlay_ = true;
+        overlay_(overlay_user_, api, canvas_, width_, height_);
+        drawing_overlay_ = false;
+        if (api->end(canvas_)) return -1;
+        composed_ = true;
+    }
     return submitted > 0 ? vis : 0;
 }
 
@@ -112,6 +129,10 @@ bool MyxRenderer::read_pixels_into(uint8_t *out_rgba, int buf_w, int buf_h) cons
     m3_software_viewport_size((const m3_software *)backend_, &w, &h);
     if (w <= 0 || h <= 0) return false;
     if (w != buf_w || h != buf_h) return false;
+    if (composed_) {
+        memcpy(out_rgba, composite_, size_t(w) * h * 4);
+        return true;
+    }
     for (int y = 0; y < h; y++) {
         for (int x = 0; x < w; x++) {
             float rgb[3];

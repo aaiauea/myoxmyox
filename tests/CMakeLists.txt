@@ -59,3 +59,12 @@ add_test(NAME host_e2e
           --game-so $<TARGET_FILE:hello_character>
           --crash-so $<TARGET_FILE:crash_game>)
 set_tests_properties(host_e2e PROPERTIES TIMEOUT 300)
+
+# Unmodified software regression suite from the same Mini3 revision.
+add_executable(test_mini3 ../third_party/mini3/tests/test_software_render.c)
+target_link_libraries(test_mini3 PRIVATE myxmini3)
+add_test(NAME mini3_software COMMAND test_mini3)
+
+add_executable(test_2d test_2d.c)
+target_link_libraries(test_2d PRIVATE myx_2d)
+add_test(NAME renderer_2d COMMAND test_2d)

@@ -11,6 +11,7 @@
 #ifndef MYX_RENDERER_H
 #define MYX_RENDERER_H
 
+#include "myx_2d.h"
 #include <cstdint>
 #include <cstddef>
 
@@ -54,6 +55,10 @@ public:
     /* Render the current scene. Returns the number of non-clear pixels drawn,
      * or -1 on failure. */
     int render();
+    void set_overlay(myx_overlay_fn draw, void *user) {
+        overlay_ = draw;
+        overlay_user_ = user;
+    }
 
     /* Read the current framebuffer as RGBA8 (top-left origin). Caller frees with
      * free() (allocator is malloc). Returns false if unavailable. */
@@ -73,6 +78,12 @@ public:
 private:
     void *geometry_for(m3_mesh *mesh); /* cached */
     void release_resources();
+
+    myx_overlay_fn overlay_ = nullptr;
+    void *overlay_user_ = nullptr;
+    myx_2d *canvas_ = nullptr;
+    uint8_t *composite_ = nullptr;
+    bool composed_ = false, drawing_overlay_ = false;
 
     int width_, height_;
     m3_scene *scene_ = nullptr;
