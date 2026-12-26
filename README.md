@@ -4,6 +4,8 @@ This is le Roblox ripoff, like what the description says!!!
 
 Myoxmyox is currently in **pre-alpha**. The project is still early, and the terminal workflow below uses the development tools that exist today. There is not yet a single `myox` command.
 
+Contributions are welcome, **especially** since I have limited resources to work on this project.
+
 ## Use Myoxmyox from a terminal
 
 These examples are for a desktop Linux development environment with the dependencies listed in [docs/building.md](docs/building.md).
