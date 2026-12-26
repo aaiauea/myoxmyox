@@ -31,6 +31,7 @@ add_library(myxandroid SHARED
   ${MYX_ROOT}/character/myx_character.cpp
   ${MYX_ROOT}/character/myx_character_store.cpp
   ${MYX_ROOT}/runtime/myx_runtime.cpp
+  ${MYX_ROOT}/runtime/myx_input.cpp
   ${MYX_ROOT}/renderer/myx_renderer.cpp
   ${MYX_ROOT}/renderer/myx_2d.cpp
   ${MYX_ROOT}/renderer/myx_2d_cpu.cpp
@@ -41,6 +42,7 @@ add_library(myxandroid SHARED
   ${MYX_ROOT}/third_party/mini3/src/m3_texture.c
   ${MYX_ROOT}/third_party/mini3/src/m3_material.c
   ${MYX_ROOT}/third_party/mini3/src/m3_light.c
+  ${MYX_ROOT}/third_party/mini3/src/m3_skybox.c
   ${MYX_ROOT}/third_party/mini3/src/m3_camera.c
   ${MYX_ROOT}/third_party/mini3/src/m3_renderer.c
   ${MYX_ROOT}/third_party/mini3/src/m3_frame.c

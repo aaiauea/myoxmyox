@@ -6,12 +6,15 @@ Vulkan / WebGPU), browser (WebGL 2), or test doubles — without touching the
 core.
 
 - **Core:** math, scene graph, transforms, cameras, geometry, materials,
-  lighting, frame builder — portable C11, no browser APIs, no renderer
-  dependency.
+  lighting (ambient, directional, point), skybox descriptions, frame builder —
+  portable C11, no browser APIs, no renderer dependency.
 - **One renderer interface** (`include/mini3/m3_renderer.h`): create/destroy,
   viewport, geometry/shader resources, begin/submit/end frame.
 - **Flat + Gouraud shading only** — no shadows, PBR, post-processing, or
   physics. Deliberately lightweight.
+
+Lighting and software skybox APIs, usage examples, and upstream compatibility
+notes: [docs/LIGHTING_SKYBOX.md](docs/LIGHTING_SKYBOX.md).
 
 ## Quick start
 

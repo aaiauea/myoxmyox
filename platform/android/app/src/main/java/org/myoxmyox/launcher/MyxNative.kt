@@ -12,7 +12,10 @@ import android.graphics.Bitmap
  *
  * The game runs as a session: load -> (tick + readFrame)* -> shutdown. The
  * caller owns the frame pacing (GameActivity runs a continuous render loop on
- * a background thread) and forwards touch input via setMove/setAction.
+ * a background thread). Runtime input JNI calls are thread-confined to that
+ * render loop after load; the UI posts commands instead of calling input JNI
+ * directly. Shutdown follows a render-thread join, or occurs before the loop
+ * starts.
  */
 object MyxNative {
     init {
@@ -49,11 +52,25 @@ object MyxNative {
     external fun nativeGetWidth(): Int
     external fun nativeGetHeight(): Int
 
+    /**
+     * Stateful runtime/input/menu JNI calls below are render-thread-only after
+     * nativeLoadGame. GameActivity UI callbacks must enqueue commands instead.
+     */
     /** Forward movement input to the Game API (fwd/strafe each in [-1, 1]). */
     external fun nativeSetMove(fwd: Float, strafe: Float)
 
     /** Forward a discrete action to the Game API (and dispatch on_input). */
     external fun nativeSetAction(action: Int, down: Boolean)
+
+    /** In-game input menu data from the engine policy and registered methods. */
+    external fun nativeInputMenuStatus(): String
+    /** Entries are encoded as id\\tname\\tselected\\tselectionGroup, one method per entry. */
+    external fun nativeInputMenuMethods(): Array<String>
+    external fun nativeSelectInputMethod(id: String, selected: Boolean): Boolean
+    external fun nativeInputMethodSelected(id: String): Boolean
+    external fun nativeSetDpad(mask: Int)
+    external fun nativeConfigureJoystickSensitivity(sensitivity: Float): Boolean
+    external fun nativeGetJoystickSensitivity(): Float
 
     /** Pause the running game (calls on_pause, halts ticking). */
     external fun nativePauseGame()

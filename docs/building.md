@@ -1,5 +1,9 @@
 # Building Myoxmyox V0.1
 
+For the source-based portability and platform status audit, see
+[platform-readiness.md](platform-readiness.md). It is an assessment, not a
+claim that unbuilt targets are supported.
+
 ## 1. Requirements
 
 ### Host (desktop Linux) — used for development, unit tests, and the end-to-end demo
@@ -53,7 +57,7 @@ This builds:
 
 - `libmyx_package` — `.myxm` parser/validator + builder (C).
 - `libmyx_character` — character model, skin editor logic, hats, persistence (C++).
-- `libmyx_runtime` — lifecycle, fixed-timestep loop, save storage, crash handler (C++).
+- `libmyx_runtime` — lifecycle, fixed-timestep loop, save storage, crash handler, and the controller-independent typed input system (C++); see [input-system.md](input-system.md).
 - `libmyx_2d` — [native 2D renderer and game overlay API](renderer-2d.md), independent of mini3.
 - `libmyx_renderer` + `libmyxmini3` — mini3 wrapper (software backend), compiled
   from the vendored mini3 sources (its own CMakeLists/Makefile reference

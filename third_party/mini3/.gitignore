@@ -1,0 +1,19 @@
+# build artifacts
+out/
+build/
+out/
+*.ppm
+*.png
+*.o
+*.a
+*.so
+*.dylib
+*.exe
+
+# editor/OS noise
+*.swp
+.DS_Store
+Thumbs.db
+
+# optional browser-test tooling and local build tools
+.cache/

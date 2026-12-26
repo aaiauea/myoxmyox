@@ -12,6 +12,9 @@
 
 #include "myx_game_api.h"
 #include <stddef.h>
+#ifdef __cplusplus
+#include "myx_input.h"
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -44,6 +47,14 @@ int          myx_runtime_load_active_character(myx_runtime *rt);
 const myx_game_api *myx_runtime_api(myx_runtime *rt);
 
 myx_runtime_state_e myx_runtime_state(const myx_runtime *rt);
+
+#ifdef __cplusplus
+/* Native engine extension API. The returned controller-independent input
+ * system is owned by the runtime and remains valid until runtime_destroy. */
+myx::InputSystem *myx_runtime_input_system(myx_runtime *rt);
+myx::VirtualJoystick *myx_runtime_virtual_joystick(myx_runtime *rt);
+myx::DPad *myx_runtime_dpad(myx_runtime *rt);
+#endif
 
 /* Input injection (called by the launcher each tick before ticking). */
 void myx_runtime_set_move(myx_runtime *rt, float fwd, float strafe);

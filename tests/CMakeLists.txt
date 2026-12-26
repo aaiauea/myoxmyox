@@ -60,15 +60,40 @@ add_test(NAME host_e2e
           --crash-so $<TARGET_FILE:crash_game>)
 set_tests_properties(host_e2e PROPERTIES TIMEOUT 300)
 
-# Unmodified software regression suite from the same Mini3 revision.
+# Upstream Mini3 regression suite from the pinned revision. The Myoxmyox
+# wrapper's target contains the core/software backend; mock is test-only.
 add_executable(test_mini3 ../third_party/mini3/tests/test_software_render.c)
 target_link_libraries(test_mini3 PRIVATE myxmini3)
 add_test(NAME mini3_software COMMAND test_mini3)
 
+add_library(myxmini3_mock STATIC ../third_party/mini3/backends/mock/m3_mock_backend.c)
+target_include_directories(myxmini3_mock PUBLIC
+  ${CMAKE_SOURCE_DIR}/third_party/mini3/include
+  ${CMAKE_SOURCE_DIR}/third_party/mini3)
+target_link_libraries(myxmini3_mock PUBLIC myxmini3)
+set(MINI3_UPSTREAM_TESTS math scene geometry_material camera frame mock_backend texture texture_render lighting_skybox)
+foreach(test_name IN LISTS MINI3_UPSTREAM_TESTS)
+  add_executable(test_mini3_${test_name} ../third_party/mini3/tests/test_${test_name}.c)
+  target_include_directories(test_mini3_${test_name} PRIVATE
+    ${CMAKE_SOURCE_DIR}/third_party/mini3/include
+    ${CMAKE_SOURCE_DIR}/third_party/mini3/tests
+    ${CMAKE_SOURCE_DIR}/third_party/mini3/backends
+    ${CMAKE_SOURCE_DIR}/third_party/mini3)
+  target_link_libraries(test_mini3_${test_name} PRIVATE myxmini3)
+  if(test_name STREQUAL "mock_backend")
+    target_link_libraries(test_mini3_${test_name} PRIVATE myxmini3_mock)
+  endif()
+  add_test(NAME mini3_${test_name} COMMAND test_mini3_${test_name})
+endforeach()
+
+add_executable(test_input test_input.cpp)
+target_link_libraries(test_input PRIVATE myx_runtime)
+add_test(NAME input COMMAND test_input)
+
+add_executable(test_renderer_features test_renderer_features.cpp)
+target_link_libraries(test_renderer_features PRIVATE myx_runtime)
+add_test(NAME renderer_features COMMAND test_renderer_features)
+
 add_executable(test_2d test_2d.c)
 target_link_libraries(test_2d PRIVATE myx_2d)
 add_test(NAME renderer_2d COMMAND test_2d)
-
-add_executable(test_clip_boundary test_clip_boundary.c)
-target_link_libraries(test_clip_boundary PRIVATE myxmini3)
-add_test(NAME clip_boundary COMMAND test_clip_boundary)

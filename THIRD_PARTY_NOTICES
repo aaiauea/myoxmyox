@@ -11,12 +11,12 @@ mini3
 Component : mini3 (renderer-agnostic 3D engine core + backends)
 Upstream  : https://github.com/aaiauea/mini3
 Version   : 0.1.0
-Revision  : ea8313398cec57a0414a6474d05d62635e90e80a
+Revision  : d051bfb0ac26fde2714e91165975857dbb7dfa2d
 License   : MIT License
-Vendored  : third_party/mini3 (local software clipping fix; see docs/mini3-integration.md)
+Vendored  : third_party/mini3 (upstream sources; see docs/mini3-integration.md)
 Used for  : All 3D rendering (scene graph, geometry, materials, cameras,
-            lighting, frame building) via the mini3 renderer contract. On the
-            host/CI the 'software' CPU backend is used for headless rendering.
+            software lighting, skyboxes and frame building) via the mini3
+            renderer contract. Host and Android use the software CPU backend.
 
 MIT License text (from third_party/mini3/LICENSE):
   Copyright (c) 2026 aaiauea

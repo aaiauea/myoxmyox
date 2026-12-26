@@ -2,17 +2,24 @@
 package org.myoxmyox.launcher
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
 import android.os.Bundle
+import android.view.Gravity
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.widget.TextView
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.SeekBar
 import java.io.File
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.max
@@ -25,12 +32,37 @@ import kotlin.math.min
  * The game is rendered by the mini3 software backend (CPU) into an in-memory
  * RGBA framebuffer. Each frame the framebuffer is copied into a Bitmap and
  * drawn to a SurfaceView, so no Vulkan/GLES is required. A continuous render
- * thread drives the fixed-cadence game loop and forwards touch input as a
- * virtual joystick (drag to move: up=forward, left/right=strafe).
+ * thread drives the fixed-cadence game loop and forwards touch input through
+ * the engine's virtual joystick or D-pad methods. The in-game Menu exposes
+ * only methods allowed by the current input configuration policy.
  */
 class GameActivity : Activity(), SurfaceHolder.Callback {
 
+    private data class InputMethodOption(val id: String, val name: String, val selected: Boolean, val group: String)
+    private data class InputSnapshot(
+        val status: String,
+        val methods: List<InputMethodOption>,
+        val sensitivity: Float,
+        val dpadSelected: Boolean
+    )
+    private sealed interface InputCommand {
+        data class Move(val forward: Float, val strafe: Float) : InputCommand
+        data class Dpad(val mask: Int) : InputCommand
+        data class Select(val id: String, val selected: Boolean) : InputCommand
+        data class ConfigureSensitivity(val value: Float) : InputCommand
+        data object Pause : InputCommand
+        data object Resume : InputCommand
+    }
+
+    private val inputCommands = ConcurrentLinkedQueue<InputCommand>()
+    @Volatile private var inputSnapshot = InputSnapshot(
+        "Input methods are loading.", emptyList(), 1.0f, false
+    )
+
     private lateinit var surfaceView: SurfaceView
+    private lateinit var dpadPanel: LinearLayout
+    @Volatile private var dpadMask = 0
+    @Volatile private var dpadSelectedForUi = false
     private var renderThread: Thread? = null
 
     private val running = AtomicBoolean(false)
@@ -39,19 +71,17 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     private val destroyed = AtomicBoolean(false)
 
     // Lifecycle/render coordination.
-    // lifecycleLock guards activityPaused/nativePauseApplied/gameLoaded and the
-    // decision to call nativePauseGame/nativeResumeGame/nativeShutdown so pause
-    // transitions are applied exactly once and loading cannot race with the
-    // Activity lifecycle. The render thread never takes this lock.
+    // lifecycleLock guards activityPaused/nativePauseApplied/gameLoaded and
+    // enqueues pause/resume transitions exactly once. The render thread never
+    // takes this lock or waits for the UI thread.
     private val lifecycleLock = Object()
     private val surfaceLock = Object()
     @Volatile private var gameLoaded = false
     private var activityPaused = false
     private var nativePauseApplied = false
 
-    // Floating-joystick state (read by render thread, written by UI thread).
-    @Volatile private var moveFwd = 0f
-    @Volatile private var moveStrafe = 0f
+    // Motion stays on the UI thread; native input is only touched by draining
+    // inputCommands on the render thread.
     private var joystickPointerId = -1
     private var joystickAnchorX = 0f
     private var joystickAnchorY = 0f
@@ -68,12 +98,30 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         surfaceView = SurfaceView(this)
         surfaceView.holder.addCallback(this)
         surfaceView.setOnTouchListener { _, event -> handleTouch(event) }
-        setContentView(surfaceView)
+        val root = FrameLayout(this)
+        root.addView(surfaceView, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+        val menuButton = Button(this).apply {
+            text = "Menu"
+            setOnClickListener { showInputMenu() }
+        }
+        root.addView(menuButton, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP or Gravity.END
+        ).apply { setMargins(12, 24, 12, 0) })
+        dpadPanel = makeDpadPanel()
+        root.addView(dpadPanel, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM or Gravity.END
+        ).apply { setMargins(0, 0, 20, 24) })
+        setContentView(root)
+        refreshInputControls()
 
         // Load the game off the UI thread; start rendering once both the
-        // surface and the game are ready. If the Activity is already paused or
-        // destroyed when loading completes, synchronize native state before any
-        // render tick can run.
+        // surface and the game are ready. After load-time initialization, the
+        // render thread owns native input state. Lifecycle input work is queued
+        // before the first tick if the Activity is already paused.
         Thread({
             val err = loadGame(gamePath)
             if (err != null) {
@@ -91,9 +139,164 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                         shouldStart = !destroyed.get()
                     }
                 }
-                if (shouldStart) maybeStartRenderThread()
+                if (shouldStart) {
+                    runOnUiThread { if (!destroyed.get()) refreshInputControls() }
+                    maybeStartRenderThread()
+                }
             }
         }, "myx-loader").start()
+    }
+
+    private fun makeDpadPanel(): LinearLayout {
+        val panel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = android.view.View.GONE }
+        fun row(): LinearLayout = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+        val controls = listOf(
+            Triple(0, 1, 1 to "↑"), Triple(1, 0, 4 to "←"),
+            Triple(1, 2, 8 to "→"), Triple(2, 1, 2 to "↓")
+        )
+        for (rowIndex in 0..2) {
+            val controlsRow = row()
+            for (column in 0..2) {
+                val spec = controls.firstOrNull { it.first == rowIndex && it.second == column }
+                val cell = LinearLayout.LayoutParams(dp(58), dp(50)).apply { setMargins(dp(2), dp(2), dp(2), dp(2)) }
+                if (spec == null) {
+                    controlsRow.addView(android.view.View(this), cell)
+                } else {
+                    val (bit, label) = spec.third
+                    val button = Button(this).apply {
+                        text = label
+                        setOnTouchListener { _, event ->
+                            when (event.actionMasked) {
+                                MotionEvent.ACTION_DOWN -> { dpadMask = dpadMask or bit; enqueueInput(InputCommand.Dpad(dpadMask)); true }
+                                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { dpadMask = dpadMask and bit.inv(); enqueueInput(InputCommand.Dpad(dpadMask)); true }
+                                else -> true
+                            }
+                        }
+                    }
+                    controlsRow.addView(button, cell)
+                }
+            }
+            panel.addView(controlsRow)
+        }
+        return panel
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun enqueueInput(command: InputCommand) {
+        if (gameLoaded && !destroyed.get()) inputCommands.add(command)
+    }
+
+    private fun refreshInputControls(snapshot: InputSnapshot = inputSnapshot) {
+        if (!::dpadPanel.isInitialized || !gameLoaded) return
+        dpadSelectedForUi = snapshot.dpadSelected
+        dpadPanel.visibility = if (dpadSelectedForUi) android.view.View.VISIBLE else android.view.View.GONE
+        if (!dpadSelectedForUi && dpadMask != 0) {
+            dpadMask = 0
+            enqueueInput(InputCommand.Dpad(0))
+        }
+    }
+
+    private fun showInputMenu() {
+        if (!gameLoaded) return
+        val snapshot = inputSnapshot
+        val builder = AlertDialog.Builder(this).setTitle("Input methods").setMessage(snapshot.status)
+        val methods = snapshot.methods
+        if (methods.isEmpty()) {
+            builder.setPositiveButton("Close", null).show()
+            return
+        }
+        builder.setMultiChoiceItems(methods.map { it.name }.toTypedArray(), methods.map { it.selected }.toBooleanArray()) { dialog, which, checked ->
+            val item = methods[which]
+            enqueueInput(InputCommand.Select(item.id, checked))
+            if (checked && item.group.isNotEmpty()) {
+                val list = (dialog as AlertDialog).listView
+                methods.forEachIndexed { index, other ->
+                    if (index != which && other.group == item.group) list.setItemChecked(index, false)
+                }
+            }
+            if (item.group == "primary") {
+                // Method selection causes engine-side cancellation; drop any
+                // queued D-pad state after the selection command in FIFO order.
+                dpadMask = 0
+                enqueueInput(InputCommand.Dpad(0))
+            }
+        }
+        builder.setPositiveButton("Done", null)
+        if (methods.any { it.id == "myoxmyox.virtual_joystick" }) {
+            builder.setNeutralButton("Joystick settings") { _, _ -> showJoystickSettings() }
+        }
+        builder.show()
+    }
+
+    private fun showJoystickSettings() {
+        val slider = SeekBar(this).apply {
+            max = 200
+            progress = ((inputSnapshot.sensitivity - 0.25f) * 100f).toInt().coerceIn(0, max)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Joystick sensitivity")
+            .setMessage("Adjust how quickly the virtual joystick reaches full input.")
+            .setView(slider)
+            .setPositiveButton("Save") { _, _ ->
+                enqueueInput(InputCommand.ConfigureSensitivity(0.25f + slider.progress / 100f))
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    /** Runs on the render thread, or after it has joined during teardown. */
+    private fun drainInputCommands() {
+        while (true) {
+            when (val command = inputCommands.poll() ?: break) {
+                is InputCommand.Move -> {
+                    if (!gamePaused.get() || (command.forward == 0f && command.strafe == 0f))
+                        MyxNative.nativeSetMove(command.forward, command.strafe)
+                }
+                is InputCommand.Dpad -> {
+                    // Ignore stale presses if selection changed earlier in this
+                    // same FIFO batch; detach already emitted cancellation.
+                    val selected = MyxNative.nativeInputMethodSelected("myoxmyox.dpad")
+                    if (!gamePaused.get() || command.mask == 0)
+                        MyxNative.nativeSetDpad(if (selected) command.mask else 0)
+                }
+                is InputCommand.Select -> MyxNative.nativeSelectInputMethod(command.id, command.selected)
+                is InputCommand.ConfigureSensitivity -> {
+                    if (!MyxNative.nativeConfigureJoystickSensitivity(command.value)) {
+                        runOnUiThread {
+                            if (!destroyed.get()) android.widget.Toast.makeText(
+                                this, "Could not save joystick sensitivity", android.widget.Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                }
+                InputCommand.Pause -> MyxNative.nativePauseGame()
+                InputCommand.Resume -> {
+                    MyxNative.nativeResumeGame()
+                    gamePaused.set(false)
+                }
+            }
+        }
+    }
+
+    /** Called on render thread after queued input commands and game tick. */
+    private fun publishInputSnapshot() {
+        if (!gameLoaded) return
+        val methods = MyxNative.nativeInputMenuMethods().mapNotNull { encoded ->
+            val parts = encoded.split('\t')
+            if (parts.size < 3) null else InputMethodOption(
+                parts[0], parts[1], parts[2] == "1", parts.getOrElse(3) { "" }
+            )
+        }
+        val snapshot = InputSnapshot(
+            MyxNative.nativeInputMenuStatus(), methods,
+            MyxNative.nativeGetJoystickSensitivity(),
+            MyxNative.nativeInputMethodSelected("myoxmyox.dpad")
+        )
+        if (snapshot != inputSnapshot) {
+            inputSnapshot = snapshot
+            runOnUiThread { if (!destroyed.get()) refreshInputControls(snapshot) }
+        }
     }
 
     private fun showError(msg: String) {
@@ -159,6 +362,11 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     }
 
     override fun onPause() {
+        if (gameLoaded) {
+            dpadMask = 0
+            enqueueInput(InputCommand.Dpad(0))
+            enqueueInput(InputCommand.Move(0f, 0f))
+        }
         synchronized(lifecycleLock) {
             activityPaused = true
             if (gameLoaded && !nativePauseApplied) {
@@ -186,29 +394,23 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         if (nativePauseApplied) return
         nativePauseApplied = true
         gamePaused.set(true)
-        try {
-            MyxNative.nativePauseGame()
-        } catch (_: Throwable) {
-            // Native pause is best-effort; the render thread is already paused.
-        }
+        enqueueInput(InputCommand.Pause)
     }
 
     // Caller must hold lifecycleLock.
     private fun applyNativeResumeLocked() {
         if (!nativePauseApplied) return
-        try {
-            MyxNative.nativeResumeGame()
-        } catch (_: Throwable) {
-            // Best-effort: still clear local pause so UI/render state stays coherent.
-        } finally {
-            nativePauseApplied = false
-            gamePaused.set(false)
-        }
+        nativePauseApplied = false
+        enqueueInput(InputCommand.Resume)
     }
 
     // Caller must hold lifecycleLock.
     private fun shutdownNativeLocked() {
         try {
+            // stopRenderThread() has completed (or loading never started it),
+            // so teardown temporarily takes exclusive ownership and flushes
+            // queued releases before game on_shutdown runs.
+            drainInputCommands()
             MyxNative.nativeShutdown()
         } catch (_: Throwable) {
             // Best-effort; process isolation limits blast radius.
@@ -288,6 +490,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         var wasPaused = false
 
         while (running.get()) {
+            drainInputCommands()
             if (!surfaceReady.get()) {
                 try {
                     Thread.sleep(50)
@@ -300,6 +503,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
 
             if (gamePaused.get()) {
                 wasPaused = true
+                publishInputSnapshot()
                 // Do not tick while paused, but keep the last frame visible.
                 try {
                     Thread.sleep(50)
@@ -320,9 +524,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             // Clamp dt to avoid huge simulation jumps after stalls.
             val dtSec = min(dtNanos, 100_000_000L).toDouble() / 1_000_000_000.0
 
-            // Forward the current joystick state, then tick + render.
-            MyxNative.nativeSetMove(moveFwd, moveStrafe)
             MyxNative.nativeTick(dtSec)
+            publishInputSnapshot()
 
             if (!MyxNative.nativeReadFrame(bitmap)) {
                 // Session may be gone (shutdown) or a transient read failure.
@@ -405,8 +608,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                 joystickPointerId = event.getPointerId(0)
                 joystickAnchorX = event.x
                 joystickAnchorY = event.y
-                moveFwd = 0f
-                moveStrafe = 0f
+                enqueueInput(InputCommand.Move(0f, 0f))
             }
 
             MotionEvent.ACTION_POINTER_DOWN -> {
@@ -422,16 +624,16 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                     val dead = radius * 0.12f
                     val ndx = if (abs(dx) < dead) 0f else dx
                     val ndy = if (abs(dy) < dead) 0f else dy
-                    moveStrafe = (ndx / radius).coerceIn(-1f, 1f)
+                    val strafe = (ndx / radius).coerceIn(-1f, 1f)
                     // Screen-up (negative dy) maps to forward (+fwd).
-                    moveFwd = (-ndy / radius).coerceIn(-1f, 1f)
+                    val forward = (-ndy / radius).coerceIn(-1f, 1f)
+                    enqueueInput(InputCommand.Move(forward, strafe))
                 }
             }
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 joystickPointerId = -1
-                moveFwd = 0f
-                moveStrafe = 0f
+                enqueueInput(InputCommand.Move(0f, 0f))
             }
 
             MotionEvent.ACTION_POINTER_UP -> {
@@ -445,12 +647,10 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                         joystickPointerId = event.getPointerId(newIdx)
                         joystickAnchorX = event.getX(newIdx)
                         joystickAnchorY = event.getY(newIdx)
-                        moveFwd = 0f
-                        moveStrafe = 0f
+                        enqueueInput(InputCommand.Move(0f, 0f))
                     } else {
                         joystickPointerId = -1
-                        moveFwd = 0f
-                        moveStrafe = 0f
+                        enqueueInput(InputCommand.Move(0f, 0f))
                     }
                 }
             }

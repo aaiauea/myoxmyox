@@ -7,6 +7,7 @@
 struct m3_material {
     m3_vec3 diffuse;
     m3_shading_mode mode;
+    m3_vec3 emissive;
     const m3_texture* texture;
 };
 
@@ -16,6 +17,7 @@ m3_material* m3_material_create(m3_vec3 diffuse, m3_shading_mode mode) {
     if (!material) return NULL;
     material->diffuse = diffuse;
     material->mode = mode;
+    material->emissive = M3_VEC3(0.0f, 0.0f, 0.0f);
     material->texture = NULL;
     return material;
 }
@@ -28,6 +30,13 @@ m3_vec3 m3_material_diffuse(const m3_material* material) {
 
 m3_shading_mode m3_material_shading(const m3_material* material) {
     return material ? material->mode : M3_SHADING_FLAT;
+}
+
+void m3_material_set_emissive(m3_material* material, m3_vec3 color) {
+    if (material) material->emissive = color;
+}
+m3_vec3 m3_material_emissive(const m3_material* material) {
+    return material ? material->emissive : M3_VEC3(0,0,0);
 }
 
 const char* m3_shading_mode_name(m3_shading_mode mode) {

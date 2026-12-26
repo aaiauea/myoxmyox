@@ -12,9 +12,9 @@ mini3 software backend) through the JNI bridge in `app/src/main/jni`.
 - **Device execution not confirmed in this sandbox** (no emulator/physical
   device available here). The implementation is wired for real on-device play:
   `GameActivity` renders the software framebuffer to a `SurfaceView` on a
-  continuous render thread and forwards touch input to the Game API as a
-  virtual joystick. Rendering uses the mini3 software (CPU) backend — correct
-  and GPU-free (ADR 0005). A GLES backend is a possible future optimization,
+  continuous render thread, provides the policy-aware in-game input menu, and
+  forwards joystick/D-pad events to the engine input system. Rendering uses the
+  mini3 software (CPU) backend — correct and GPU-free (ADR 0005). A GLES backend is a possible future optimization,
   not a requirement.
 - Each game runs in its own process (`GameActivity`, `android:process=":game"`)
   and its library is extracted to the app-private code cache before `dlopen`
@@ -80,9 +80,16 @@ continuous ~60 fps loop on a dedicated render thread:
 3. The bitmap is drawn to a `SurfaceView` canvas, scaled to fit with
    aspect-preserving letterboxing (no GPU/Vulkan required).
 
-Touch input is forwarded as a floating virtual joystick: drag up = forward,
-down = backward, left/right = strafe (`nativeSetMove`). Discrete actions are
-forwarded through `nativeSetAction` (which also dispatches `on_input`).
+The Menu button lists methods exposed by the engine's input policy, distinguishes
+an empty method list from no selection, and offers joystick sensitivity. A
+floating joystick is available when selected; the D-pad buttons appear only
+while the D-pad method is selected. UI touch/menu/lifecycle callbacks enqueue
+ordered commands; the render thread alone calls native input/menu JNI methods
+while the session is active. D-pad and joystick press/release samples are
+queued individually (not reduced to a latest-state snapshot), so short taps are
+not lost between frames. Native shutdown follows a render-thread join (or occurs
+before rendering starts), handing exclusive session ownership to teardown. Legacy `nativeSetMove` and discrete
+`nativeSetAction` remain available for compatibility.
 Lifecycle events map to the game: `onPause`/`onResume` call the game's
 `on_pause`/`on_resume` callbacks, and `onDestroy` shuts the session down
 cleanly (`on_shutdown`, runtime destroy, dlclose).
