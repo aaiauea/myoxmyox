@@ -14,7 +14,7 @@ public:
     const char *type_id() const noexcept override { return "test.custom"; }
     const char *display_name() const noexcept override { return "Custom"; }
     bool configure(const MethodSettings &) override { return true; }
-    void send() { InputEvent e; e.kind=InputKind::ACTION; e.phase=InputPhase::PRESSED; e.control="interact"; e.active=true; emit(e,"p"); }
+    void send() { auto call=call_scope(); InputEvent e; e.kind=InputKind::ACTION; e.phase=InputPhase::PRESSED; e.control="interact"; e.active=true; emit(e,"p"); }
 };
 int main() {
     InputSystem s(InputPolicy::OPEN); std::vector<InputEvent> seen;
@@ -51,6 +51,8 @@ int main() {
     InputEvent e; e.kind=InputKind::TRIGGER; e.phase=InputPhase::VALUE; e.control="pressure"; e.scalar=.6f; e.amount=.6f;
     assert(pipeline.emit("src","p",e)); assert((order==std::vector<int>{1,2})&&delivered==1);
     pipeline.add_interceptor(0,[](InputEvent&,const InputContext&){return InputDisposition::CONSUME;});
+    // InputSystem::emit reports that the attached source was accepted, not that
+    // its event propagated beyond interceptors.
     assert(pipeline.emit("src","p",e)); assert(delivered==1);
 
     InputSystem joystickPipeline(InputPolicy::OPEN);
@@ -150,6 +152,70 @@ int main() {
     assert(builtins.player_configure("stick2","p",cfg));
     cfg.numbers["deadzone"]=1.5; assert(!builtins.configure("stick2","p",cfg));
     CameraState camera; camera.valid=true; camera.position={1,2,3}; builtins.set_camera(camera); assert(builtins.context().ccam.valid&&builtins.context().ccam.position.y==2);
+
+    // CANCELLED subscribers may recursively mutate methods. The cancellation
+    // queue is removed from held state before callbacks, so every held control
+    // is cancelled at most once and no map iterator survives user code.
+    InputSystem nestedRemoval(InputPolicy::OPEN);
+    assert(nestedRemoval.register_method("outer",std::make_unique<CustomSource>(),true,true));
+    assert(nestedRemoval.register_method("inner",std::make_unique<CustomSource>(),true,true));
+    assert(nestedRemoval.attach("outer","p") && nestedRemoval.attach("inner","p"));
+    InputEvent held; held.kind=InputKind::BUTTON; held.phase=InputPhase::PRESSED; held.active=true; held.control="held";
+    assert(nestedRemoval.emit("outer","p",held));
+    assert(nestedRemoval.emit("inner","p",held));
+    int outerCancelled=0, innerCancelled=0; bool nestedMutation=false;
+    nestedRemoval.subscribe([&](const InputEvent &event,const InputContext &) {
+        if(event.phase!=InputPhase::CANCELLED) return;
+        if(event.method_id=="outer") {
+            ++outerCancelled;
+            if(!nestedMutation) {
+                nestedMutation=true;
+                assert(!nestedRemoval.attach("outer","p")); // detach is not resurrected mid-cancellation
+                assert(nestedRemoval.remove_method("inner"));
+                assert(nestedRemoval.remove_method("outer")); // nested self-removal is idempotent
+            }
+        } else if(event.method_id=="inner") {
+            ++innerCancelled;
+            assert(nestedRemoval.remove_method("inner")); // nested removal of the active teardown
+        }
+    });
+    assert(nestedRemoval.detach("outer","p"));
+    assert(outerCancelled==1 && innerCancelled==1);
+    assert(!nestedRemoval.method_available("outer") && !nestedRemoval.method_available("inner"));
+
+    // A source may be removed from a synchronous subscriber while one of its
+    // own input methods is still on the stack; CallScope defers destruction
+    // until the method returns.
+    InputSystem sourceSelfRemoval(InputPolicy::OPEN);
+    auto selfRemovingJoystick=std::make_unique<VirtualJoystick>();
+    auto *selfRemovingJoystickPtr=selfRemovingJoystick.get();
+    assert(sourceSelfRemoval.register_method("self-stick",std::move(selfRemovingJoystick),true,true));
+    assert(sourceSelfRemoval.attach("self-stick","p"));
+    sourceSelfRemoval.subscribe([&](const InputEvent &event,const InputContext &) {
+        if(event.phase==InputPhase::PRESSED) assert(sourceSelfRemoval.remove_method("self-stick"));
+    });
+    assert(selfRemovingJoystickPtr->set_legacy_move(0.5f,0.0f,"p"));
+    assert(!sourceSelfRemoval.method_available("self-stick"));
+
+    InputSystem policyMutation(InputPolicy::OPEN);
+    assert(policyMutation.register_method("policy-trigger",std::make_unique<CustomSource>(),true,true));
+    assert(policyMutation.register_method("policy-peer",std::make_unique<CustomSource>(),true,true));
+    assert(policyMutation.attach("policy-trigger","p") && policyMutation.attach("policy-peer","p"));
+    assert(policyMutation.emit("policy-trigger","p",held));
+    assert(policyMutation.emit("policy-peer","p",held));
+    int policyTriggerCancelled=0, policyPeerCancelled=0;
+    policyMutation.subscribe([&](const InputEvent &event,const InputContext &) {
+        if(event.phase!=InputPhase::CANCELLED) return;
+        if(event.method_id=="policy-trigger") {
+            ++policyTriggerCancelled;
+            policyMutation.set_policy(InputPolicy::NONE);
+        } else if(event.method_id=="policy-peer") ++policyPeerCancelled;
+    });
+    assert(policyMutation.detach("policy-trigger","p"));
+    assert(policyMutation.policy()==InputPolicy::NONE);
+    assert(!policyMutation.method_selected("policy-trigger","p") && !policyMutation.method_selected("policy-peer","p"));
+    assert(policyTriggerCancelled==1 && policyPeerCancelled==1);
+
     s.unsubscribe(token);
     return 0;
 }

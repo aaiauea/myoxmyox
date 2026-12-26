@@ -20,6 +20,7 @@ public:
     const char *display_name() const noexcept override { return "Interact key"; }
     bool configure(const myx::MethodSettings &) override { return true; }
     void press() {
+        auto call = call_scope(); // pin this method across synchronous callbacks
         myx::InputEvent e;
         e.kind = myx::InputKind::ACTION;
         e.phase = myx::InputPhase::PRESSED;
@@ -61,6 +62,27 @@ zero amount is distinct from a release/cancellation. Each event has a control,
 method/player identifiers, device metadata, sequence number and timestamp.
 `InputContext` adds the current frame/time and camera state. Unknown/custom
 fields are optional rather than assumed to exist on every method.
+
+`InputSystem::emit(id, player, event)` returns **source acceptance**: `true`
+means the ID is a valid attached/selected source and the event passed input
+validation. It remains `true` if an interceptor later consumes the event. The
+protected `InputMethod::emit(event, player)` returns the **dispatch propagation
+result** instead: it is `false` when the source is invalid or dispatch is
+consumed/invalidated before subscriber delivery, and `true` when dispatch
+proceeds without consumption (including when there are no subscribers). The distinction is intentional and
+preserves existing `InputSystem::emit` behavior; callers must not interpret
+either result as a count of subscribers invoked.
+
+`InputSystem` and its registered methods are not internally synchronized.
+Mutations, event dispatch, lifecycle operations and reads must be serialized
+by the host/game owner thread. Callbacks are synchronous and can re-enter the
+system; mutation-safe cancellation snapshots are used, but callbacks should
+still avoid unbounded recursive event dispatch. Platform adapters should queue
+cross-thread input commands to the owner thread rather than add locks around
+synchronous callbacks. A custom method operation that can be removed by a
+synchronous subscriber must hold `auto call = call_scope();` for the operation;
+that pins the source until it exits, while the system immediately marks it
+unavailable and defers destruction.
 
 ### Processing order
 

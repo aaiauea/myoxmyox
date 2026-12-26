@@ -12,7 +12,10 @@ import android.graphics.Bitmap
  *
  * The game runs as a session: load -> (tick + readFrame)* -> shutdown. The
  * caller owns the frame pacing (GameActivity runs a continuous render loop on
- * a background thread) and forwards touch input via setMove/setAction.
+ * a background thread). Runtime input JNI calls are thread-confined to that
+ * render loop after load; the UI posts commands instead of calling input JNI
+ * directly. Shutdown follows a render-thread join, or occurs before the loop
+ * starts.
  */
 object MyxNative {
     init {
@@ -49,6 +52,10 @@ object MyxNative {
     external fun nativeGetWidth(): Int
     external fun nativeGetHeight(): Int
 
+    /**
+     * Stateful runtime/input/menu JNI calls below are render-thread-only after
+     * nativeLoadGame. GameActivity UI callbacks must enqueue commands instead.
+     */
     /** Forward movement input to the Game API (fwd/strafe each in [-1, 1]). */
     external fun nativeSetMove(fwd: Float, strafe: Float)
 

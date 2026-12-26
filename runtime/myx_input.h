@@ -60,12 +60,35 @@ public:
     virtual void on_detached(const std::string &player) { (void)player; }
     const MethodSettings &settings() const noexcept { return settings_; }
 protected:
+    class CallScope {
+    public:
+        CallScope(const CallScope &) = delete;
+        CallScope &operator=(const CallScope &) = delete;
+        CallScope(CallScope &&other) noexcept;
+        ~CallScope();
+    private:
+        friend class InputMethod;
+        explicit CallScope(InputMethod *method);
+        InputMethod *method_ = nullptr;
+        InputSystem *owner_ = nullptr;
+        std::string id_;
+        bool active_ = false;
+    };
+    /* Protect this source across synchronous callbacks that may remove it.
+       Custom InputMethod operations which call emit() and then touch their
+       state should hold this scope for the whole operation. */
+    CallScope call_scope() { return CallScope(this); }
+    /* Returns dispatch propagation status (false if the source is invalid or
+       dispatch is consumed/invalidated). This differs from InputSystem::emit(),
+       which reports source acceptance before callbacks and remains true even
+       for consumed events. */
     bool emit(InputEvent event, const std::string &player = "default");
 private:
     friend class InputSystem;
     InputSystem *owner_ = nullptr;
     std::string registered_id_;
     MethodSettings settings_;
+    void end_call(InputSystem *owner, const std::string &id);
 };
 
 class VirtualJoystick final : public InputMethod {
@@ -136,6 +159,8 @@ public:
     void set_camera(const CameraState &camera);
     void set_update_context(uint64_t frame, double time_seconds);
     InputContext context() const;
+    /* Returns true when a valid attached/selected source is accepted for
+       dispatch; consumption by an interceptor does not change this result. */
     bool emit(const std::string &id, const std::string &player, InputEvent event);
     bool method_available(const std::string &id) const;
     bool method_selected(const std::string &id, const std::string &player) const;
@@ -152,6 +177,11 @@ private:
         bool developer_allowed = true;
         bool player_configurable = false;
         bool player_created = false;
+        bool removing = false;
+        bool pending_remove = false;
+        size_t lifecycle_callback_depth = 0;
+        size_t active_calls = 0;
+        std::set<std::string> pending_detached;
         std::string created_for_player;
         std::string selection_group;
         std::map<std::string, bool> attached;
@@ -163,12 +193,15 @@ private:
         Subscriber subscriber;
     };
     bool allowed_for_player(const Entry &entry) const;
+    bool begin_method_call(const std::string &id, InputMethod *method);
+    void end_method_call(const std::string &id, InputMethod *method);
     bool emit_processed(const std::string &id, const std::string &player, InputEvent event);
     void cancel_method(const std::string &id, const std::string &player);
+    void notify_detached(const std::string &id, const std::string &player);
     bool dispatch(InputEvent event, bool track_state = false);
     InputPolicy policy_;
     InputContext context_{};
-    uint64_t next_token_ = 1, sequence_ = 1;
+    uint64_t next_token_ = 1, sequence_ = 1, policy_epoch_ = 0;
     std::map<std::string, Entry> methods_;
     std::set<std::string> custom_types_;
     std::map<std::string, std::map<std::string, bool>> selected_;

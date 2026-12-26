@@ -83,9 +83,13 @@ continuous ~60 fps loop on a dedicated render thread:
 The Menu button lists methods exposed by the engine's input policy, distinguishes
 an empty method list from no selection, and offers joystick sensitivity. A
 floating joystick is available when selected; the D-pad buttons appear only
-while the D-pad method is selected. Both sources emit through the common input
-system. Legacy `nativeSetMove` and discrete `nativeSetAction` remain available
-for compatibility.
+while the D-pad method is selected. UI touch/menu/lifecycle callbacks enqueue
+ordered commands; the render thread alone calls native input/menu JNI methods
+while the session is active. D-pad and joystick press/release samples are
+queued individually (not reduced to a latest-state snapshot), so short taps are
+not lost between frames. Native shutdown follows a render-thread join (or occurs
+before rendering starts), handing exclusive session ownership to teardown. Legacy `nativeSetMove` and discrete
+`nativeSetAction` remain available for compatibility.
 Lifecycle events map to the game: `onPause`/`onResume` call the game's
 `on_pause`/`on_resume` callbacks, and `onDestroy` shuts the session down
 cleanly (`on_shutdown`, runtime destroy, dlclose).

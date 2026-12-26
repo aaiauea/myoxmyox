@@ -1,5 +1,9 @@
 # Building Myoxmyox V0.1
 
+For the source-based portability and platform status audit, see
+[platform-readiness.md](platform-readiness.md). It is an assessment, not a
+claim that unbuilt targets are supported.
+
 ## 1. Requirements
 
 ### Host (desktop Linux) — used for development, unit tests, and the end-to-end demo

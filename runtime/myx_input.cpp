@@ -12,11 +12,28 @@ std::tuple<std::string,std::string,std::string,int> state_key(const InputEvent &
 }
 }
 
+InputMethod::CallScope::CallScope(InputMethod *method):method_(method) {
+    if(!method_ || !method_->owner_ || method_->registered_id_.empty()) return;
+    owner_=method_->owner_;
+    id_=method_->registered_id_;
+    active_=owner_->begin_method_call(id_,method_);
+}
+InputMethod::CallScope::CallScope(CallScope &&other) noexcept
+    :method_(other.method_),owner_(other.owner_),id_(std::move(other.id_)),active_(other.active_) {
+    other.method_=nullptr; other.owner_=nullptr; other.active_=false;
+}
+InputMethod::CallScope::~CallScope() {
+    if(active_ && method_) method_->end_call(owner_,id_);
+}
+void InputMethod::end_call(InputSystem *owner,const std::string &id) {
+    if(owner) owner->end_method_call(id,this);
+}
 bool InputMethod::emit(InputEvent event, const std::string &player) {
     return owner_ && !registered_id_.empty() && owner_->emit_processed(registered_id_, player, std::move(event));
 }
 
 bool VirtualJoystick::configure(const MethodSettings &s) {
+    auto call=call_scope();
     float dead = deadzone_, sensitivity = sensitivity_;
     if (auto i=s.numbers.find("deadzone"); i!=s.numbers.end()) dead=(float)i->second;
     if (auto i=s.numbers.find("sensitivity"); i!=s.numbers.end()) sensitivity=(float)i->second;
@@ -24,6 +41,7 @@ bool VirtualJoystick::configure(const MethodSettings &s) {
     deadzone_=dead; sensitivity_=sensitivity; return true;
 }
 bool VirtualJoystick::set_displacement(float x, float y, const std::string &player, const char *control) {
+    auto call=call_scope();
     if (!std::isfinite(x) || !std::isfinite(y)) return release(player, control);
     x=clamp(x,-1,1); y=clamp(y,-1,1);
     float magnitude=std::sqrt(x*x+y*y);
@@ -43,6 +61,7 @@ void VirtualJoystick::on_detached(const std::string &player) {
     for(auto it=active_.begin();it!=active_.end();) if(it->first.first==player) it=active_.erase(it); else ++it;
 }
 bool VirtualJoystick::set_legacy_move(float strafe, float forward, const std::string &player) {
+    auto call=call_scope();
     if (!std::isfinite(strafe) || !std::isfinite(forward)) return release(player, "move");
     strafe=clamp(strafe,-1,1); forward=clamp(forward,-1,1);
     const bool active=strafe!=0 || forward!=0;
@@ -56,6 +75,7 @@ bool VirtualJoystick::set_legacy_move(float strafe, float forward, const std::st
     return propagated;
 }
 bool VirtualJoystick::release(const std::string &player, const char *control) {
+    auto call=call_scope();
     const std::string key=control ? control : "move";
     const std::pair<std::string,std::string> state{player,key};
     InputEvent e; e.kind=InputKind::DIRECTION_2D; e.control=key;
@@ -67,6 +87,7 @@ bool VirtualJoystick::release(const std::string &player, const char *control) {
 bool DPad::configure(const MethodSettings &s) { (void)s; return true; }
 void DPad::on_detached(const std::string &player) { previous_.erase(player); }
 bool DPad::set_buttons(uint8_t mask, const std::string &player, const char *control) {
+    auto call=call_scope();
     mask &= 0x0f;
     uint8_t previous=previous_[player];
     // Send button/action edges independently so game logic can bind individual keys.
@@ -97,23 +118,63 @@ InputSystem::InputSystem(InputPolicy p):policy_(p){}
 InputSystem::~InputSystem() {
     for(auto &pair:methods_) { pair.second.method->owner_=nullptr; pair.second.method->registered_id_.clear(); }
 }
+bool InputSystem::begin_method_call(const std::string &id,InputMethod *method) {
+    auto i=methods_.find(id);
+    if(i==methods_.end()||i->second.method.get()!=method||i->second.removing) return false;
+    ++i->second.active_calls;
+    return true;
+}
+void InputSystem::end_method_call(const std::string &id,InputMethod *method) {
+    bool erase=false, remove=false;
+    {
+        auto i=methods_.find(id);
+        if(i==methods_.end()||i->second.method.get()!=method) return;
+        if(i->second.active_calls) --i->second.active_calls;
+        erase=i->second.removing && i->second.active_calls==0 && i->second.lifecycle_callback_depth==0;
+        remove=i->second.pending_remove && i->second.active_calls==0 && i->second.lifecycle_callback_depth==0 && !i->second.removing;
+    }
+    if(remove) remove_method(id);
+    else if(erase) {
+        auto i=methods_.find(id);
+        if(i!=methods_.end()&&i->second.method.get()==method&&i->second.active_calls==0&&i->second.removing)
+            methods_.erase(i);
+    }
+}
 bool InputSystem::allowed_for_player(const Entry &e) const {
-    if(policy_==InputPolicy::NONE) return false;
+    if(e.removing || policy_==InputPolicy::NONE) return false;
     return policy_==InputPolicy::OPEN || (e.developer_allowed && !e.player_created);
 }
 void InputSystem::set_policy(InputPolicy p) {
     if(policy_==p) return;
     policy_=p;
-    for(auto it=methods_.begin();it!=methods_.end();) {
-        if(policy_==InputPolicy::RESTRICTED && it->second.player_created) {
-            const std::string id=it->first; ++it; remove_method(id); continue;
+    const uint64_t epoch=++policy_epoch_;
+    std::vector<std::string> ids;
+    ids.reserve(methods_.size());
+    for(const auto &entry:methods_) ids.push_back(entry.first);
+    if(p==InputPolicy::RESTRICTED) {
+        for(const auto &id:ids) {
+            if(policy_epoch_!=epoch) return;
+            bool player_created=false;
+            {
+                const auto method=methods_.find(id);
+                player_created=method!=methods_.end() && method->second.player_created;
+            }
+            if(player_created) remove_method(id);
         }
-        if(policy_==InputPolicy::NONE && it->second.player_configurable) {
-            for(const auto &a:it->second.attached) { cancel_method(it->first,a.first); it->second.method->on_detached(a.first); }
-            it->second.attached.clear();
-            for(auto &ps:selected_) ps.second.erase(it->first);
+    } else if(p==InputPolicy::NONE) {
+        for(const auto &id:ids) {
+            if(policy_epoch_!=epoch) return;
+            std::vector<std::string> players;
+            {
+                const auto method=methods_.find(id);
+                if(method==methods_.end() || method->second.removing || !method->second.player_configurable) continue;
+                for(const auto &attached:method->second.attached) players.push_back(attached.first);
+            }
+            for(const auto &player:players) {
+                if(policy_epoch_!=epoch) return;
+                detach(id,player);
+            }
         }
-        ++it;
     }
 }
 bool InputSystem::register_custom_type(const std::string &id) {
@@ -128,42 +189,148 @@ bool InputSystem::register_method(const std::string &id,std::unique_ptr<InputMet
     methods_.emplace(id,std::move(e)); return true;
 }
 bool InputSystem::attach(const std::string &id,const std::string &player) {
-    auto i=methods_.find(id); if(i==methods_.end()||player.empty()) return false;
-    if(!i->second.selection_group.empty()) {
+    std::string selection_group;
+    {
+        auto i=methods_.find(id);
+        if(i==methods_.end()||player.empty()||i->second.removing||i->second.pending_detached.count(player)) return false;
+        if(policy_==InputPolicy::NONE && i->second.player_configurable) return false;
+        selection_group=i->second.selection_group;
+    }
+    if(!selection_group.empty()) {
         std::vector<std::string> conflicts;
         auto selection=selected_.find(player);
         if(selection!=selected_.end()) for(const auto &selected:selection->second) {
             auto other=methods_.find(selected.first);
-            if(selected.second && selected.first!=id && other!=methods_.end() && other->second.selection_group==i->second.selection_group) conflicts.push_back(selected.first);
+            if(selected.second && selected.first!=id && other!=methods_.end() && other->second.selection_group==selection_group) conflicts.push_back(selected.first);
         }
         for(const auto &conflict:conflicts) detach(conflict,player);
     }
-    const bool fresh=i->second.attached.emplace(player,true).second;
-    selected_[player][id]=true;
-    if(fresh) i->second.method->on_attached(player);
+    bool fresh=false;
+    InputMethod *method=nullptr;
+    {
+        auto i=methods_.find(id);
+        if(i==methods_.end()||i->second.removing||i->second.pending_detached.count(player)) return false;
+        if(policy_==InputPolicy::NONE && i->second.player_configurable) return false;
+        fresh=i->second.attached.emplace(player,true).second;
+        selected_[player][id]=true;
+        if(fresh) {
+            ++i->second.lifecycle_callback_depth;
+            method=i->second.method.get();
+        }
+    }
+    if(fresh) {
+        method->on_attached(player); // callback depth defers deletion of this object
+        bool remove=false;
+        {
+            auto i=methods_.find(id);
+            if(i==methods_.end()) return true;
+            if(i->second.lifecycle_callback_depth) --i->second.lifecycle_callback_depth;
+            remove=i->second.pending_remove && i->second.lifecycle_callback_depth==0 && !i->second.removing;
+        }
+        if(remove) remove_method(id);
+    }
     return true;
 }
 bool InputSystem::detach(const std::string &id,const std::string &player) {
-    auto i=methods_.find(id); if(i==methods_.end()) return false;
-    auto a=i->second.attached.find(player); if(a==i->second.attached.end()) return false;
-    cancel_method(id,player); i->second.method->on_detached(player); i->second.attached.erase(a); selected_[player].erase(id); return true;
+    {
+        auto i=methods_.find(id);
+        if(i==methods_.end()||i->second.removing) return false;
+        auto a=i->second.attached.find(player); if(a==i->second.attached.end()) return false;
+        i->second.attached.erase(a);
+        selected_[player].erase(id);
+        i->second.pending_detached.insert(player);
+    }
+    cancel_method(id,player);
+    bool notify=false;
+    {
+        const auto current=methods_.find(id);
+        notify=current!=methods_.end() && current->second.pending_detached.count(player);
+    }
+    if(notify) notify_detached(id,player);
+    return true;
 }
 bool InputSystem::remove_method(const std::string &id) {
-    auto i=methods_.find(id); if(i==methods_.end()) return false;
-    for(const auto &a:i->second.attached) { cancel_method(id,a.first); i->second.method->on_detached(a.first); }
-    for(auto &p:selected_) p.second.erase(id);
-    i->second.method->owner_=nullptr; i->second.method->registered_id_.clear(); methods_.erase(i); return true;
+    std::vector<std::string> players;
+    {
+        auto i=methods_.find(id); if(i==methods_.end()) return false;
+        if(i->second.removing) return true;
+        if(i->second.lifecycle_callback_depth) { i->second.pending_remove=true; return true; }
+        i->second.removing=true;
+        for(const auto &a:i->second.attached) players.push_back(a.first);
+        for(const auto &a:i->second.pending_detached)
+            if(std::find(players.begin(),players.end(),a)==players.end()) players.push_back(a);
+        i->second.attached.clear();
+        i->second.pending_detached.clear();
+        for(auto &p:selected_) p.second.erase(id);
+    }
+    for(const auto &player:players) cancel_method(id,player);
+    for(const auto &player:players) {
+        InputMethod *method=nullptr;
+        {
+            auto current=methods_.find(id);
+            if(current==methods_.end()) return true;
+            ++current->second.lifecycle_callback_depth;
+            method=current->second.method.get();
+        }
+        method->on_detached(player); // removing flag keeps the method alive through this callback
+        auto current=methods_.find(id);
+        if(current!=methods_.end() && current->second.lifecycle_callback_depth)
+            --current->second.lifecycle_callback_depth;
+    }
+    auto current=methods_.find(id);
+    if(current==methods_.end()) return true;
+    current->second.method->owner_=nullptr;
+    current->second.method->registered_id_.clear();
+    if(current->second.active_calls==0) methods_.erase(current);
+    return true;
+}
+void InputSystem::notify_detached(const std::string &id,const std::string &player) {
+    InputMethod *method=nullptr;
+    {
+        auto i=methods_.find(id); if(i==methods_.end()||!i->second.pending_detached.count(player)) return;
+        ++i->second.lifecycle_callback_depth;
+        method=i->second.method.get();
+    }
+    method->on_detached(player); // callback depth defers any nested removal
+    bool remove=false;
+    {
+        auto i=methods_.find(id);
+        if(i==methods_.end()) return;
+        if(i->second.lifecycle_callback_depth) --i->second.lifecycle_callback_depth;
+        i->second.pending_detached.erase(player);
+        remove=i->second.pending_remove && i->second.lifecycle_callback_depth==0 && !i->second.removing;
+    }
+    if(remove) remove_method(id);
 }
 bool InputSystem::select(const std::string &id,const std::string &player,bool on) {
-    auto i=methods_.find(id); if(i==methods_.end()||!allowed_for_player(i->second)) return false;
+    bool available=false;
+    {
+        const auto i=methods_.find(id);
+        available=i!=methods_.end() && allowed_for_player(i->second);
+    }
+    if(!available) return false;
     if(on) return attach(id,player);
     if(method_selected(id,player)) return detach(id,player);
     return true;
 }
 bool InputSystem::configure(const std::string &id,const std::string &player,const MethodSettings &s) {
-    auto i=methods_.find(id); if(i==methods_.end()||player.empty()) return false;
-    if(!i->second.method->configure(s)) return false;
-    i->second.method->settings_=s; return true;
+    InputMethod *method=nullptr;
+    {
+        auto i=methods_.find(id); if(i==methods_.end()||player.empty()||i->second.removing) return false;
+        ++i->second.lifecycle_callback_depth;
+        method=i->second.method.get();
+    }
+    const bool configured=method->configure(s); // callback depth defers method deletion
+    bool remove=false;
+    {
+        auto i=methods_.find(id);
+        if(i==methods_.end()) return false;
+        if(i->second.lifecycle_callback_depth) --i->second.lifecycle_callback_depth;
+        if(configured && !i->second.removing) i->second.method->settings_=s;
+        remove=i->second.pending_remove && i->second.lifecycle_callback_depth==0 && !i->second.removing;
+    }
+    if(remove) remove_method(id);
+    return configured;
 }
 bool InputSystem::player_add(const std::string &id,std::unique_ptr<InputMethod> method,const std::string &player,const std::string &selection_group) {
     if(policy_!=InputPolicy::OPEN||id.empty()||player.empty()||methods_.count(id)||!method) return false;
@@ -174,25 +341,37 @@ bool InputSystem::player_add(const std::string &id,std::unique_ptr<InputMethod> 
 }
 bool InputSystem::player_remove(const std::string &id,const std::string &player) {
     if(policy_!=InputPolicy::OPEN) return false;
-    auto i=methods_.find(id); if(i==methods_.end()||!i->second.attached.count(player)) return false;
-    if(i->second.player_created && i->second.created_for_player!=player) return false;
-    const bool created=i->second.player_created;
+    bool created=false;
+    {
+        const auto i=methods_.find(id);
+        if(i==methods_.end()||!i->second.attached.count(player)) return false;
+        if(i->second.player_created && i->second.created_for_player!=player) return false;
+        created=i->second.player_created;
+    }
     if(!detach(id,player)) return false;
     return created ? remove_method(id) : true;
 }
 bool InputSystem::player_select(const std::string &id,const std::string &player,bool on) {
     if(policy_==InputPolicy::NONE) return false;
-    auto i=methods_.find(id); if(i==methods_.end()||!allowed_for_player(i->second)) return false;
-    if(i->second.player_created && i->second.created_for_player!=player) return false;
-    if(policy_==InputPolicy::RESTRICTED && !i->second.developer_allowed) return false;
-    return select(id,player,on);
+    bool permitted=false;
+    {
+        const auto i=methods_.find(id);
+        permitted=i!=methods_.end() && allowed_for_player(i->second) &&
+            (!i->second.player_created || i->second.created_for_player==player) &&
+            (policy_!=InputPolicy::RESTRICTED || i->second.developer_allowed);
+    }
+    return permitted && select(id,player,on);
 }
 bool InputSystem::player_configure(const std::string &id,const std::string &player,const MethodSettings &s) {
     if(policy_==InputPolicy::NONE) return false;
-    auto i=methods_.find(id); if(i==methods_.end()||!allowed_for_player(i->second)||!i->second.player_configurable) return false;
-    if(i->second.player_created && i->second.created_for_player!=player) return false;
-    if(policy_==InputPolicy::RESTRICTED && !i->second.developer_allowed) return false;
-    return configure(id,player,s);
+    bool permitted=false;
+    {
+        const auto i=methods_.find(id);
+        permitted=i!=methods_.end() && allowed_for_player(i->second) && i->second.player_configurable &&
+            (!i->second.player_created || i->second.created_for_player==player) &&
+            (policy_!=InputPolicy::RESTRICTED || i->second.developer_allowed);
+    }
+    return permitted && configure(id,player,s);
 }
 uint64_t InputSystem::add_interceptor(int priority,Interceptor fn) {
     if(!fn) return 0;
@@ -213,17 +392,27 @@ void InputSystem::set_camera(const CameraState &c){context_.ccam=c;}
 void InputSystem::set_update_context(uint64_t frame,double time){context_.frame=frame;context_.time_seconds=time;}
 InputContext InputSystem::context() const{return context_;}
 bool InputSystem::emit(const std::string &id,const std::string &player,InputEvent e) {
-    auto i=methods_.find(id); if(i==methods_.end()||!i->second.attached.count(player)||!method_selected(id,player)) return false;
-    if(e.kind==InputKind::CUSTOM && !has_custom_type(e.custom_type)) return false;
-    if(policy_==InputPolicy::NONE && i->second.player_configurable) return false;
+    bool accepted=false;
+    {
+        const auto i=methods_.find(id);
+        accepted=i!=methods_.end() && !i->second.removing && i->second.attached.count(player) &&
+            method_selected(id,player) && (e.kind!=InputKind::CUSTOM || has_custom_type(e.custom_type)) &&
+            !(policy_==InputPolicy::NONE && i->second.player_configurable);
+    }
+    if(!accepted) return false;
     (void)emit_processed(id,player,std::move(e));
     return true; // API compatibility: true means accepted from a valid attached source.
 }
 bool InputSystem::emit_processed(const std::string &id,const std::string &player,InputEvent e) {
-    auto i=methods_.find(id); if(i==methods_.end()||!i->second.attached.count(player)||!method_selected(id,player)) return false;
-    if(e.kind==InputKind::CUSTOM && !has_custom_type(e.custom_type)) return false;
-    if(policy_==InputPolicy::NONE && i->second.player_configurable) return false;
-    e.method_id=id; e.player_id=player; e.sequence=sequence_++; e.timestamp_seconds=context_.time_seconds;
+    double timestamp=0;
+    {
+        const auto i=methods_.find(id);
+        if(i==methods_.end()||i->second.removing||!i->second.attached.count(player)||!method_selected(id,player)) return false;
+        if(e.kind==InputKind::CUSTOM && !has_custom_type(e.custom_type)) return false;
+        if(policy_==InputPolicy::NONE && i->second.player_configurable) return false;
+        timestamp=context_.time_seconds;
+    }
+    e.method_id=id; e.player_id=player; e.sequence=sequence_++; e.timestamp_seconds=timestamp;
     return dispatch(std::move(e),true);
 }
 bool InputSystem::dispatch(InputEvent e,bool track_state) {
@@ -237,12 +426,13 @@ bool InputSystem::dispatch(InputEvent e,bool track_state) {
         return a.priority==b.priority?a.order<b.order:a.priority<b.priority;
     });
     const bool cancelling=e.phase==InputPhase::CANCELLED;
+    const InputContext dispatch_context=context_;
     auto source_live=[this,&e]() {
         auto method=methods_.find(e.method_id);
         return method!=methods_.end() && method->second.attached.count(e.player_id) && method_selected(e.method_id,e.player_id);
     };
     for(auto &hook:interceptors) {
-        if(hook.interceptor(e,context_)==InputDisposition::CONSUME && !cancelling) return false;
+        if(hook.interceptor(e,dispatch_context)==InputDisposition::CONSUME && !cancelling) return false;
         if(!cancelling && !source_live()) return false;
     }
     if(cancelling) { e.phase=InputPhase::CANCELLED; e.active=false; e.amount=0; e.scalar=0; }
@@ -259,18 +449,24 @@ bool InputSystem::dispatch(InputEvent e,bool track_state) {
     bool delivered=false;
     for(auto &hook:subscribers) {
         if(!cancelling && !source_live()) return delivered;
-        hook.subscriber(e,context_);
+        hook.subscriber(e,dispatch_context);
         delivered=true;
     }
     return true;
 }
 void InputSystem::cancel_method(const std::string &id,const std::string &player) {
+    std::vector<InputEvent> cancellations;
     for(auto it=held_.begin();it!=held_.end();) {
         if(it->second.method_id==id&&it->second.player_id==player) {
-            InputEvent cancelled=it->second; cancelled.phase=InputPhase::CANCELLED; cancelled.active=false; cancelled.amount=0; cancelled.scalar=0;
-            it=held_.erase(it); dispatch(std::move(cancelled));
+            InputEvent cancelled=it->second;
+            cancelled.phase=InputPhase::CANCELLED; cancelled.active=false; cancelled.amount=0; cancelled.scalar=0;
+            cancellations.push_back(std::move(cancelled));
+            it=held_.erase(it);
         } else ++it;
     }
+    // Clear all held state before invoking user code. Cancellation subscribers
+    // may recursively detach/remove methods or change policy.
+    for(auto &cancelled:cancellations) dispatch(std::move(cancelled));
 }
 bool InputSystem::method_available(const std::string &id) const {
     auto i=methods_.find(id); return i!=methods_.end()&&allowed_for_player(i->second);
