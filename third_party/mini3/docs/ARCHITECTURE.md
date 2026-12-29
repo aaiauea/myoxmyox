@@ -34,12 +34,12 @@ OpenGL/Vulkan/WebGPU) implements that one contract.
 |---|---|---|
 | Math | `m3_math.h/.c` | `m3_vec3`, `m3_quat`, `m3_mat4` (column-major), compose/inverse/perspective/look_at, normal matrices |
 | Scene graph | `m3_scene.h/.c` | Flat node list, parent/child links, live world-matrix walks, `m3_scene_walk`, drawable set |
-| Geometry | `m3_geometry.h/.c` | `m3_mesh` (positions/indices/normals/colors/UVs), `m3_mesh_cube`, `m3_mesh_sphere`, `m3_mesh_plane` |
+| Geometry | `m3_geometry.h/.c` | `m3_mesh` (positions/indices/normals/colors/UVs), `m3_mesh_cube`, `m3_mesh_sphere`, `m3_mesh_plane`, `m3_mesh_compute_smooth_normals` |
 | Texture | `m3_texture.h/.c` | Copied RGB8/RGBA8 storage, filtering/wrapping, CPU sampler |
 | Material | `m3_material.h/.c` | Diffuse color, borrowed texture + `M3_SHADING_FLAT` / `M3_SHADING_GOURAUD` |
 | Lighting | `m3_light.h/.c` | Ambient + up to 4 directional and 8 attenuated point lights |
 | Skybox | `m3_skybox.h/.c` | Solid, gradient, or borrowed-texture cubemap environment with rotation |
-| Camera | `m3_camera.h/.c` | Perspective camera; `m3_camera_view`, `m3_camera_proj`, `m3_camera_view_proj`, `m3_camera_look_at` |
+| Camera | `m3_camera.h/.c` | Perspective camera; `m3_camera_view`, `m3_camera_projection`, `m3_camera_view_projection`, `m3_camera_look_at`, independent custom view/projection matrix overrides |
 | Renderer contract | `m3_renderer.h/.c` | Capabilities + vtable + no-op wrappers — the ONLY core↔backend coupling |
 | Frame | `m3_frame.h/.c` | `m3_frame` (view/proj/lights/draws) built by `m3_frame_build` |
 
@@ -83,6 +83,59 @@ recipe for adding a future real backend.
   sequence — this proves the contract without needing GPUs.
 - Real backend test (`tests/test_software_render.c`) renders a rotating, lit
   cube via the software reference backend end-to-end and checks pixels.
+
+## Smoothed normals and custom camera matrices
+
+### Smoothed vertex normals
+
+`m3_mesh_compute_smooth_normals(mesh)` (opt-in, `m3_geometry.h`) generates
+per-vertex normals from the mesh's positions and indices: each triangle's
+unit face normal `cross(b-a, c-a)` is accumulated into its three vertices
+(each adjacent face contributes equally, regardless of area), and each
+vertex's accumulated average is normalized. It replaces any existing normals
+and returns 0 (leaving the mesh untouched) for a NULL mesh or allocation
+failure.
+
+```c
+m3_mesh* mesh = m3_mesh_create(&desc);   /* desc.normals may be NULL */
+m3_mesh_compute_smooth_normals(mesh);    /* opt in to smooth shading */
+```
+
+Flat vs. smooth shading: flat shading (`M3_SHADING_FLAT`) derives one
+per-face normal from positions at draw time and ignores the normals array,
+so it is unchanged whether or not smoothing was computed. Smooth shading is
+per-vertex lighting (`M3_SHADING_GOURAUD`): the backend interpolates the
+per-vertex normals, so adjacent faces sharing a vertex blend across their
+edge. A mesh created without normals keeps `m3_mesh_normals() == NULL`.
+
+Limitation: smoothing follows shared *indices* only. Geometrically
+coincident split vertices (the cube's 24 per-face vertices, UV seams, sphere
+pole rows) are not welded, so they stay faceted — duplicate vertices to keep
+a hard edge, share indices to smooth it. Degenerate triangles contribute
+nothing; vertices touched by no non-degenerate triangle get the zero normal.
+
+### Custom camera matrices
+
+`m3_camera_set_view_matrix()` / `m3_camera_set_projection_matrix()` override
+the automatically derived view (position/rotation) and projection
+(fov/aspect/near/far) matrices independently — all four auto/custom
+combinations work. While an override is set, the matching getter
+(`m3_camera_view()` / `m3_camera_projection()`, and therefore
+`m3_camera_view_projection()` = `projection * view` and frame building)
+returns it verbatim. `m3_camera_reset_view_matrix()` /
+`m3_camera_reset_projection_matrix()` clear each override independently.
+
+```c
+m3_camera_set_projection_matrix(camera, my_orthographic_projection);
+m3_camera_reset_projection_matrix(camera);  /* back to perspective fov/aspect */
+```
+
+Parameter changes (`set_position`, `set_rotation`, `look_at`, `set_fov`, …)
+never discard an override; they update the stored automatic parameters,
+which take effect again on reset — so a reset reflects any changes made
+while the override was active. `m3_camera_has_custom_*_matrix()` reports
+whether an override is active. Override values are stored by value and, like
+the other camera setters, are not validated.
 
 ## UVs and textures
 

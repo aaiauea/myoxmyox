@@ -95,5 +95,37 @@ TEST(frame_free_empty) {
     CHECK(frame.draw_count == 0);
 }
 
+TEST(frame_build_uses_custom_camera_matrices) {
+    m3_scene* scene = m3_scene_create();
+    m3_camera* camera = m3_camera_create(60.0f, 1.0f, 0.1f, 100.0f);
+    m3_lighting lights;
+    m3_lighting_init(&lights);
+
+    m3_mat4 custom_view = m3_mat4_translation(M3_VEC3(1.0f, 2.0f, 3.0f));
+    m3_mat4 custom_proj = m3_mat4_scale(M3_VEC3(2.0f, 0.5f, 1.0f));
+    m3_camera_set_view_matrix(camera, custom_view);
+    m3_camera_set_projection_matrix(camera, custom_proj);
+
+    m3_frame frame;
+    CHECK(m3_frame_build(&frame, scene, camera, &lights) == 1);
+    for (int i = 0; i < 16; i++) {
+        CHECK_NEAR(frame.view.m[i], custom_view.m[i], 0.0f);
+        CHECK_NEAR(frame.proj.m[i], custom_proj.m[i], 0.0f);
+    }
+    m3_frame_free(&frame);
+
+    /* resetting one override restores only that automatic matrix in frames */
+    m3_camera_reset_view_matrix(camera);
+    CHECK(m3_frame_build(&frame, scene, camera, &lights) == 1);
+    m3_mat4 auto_view = m3_camera_view(camera);
+    for (int i = 0; i < 16; i++) {
+        CHECK_NEAR(frame.view.m[i], auto_view.m[i], 1e-6f);
+        CHECK_NEAR(frame.proj.m[i], custom_proj.m[i], 0.0f);
+    }
+    m3_frame_free(&frame);
+    m3_camera_destroy(camera);
+    m3_scene_destroy(scene);
+}
+
 TEST_MAIN(RUN(frame_builds_draws_from_scene), RUN(frame_manual_append),
-          RUN(frame_free_empty));
+          RUN(frame_free_empty), RUN(frame_build_uses_custom_camera_matrices));

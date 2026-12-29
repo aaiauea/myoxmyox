@@ -97,6 +97,30 @@ const float* m3_mesh_colors(const m3_mesh* mesh) { return mesh ? mesh->colors : 
 const float* m3_mesh_uvs(const m3_mesh* mesh) { return mesh ? mesh->uvs : NULL; }
 const uint32_t* m3_mesh_indices(const m3_mesh* mesh) { return mesh ? mesh->indices : NULL; }
 
+int m3_mesh_compute_smooth_normals(m3_mesh* mesh) {
+    if (!mesh) return 0;
+    m3_vec3* smoothed = calloc(mesh->vertex_count, sizeof(m3_vec3));
+    if (!smoothed) return 0;
+    for (size_t t = 0; t + 2 < mesh->index_count; t += 3) {
+        uint32_t ia = mesh->indices[t], ib = mesh->indices[t + 1], ic = mesh->indices[t + 2];
+        m3_vec3 edge_b = m3_vec3_sub(mesh->positions[ib], mesh->positions[ia]);
+        m3_vec3 edge_c = m3_vec3_sub(mesh->positions[ic], mesh->positions[ia]);
+        m3_vec3 face;
+        if (!m3_vec3_normalize(m3_vec3_cross(edge_b, edge_c), &face)) continue; /* degenerate */
+        smoothed[ia] = m3_vec3_add(smoothed[ia], face);
+        smoothed[ib] = m3_vec3_add(smoothed[ib], face);
+        smoothed[ic] = m3_vec3_add(smoothed[ic], face);
+    }
+    for (size_t i = 0; i < mesh->vertex_count; i++) {
+        m3_vec3 n;
+        m3_vec3_normalize(smoothed[i], &n); /* writes zero if unreferenced/cancelled */
+        smoothed[i] = n;
+    }
+    free(mesh->normals);
+    mesh->normals = smoothed;
+    return 1;
+}
+
 /* ---------------- built-in primitives ---------------- */
 
 /*

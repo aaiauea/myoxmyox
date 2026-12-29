@@ -16,6 +16,10 @@ struct m3_camera {
     float far;
     m3_vec3 position;
     m3_quat rotation;
+    m3_mat4 view_override;
+    m3_mat4 projection_override;
+    int has_view_override;
+    int has_projection_override;
 };
 
 m3_camera* m3_camera_create(float fov_y_deg, float aspect, float near, float far) {
@@ -27,6 +31,10 @@ m3_camera* m3_camera_create(float fov_y_deg, float aspect, float near, float far
     camera->far = far;
     camera->position = M3_VEC3(0.0f, 0.0f, 1.0f);
     camera->rotation = m3_quat_identity();
+    camera->view_override = m3_mat4_identity();
+    camera->projection_override = m3_mat4_identity();
+    camera->has_view_override = 0;
+    camera->has_projection_override = 0;
     return camera;
 }
 
@@ -59,8 +67,8 @@ float m3_camera_aspect(const m3_camera* camera) { return camera ? camera->aspect
 float m3_camera_near(const m3_camera* camera) { return camera ? camera->near : 0.1f; }
 float m3_camera_far(const m3_camera* camera) { return camera ? camera->far : 100.0f; }
 
-m3_mat4 m3_camera_view(const m3_camera* camera) {
-    if (!camera) return m3_mat4_identity();
+/* Automatic view matrix from position/rotation (ignores any override). */
+static m3_mat4 automatic_view(const m3_camera* camera) {
     /* world = T * R; view = inverse(world). For pure T*R:
        view_rotation = R^T ; view_translation = -(R^T * position). */
     m3_mat4 r = m3_mat4_rotation_quat(camera->rotation);
@@ -120,11 +128,50 @@ void m3_camera_look_at(m3_camera* camera, m3_vec3 eye, m3_vec3 target, m3_vec3 u
     camera->rotation = m3_quat_normalize(M3_QUAT(x, y, z, w));
 }
 
+/* Automatic projection matrix from fov/aspect/near/far (ignores overrides). */
+static m3_mat4 automatic_projection(const m3_camera* camera) {
+    return m3_mat4_perspective(camera->fov_y_deg, camera->aspect, camera->near, camera->far);
+}
+
+m3_mat4 m3_camera_view(const m3_camera* camera) {
+    if (!camera) return m3_mat4_identity();
+    return camera->has_view_override ? camera->view_override : automatic_view(camera);
+}
+
 m3_mat4 m3_camera_projection(const m3_camera* camera) {
     if (!camera) return m3_mat4_identity();
-    return m3_mat4_perspective(camera->fov_y_deg, camera->aspect, camera->near, camera->far);
+    return camera->has_projection_override ? camera->projection_override
+                                           : automatic_projection(camera);
 }
 
 m3_mat4 m3_camera_view_projection(const m3_camera* camera) {
     return m3_mat4_multiply(m3_camera_projection(camera), m3_camera_view(camera));
+}
+
+void m3_camera_set_view_matrix(m3_camera* camera, m3_mat4 view) {
+    if (!camera) return;
+    camera->view_override = view;
+    camera->has_view_override = 1;
+}
+
+void m3_camera_set_projection_matrix(m3_camera* camera, m3_mat4 projection) {
+    if (!camera) return;
+    camera->projection_override = projection;
+    camera->has_projection_override = 1;
+}
+
+void m3_camera_reset_view_matrix(m3_camera* camera) {
+    if (camera) camera->has_view_override = 0;
+}
+
+void m3_camera_reset_projection_matrix(m3_camera* camera) {
+    if (camera) camera->has_projection_override = 0;
+}
+
+int m3_camera_has_custom_view_matrix(const m3_camera* camera) {
+    return camera ? camera->has_view_override : 0;
+}
+
+int m3_camera_has_custom_projection_matrix(const m3_camera* camera) {
+    return camera ? camera->has_projection_override : 0;
 }
