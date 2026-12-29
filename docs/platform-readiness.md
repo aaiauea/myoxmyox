@@ -14,7 +14,7 @@ path and CI job, but this workspace has no Android SDK/NDK/device toolchain.
 | Renderer/graphics | `renderer/`, `third_party/mini3` | The software rasterizer and framebuffer-oriented Mini3 API do not require a GPU and are the most readily reusable graphics path. Presentation is host-specific: Android copies pixels to a `Bitmap`/`SurfaceView`; the current CLI host writes screenshots. No shared window/surface adapter or hardware graphics backend exists. |
 | Input | `runtime/myx_input.*`; Android controls in `GameActivity.kt` | The typed input pipeline, virtual joystick and D-pad are device-independent sources. Android supplies touch UI. Desktop keyboard/gamepad, browser DOM/Gamepad and Apple touch/controller adapters are not implemented. Input state must be mutated from one serialized owner thread (Android now queues UI commands to its render thread). |
 | Host integration | `launcher/host_launcher.cpp`; `platform/android/app/src/main/jni/myxandroid.cpp` and Kotlin | The host launcher uses POSIX `fork`, `waitpid`, `dlopen`, `unistd` and `sys/*`. Android has JNI, Android logging/bitmap APIs, NDK `dlopen`, and a separate app process instead of `fork`. Apple would need a UIKit/SwiftUI shell and Objective-C++ bridge; Windows needs a Win32 host; web needs a browser/JS shell. |
-| Filesystem/network/audio/windowing | `package/`, `character/`, `runtime/`, Android host | Package/save/character files use path-based C/POSIX operations; Android supplies app-private directories. There is no networking implementation. Audio API is currently a no-op. Windowing is absent on the host and Android-specific in the app. Each target needs small storage, lifecycle, presentation and input adapters; do not add a general framework until a target requires it. |
+| Filesystem/network/audio/windowing | `package/`, `character/`, `runtime/`, Android host | Package (`.myxm`) files still use path-based C stdio operations directly; save and character persistence go through the injected `PlatformStorage` abstraction (portable `std::filesystem` implementation by default, host-supplied elsewhere). Android supplies app-private directories. There is no networking implementation. Audio API is currently a no-op. Windowing is absent on the host and Android-specific in the app. Each target needs small storage, lifecycle, presentation and input adapters; do not add a general framework until a target requires it. |
 | Build and packaging | root `CMakeLists.txt`, `tests/`; Android Gradle/NDK; `.myxm` package | Root CMake is C/C++-centric. The POSIX host adapter sources are gated to the explicitly supported targets (Linux, Android) rather than all UNIX, and the linker `--start-group`/`--end-group` wrappers were removed. Global compiler flags (`-Wall/-Wextra`) and the `m`/`dl` links remain POSIX-oriented and would need target-specific properties for other platforms. Android has a separate NDK source build and Gradle APK packaging. `.myxm` currently carries native libraries keyed to supported host ABIs; it is not an architecture-neutral game format. Windows toolchain selection, Apple app signing/bundling, and Emscripten output/package rules are absent. |
 
 ## Target assessment
@@ -86,7 +86,11 @@ Win32, Android, or Emscripten headers.
   replaced by `PlatformStorage`; crash handler delegates to adapter;
   save IO uses `PlatformStorage`.
 - `character/myx_character_store.cpp`: filesystem behavior moved behind
-  `PlatformStorage`; file format preserved; no silent format change.
+  `PlatformStorage`; file format preserved; no silent format change. Slot
+  counting uses the storage-level `is_regular_file()` probe (which never
+  opens the entry) rather than reading each candidate, so symlinks, FIFOs,
+  sockets, devices and directories are excluded and a FIFO can never block
+  the count.
 - `launcher/host_launcher.cpp`: keeps `fork`/`waitpid`/`dlopen` as
   host responsibility; uses new `PlatformGameModule` / `PlatformProcessHost`
   interfaces.
@@ -107,8 +111,11 @@ Win32, Android, or Emscripten headers.
   `PlatformStorage`; the active-slot file is initialized only when genuinely
   absent, empty existing files are preserved, and read/write failures never
   trigger an overwrite. Regression tests cover preservation, empty files,
-  missing initialization, read/write failures, absent backend, and
-  persistence through an injected backend.
+  missing initialization, read/write failures, absent backend, persistence
+  through an injected backend, and slot counting that accepts only exact
+  `slot_<int>.myxc` REGULAR files (symlinks, FIFOs, directories and
+  malformed/out-of-range names excluded; the FIFO case is verified without
+  blocking).
 - The static-archive link order is acyclic
   (`myx_platform` <- `myx_character` <- `myx_runtime`), so the previous
   `-Wl,--start-group`/`-Wl,--end-group` wrappers were unnecessary and have

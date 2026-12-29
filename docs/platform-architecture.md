@@ -23,13 +23,20 @@ The adapter split:
 
 | Interface | Owner of implementation | What it replaces in core |
 |---|---|---|
-| `PlatformClock` | Adapter (std or POSIX) | `clock_gettime(CLOCK_MONOTONIC, ...)` |
-| `PlatformStorage` | Adapter (std or POSIX) | `mkdir`, `opendir/readdir`, `fopen/fread/fwrite`, `remove` |
-| `PlatformCrashReporter` | Adapter (POSIX only; std is no-op) | `sigaction`, `open`/`write`/`close`, `raise` |
+| `PlatformClock` | Adapter (std; portable default) | `clock_gettime(CLOCK_MONOTONIC, ...)` |
+| `PlatformStorage` | Adapter (std; portable default) | `mkdir`, `opendir/readdir`, `fopen/fread/fwrite`, `remove` |
+| `PlatformCrashReporter` | Adapter (POSIX; std is no-op) | `sigaction`, `open`/`write`/`close`, `raise` |
 | `PlatformGameModuleLoader` | Adapter (POSIX) | `dlopen`/`dlsym`/`dlclose` |
 | `PlatformProcessHost` | Adapter (POSIX) | `fork`/`waitpid` |
 | `PlatformSurface` | Adapter (Android / CLI / future) | Presentation/surface lifecycle |
 | `PlatformInputAdapter` | Adapter (Android / desktop) | Native touch/controller/event integration |
+
+`PlatformStorage` also exposes `is_regular_file()`, a non-opening probe that
+reports whether a path exists as a regular file without following symlinks.
+Callers use it instead of opening every candidate, so entries such as FIFOs
+(which block on open) can never stall a directory scan. The only implemented
+storage/clock adapter today is the portable `std` one; the POSIX adapter
+implements crash reporting, module loading and process supervision only.
 
 The core aggregate `PlatformServices` only includes clock, storage, and crash.
 Module loading, process supervision, presentation, and input are excluded by
@@ -88,9 +95,13 @@ consumers that rely on the current runtime initialization sequence.
 
 ## Known limitations (honest)
 
-- Only Linux host is fully built and tested; Android CI job exists but
-  device-level verification is separate; Windows/Apple/WASM have no
-  adapter, no build, and no test.
+- Implemented adapters: the portable `std` adapter (clock, storage, no-op
+  crash) and the POSIX host adapter (crash reporting, module loading,
+  process supervision). Verified by build and test: the Linux host
+  (configure, build with `-Werror`, full CTest suite) in CI. Android has a
+  CI build (debug APK); device/menu/touch execution is unverified in this
+  workspace (no SDK/NDK/device). Windows/Apple/WASM have no adapter, no
+  build, and no test — not supported.
 - The crash-report test installs the POSIX adapter in its forked child
   before installing the handler; the portable std adapter is a deliberate
   no-op (no in-process signal handler), which is correct for supervised
@@ -98,4 +109,6 @@ consumers that rely on the current runtime initialization sequence.
 - `PlatformSurface` and `PlatformInputAdapter` are interface-only; only
   partial Android and CLI implementations exist.
 - The `.myxm` package format carries native libraries keyed to host ABIs;
-  it is not architecture-neutral.
+  it is not architecture-neutral. Package persistence still uses C stdio
+  file APIs directly in `package/`; only save/character persistence is
+  routed through `PlatformStorage`.

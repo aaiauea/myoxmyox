@@ -69,6 +69,19 @@ public:
     virtual bool list_directory(const char *path,
                                 std::vector<std::string> &names) = 0;
 
+    /* Report whether `path` exists as a REGULAR file, without following
+     * symlinks and without opening or reading the path:
+     *   - a regular file            -> true
+     *   - a symlink (even to a file)-> false
+     *   - a FIFO, socket, device,
+     *     directory, or other       -> false
+     *   - a missing or unverifiable -> false
+     * entry
+     * The path is never opened, so probing entries such as FIFOs (which
+     * block on open) is always safe. Callers that need the file's contents
+     * must still use read_file. */
+    virtual bool is_regular_file(const char *path) = 0;
+
     /* Join a directory and one path component using the host separator. */
     virtual std::string join_path(const char *dir, const char *name) const = 0;
 };

@@ -87,6 +87,17 @@ public:
         if (ec) { names.clear(); return false; }
         return true;
     }
+    bool is_regular_file(const char *path) override {
+        if (!path || !*path) return false;
+        std::error_code ec;
+        /* symlink_status (not status): a symlink must be reported as a
+         * symlink, never as the regular file it points to. The type check
+         * alone already rejects missing paths (file_type::not_found), so the
+         * result is false for anything that is not a regular file - and the
+         * path is never opened, so a FIFO can never block this probe. */
+        return std::filesystem::symlink_status(path, ec).type() ==
+               std::filesystem::file_type::regular && !ec;
+    }
     std::string join_path(const char *a, const char *b) const override {
         return (std::filesystem::path(a) / b).string();
     }

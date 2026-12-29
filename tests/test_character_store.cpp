@@ -13,11 +13,15 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <csignal>
+#include <cerrno>
 #include <map>
 #include <set>
 #include <string>
 #include <vector>
 #include <unistd.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 
 static int failures = 0;
 
@@ -102,6 +106,12 @@ public:
     }
     std::string join_path(const char *dir, const char *name) const override {
         return std::string(dir ? dir : "") + "/" + (name ? name : "");
+    }
+    bool is_regular_file(const char *path) override {
+        /* A stored file counts as a regular file; directory entries and
+         * anything else do not. */
+        if (!path || !*path) return false;
+        return files.count(path) > 0;
     }
 };
 
@@ -414,6 +424,125 @@ int main(void) {
         CHECK(st != nullptr, "count-dirs: open");
         CHECK(myx_character_store_count(st) == 1,
               "count-dirs: only the regular slot_0.myxc counted (1)");
+        myx_character_store_close(st);
+        myx::set_platform_services(prev);
+    }
+
+    /* ------------------------------------------------------------------
+     * Regression: count() accepts ONLY regular files. A symlink (even to a
+     * regular file), FIFO, socket, device or directory must not count, and
+     * probing must never open the entry (a FIFO would block on open).
+     * These checks run against the real filesystem through the default
+     * StdPlatformStorage backend.
+     * ------------------------------------------------------------------ */
+
+    /* Runs count() in a forked child with a hard timeout: a regression that
+     * opens a FIFO and blocks fails the test instead of hanging the suite.
+     * Returns the count, -1 on timeout, -2 on other failure. */
+    auto count_with_timeout = [](myx_character_store *st, int seconds) -> int {
+        const pid_t pid = fork();
+        if (pid < 0) return -2;
+        if (pid == 0) {
+            alarm(seconds);
+            const int n = myx_character_store_count(st);
+            _exit(n);
+        }
+        int status = 0;
+        if (waitpid(pid, &status, 0) < 0) return -2;
+        if (WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM) return -1;
+        if (WIFEXITED(status)) return WEXITSTATUS(status);
+        return -2;
+    };
+
+    {
+        const std::string sd = std::string(dir) + "/regfiles";
+        if (mkdir(sd.c_str(), 0755) != 0 && errno != EEXIST) { perror("mkdir"); }
+
+        /* Valid regular slot files. */
+        {
+            const std::string p = sd + "/slot_0.myxc";
+            FILE *f = fopen(p.c_str(), "wb");
+            CHECK(f != nullptr, "regfiles: create slot_0.myxc");
+            if (f) { fputs("x", f); fclose(f); }
+            const std::string q = sd + "/slot_1.myxc";
+            f = fopen(q.c_str(), "wb");
+            CHECK(f != nullptr, "regfiles: create slot_1.myxc");
+            if (f) { fputs("x", f); fclose(f); }
+        }
+        /* Empty regular slot file: still a regular file, so it counts. */
+        {
+            const std::string p = sd + "/slot_4.myxc";
+            FILE *f = fopen(p.c_str(), "wb");
+            CHECK(f != nullptr, "regfiles: create empty slot_4.myxc");
+            if (f) fclose(f);
+        }
+        /* Symlink to a regular file: must NOT count. */
+        {
+            const std::string p = sd + "/slot_2.myxc";
+            if (symlink("slot_1.myxc", p.c_str()) != 0) { perror("symlink"); }
+            else { CHECK(true, "regfiles: created slot_2.myxc symlink"); }
+        }
+        /* Directory named like a slot: must NOT count. */
+        {
+            const std::string p = sd + "/slot_3.myxc";
+            if (mkdir(p.c_str(), 0755) != 0 && errno != EEXIST) { perror("mkdir slot dir"); }
+            else { CHECK(true, "regfiles: created slot_3.myxc directory"); }
+        }
+        /* FIFO named like a slot: must NOT count and must NOT block. */
+        bool fifo_ok = false;
+        {
+            const std::string p = sd + "/slot_5.myxc";
+            if (mkfifo(p.c_str(), 0644) == 0) fifo_ok = true;
+            else printf("skip FIFO entry (mkfifo unsupported on this filesystem)\n");
+        }
+        /* Malformed / out-of-range names as regular files: must NOT count. */
+        {
+            const char *bad[] = {"slot_00.myxc", "slot_backup.myxc",
+                                 "slot_9.myxc", "slot_0.myxc.bak",
+                                 "slot_-1.myxc", "nota slot.myxc"};
+            for (const char *b : bad) {
+                const std::string p = sd + "/" + b;
+                FILE *f = fopen(p.c_str(), "wb");
+                if (f) { fputs("x", f); fclose(f); }
+            }
+        }
+
+        myx_character_store *st = myx_character_store_open(sd.c_str());
+        CHECK(st != nullptr, "regfiles: open store");
+        if (st) {
+            /* slot_0, slot_1 and the empty slot_4 are regular files; the
+             * symlink (slot_2), directory (slot_3), FIFO (slot_5) and the
+             * malformed/out-of-range names are excluded. */
+            const int expected = 3;
+            const int n = count_with_timeout(st, 15);
+            CHECK(n == expected,
+                  "regfiles: only regular slot files counted (3)");
+            if (n == -1) printf("regfiles: COUNT HUNG (FIFO open blocked)\n");
+            if (fifo_ok) {
+                /* With the FIFO present the count must still complete and
+                 * exclude it: a regression that reads the FIFO would block
+                 * and be caught by the timeout above. */
+                CHECK(n == expected,
+                      "regfiles: FIFO slot excluded, count did not block");
+            }
+            myx_character_store_close(st);
+        }
+    }
+
+    /* 11. The fallback probing path (listing failure) uses the same
+     * regular-file evidence instead of reading each candidate. */
+    {
+        MockStorage mock;
+        mock.fail_list = true;   /* force the per-slot probing fallback */
+        mock.fail_read = true;   /* reads must not be the evidence */
+        const std::string d = dir;
+        mock.files[d + "/slot_0.myxc"] = {'x'};
+        mock.files[d + "/slot_1.myxc"] = {'x'};
+        const myx::PlatformServices prev = install_storage(&mock);
+        myx_character_store *st = myx_character_store_open(dir);
+        CHECK(st != nullptr, "count-fallback: open");
+        CHECK(myx_character_store_count(st) == 2,
+              "count-fallback: probes count regular files without reading");
         myx_character_store_close(st);
         myx::set_platform_services(prev);
     }

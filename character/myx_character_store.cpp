@@ -113,26 +113,29 @@ int myx_character_store_count(const myx_character_store *s) {
             if (name.empty() || name[0] == '.') continue;
             const int slot = parse_slot_name(name);
             if (slot < 0) continue; /* not the exact slot_<int>.myxc format */
-            /* Verify the entry is an actual regular file (not a directory or
-             * other non-readable entry): a directory fails the read with
-             * StorageStatus::Error, so requiring Ok excludes it. */
+            /* Count only when the entry is an actual regular file.
+             * is_regular_file probes without opening the path, so symlinks
+             * (even to regular files), FIFOs, sockets, devices and
+             * directories are excluded - and a FIFO can never block the
+             * count. Readability is deliberately not required: an existing
+             * regular file counts even when it cannot be read. */
             char p[1100];
             slot_path(p, sizeof(p), s->dir, slot);
-            std::vector<uint8_t> d;
-            if (s->storage->read_file(p, d) == myx::StorageStatus::Ok) {
+            if (s->storage->is_regular_file(p)) {
                 n++;
             }
         }
         return n;
     }
     /* Directory enumeration failed: fall back to probing each slot through the
-     * storage backend (never the host filesystem directly). */
+     * storage backend (never the host filesystem directly). The same
+     * regular-file evidence is used, so non-regular entries are excluded
+     * here as well. */
     int n = 0;
     for (int i = 0; i < MYX_CHARACTER_SLOTS; i++) {
         char p[1100];
         slot_path(p, sizeof(p), s->dir, i);
-        std::vector<uint8_t> d;
-        if (s->storage->read_file(p, d) == myx::StorageStatus::Ok) {
+        if (s->storage->is_regular_file(p)) {
             n++;
         }
     }
