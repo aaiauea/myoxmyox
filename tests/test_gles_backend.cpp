@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "gles/m3_gles_backend.h"
 #include "myx_renderer.h"
+#include "myx_particles.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <map>
 
 extern "C" {
 #include "mini3/m3_camera.h"
@@ -31,6 +33,9 @@ struct FakeGL {
     int draw_elements_count = 0;
     int draw_arrays_count = 0;
     int last_index_count = 0;
+    MyxGLenum last_buffer_target = 0;
+    MyxGLsizeiptr last_buffer_size = 0;
+    int transform_feedback_buffer_binds = 0;
     MyxGLenum last_index_type = 0;
     int texture_uploads = 0;
     int deleted_buffers = 0;
@@ -38,6 +43,20 @@ struct FakeGL {
     int deleted_textures = 0;
     int deleted_programs = 0;
     int clear_count = 0;
+    int blend_func_count = 0;
+    int buffer_subdata_count = 0;
+    int draw_instanced_count = 0;
+    int last_instance_count = 0;
+    int tf_varyings_count = 0;
+    std::string last_tf_varyings;
+    std::map<std::string, MyxGLint> uniform_locations;
+    std::map<MyxGLint, float> uniform1f_values;
+    std::map<MyxGLint, MyxGLint> uniform1i_values;
+    int tf_begin_count = 0;
+    int tf_end_count = 0;
+    int bind_buffer_base_count = 0;
+    int deleted_tfs = 0;
+    bool offer_transform_feedback = true;
     MyxGLuint bound_texture = 0;
     MyxGLuint bound_framebuffer = 0;
     MyxGLuint bound_vao = 0;
@@ -88,9 +107,10 @@ struct FakeGL {
     static void bind_vertex_array(MyxGLuint value) { active->bound_vao = value; }
     static void gen_buffers(MyxGLsizei count, MyxGLuint *out) { ids(count, out); }
     static void delete_buffers(MyxGLsizei, const MyxGLuint *) { ++active->deleted_buffers; }
-    static void bind_buffer(MyxGLenum, MyxGLuint) {}
-    static void buffer_data(MyxGLenum, MyxGLsizeiptr, const void *, MyxGLenum) {
+    static void bind_buffer(MyxGLenum target, MyxGLuint) { active->last_buffer_target = target; if (target == MYX_GL_TRANSFORM_FEEDBACK_BUFFER) ++active->transform_feedback_buffer_binds; }
+    static void buffer_data(MyxGLenum, MyxGLsizeiptr size, const void *, MyxGLenum) {
         ++active->buffer_uploads;
+        active->last_buffer_size = size;
     }
     static void enable_vertex_attrib_array(MyxGLuint) {}
     static void vertex_attrib_pointer(MyxGLuint, MyxGLint, MyxGLenum, MyxGLboolean,
@@ -122,8 +142,24 @@ struct FakeGL {
     }
     static void delete_program(MyxGLuint) { ++active->deleted_programs; }
     static void use_program(MyxGLuint program) { active->used_program = program; }
-    static MyxGLint get_uniform_location(MyxGLuint, const MyxGLchar *) { return 1; }
-    static void uniform1i(MyxGLint, MyxGLint) {}
+    static MyxGLint get_uniform_location(MyxGLuint, const MyxGLchar *name) {
+        auto it = active->uniform_locations.find(name ? name : "");
+        if (it != active->uniform_locations.end()) return it->second;
+        MyxGLint id = (MyxGLint)active->uniform_locations.size() + 1;
+        active->uniform_locations[name ? name : ""] = id;
+        return id;
+    }
+    int uniform_location_for(const char *name) const {
+        auto it = uniform_locations.find(name);
+        return it == uniform_locations.end() ? -1 : it->second;
+    }
+    float last_uniform1f_for(const char *name) const {
+        auto it = uniform1f_values.find(uniform_location_for(name));
+        return it == uniform1f_values.end() ? -999999.0f : it->second;
+    }
+    static void uniform1i(MyxGLint location, MyxGLint value) {
+        active->uniform1i_values[location] = value;
+    }
     static void uniform3f(MyxGLint, MyxGLfloat, MyxGLfloat, MyxGLfloat) {}
     static void uniform4f(MyxGLint, MyxGLfloat, MyxGLfloat, MyxGLfloat, MyxGLfloat) {}
     static void uniform3fv(MyxGLint, MyxGLsizei, const MyxGLfloat *) {}
@@ -137,6 +173,20 @@ struct FakeGL {
         ++active->texture_uploads;
     }
     static void tex_parameteri(MyxGLenum, MyxGLenum, MyxGLint) {}
+    static void blend_func(MyxGLenum, MyxGLenum) { ++active->blend_func_count; }
+    static void uniform1f(MyxGLint location, MyxGLfloat value) {
+        active->uniform1f_values[location] = value;
+    }
+    static void buffer_sub_data(MyxGLenum, MyxGLintptr, MyxGLsizeiptr, const void *) { ++active->buffer_subdata_count; }
+    static void vertex_attrib_divisor(MyxGLuint, MyxGLuint) {}
+    static void draw_arrays_instanced(MyxGLenum, MyxGLint, MyxGLsizei count, MyxGLsizei instances) { ++active->draw_instanced_count; active->last_instance_count = instances; active->last_index_count = count; }
+    static void gen_transform_feedbacks(MyxGLsizei count, MyxGLuint *out) { ids(count, out); }
+    static void delete_transform_feedbacks(MyxGLsizei, const MyxGLuint *) { ++active->deleted_tfs; }
+    static void bind_transform_feedback(MyxGLenum, MyxGLuint) {}
+    static void transform_feedback_varyings(MyxGLuint, MyxGLsizei count, const MyxGLchar *const *varyings, MyxGLenum) { active->tf_varyings_count = count; for (MyxGLsizei i = 0; i < count; ++i) active->last_tf_varyings += varyings[i]; }
+    static void begin_transform_feedback(MyxGLenum) { ++active->tf_begin_count; }
+    static void end_transform_feedback(void) { ++active->tf_end_count; }
+    static void bind_buffer_base(MyxGLenum, MyxGLuint, MyxGLuint) { ++active->bind_buffer_base_count; }
 
     MyxGLFunctions functions() const {
         MyxGLFunctions f{};
@@ -163,6 +213,18 @@ struct FakeGL {
         f.gen_textures = gen_textures; f.delete_textures = delete_textures;
         f.bind_texture = bind_texture; f.active_texture = active_texture;
         f.tex_image_2d = tex_image_2d; f.tex_parameteri = tex_parameteri;
+        f.blend_func = blend_func; f.uniform1f = uniform1f;
+        if (offer_transform_feedback) {
+            f.buffer_sub_data = buffer_sub_data; f.vertex_attrib_divisor = vertex_attrib_divisor;
+            f.draw_arrays_instanced = draw_arrays_instanced;
+            f.gen_transform_feedbacks = gen_transform_feedbacks;
+            f.delete_transform_feedbacks = delete_transform_feedbacks;
+            f.bind_transform_feedback = bind_transform_feedback;
+            f.transform_feedback_varyings = transform_feedback_varyings;
+            f.begin_transform_feedback = begin_transform_feedback;
+            f.end_transform_feedback = end_transform_feedback;
+            f.bind_buffer_base = bind_buffer_base;
+        }
         return f;
     }
 };
@@ -424,10 +486,126 @@ static void test_cubemap_sky_lifetime() {
     for (m3_texture *face : faces) m3_texture_destroy(face);
 }
 
+static void test_gpu_particles_transform_feedback() {
+    FakeGL fake;
+    MyxGLConfig config = config_for(fake);
+    m3_scene *scene = m3_scene_create();
+    m3_mesh *mesh = triangle_mesh();
+    m3_material *material = m3_material_create(M3_VEC3(1, 0, 0), M3_SHADING_FLAT);
+    m3_node *node = m3_scene_add_node(scene, "triangle");
+    m3_node_set_drawable(node, mesh, material);
+    m3_camera *camera = m3_camera_create(90.0f, 1.0f, 0.1f, 10.0f);
+    m3_camera_look_at(camera, M3_VEC3(0, 0, 0), M3_VEC3(0, 0, -1), M3_VEC3(0, 1, 0));
+    m3_lighting lighting;
+    m3_lighting_init(&lighting);
+    lighting.ambient = M3_VEC3(1, 1, 1);
+
+    {
+        MyxRenderer renderer(4, 4);
+        MyxRendererBackend description = m3_gles_renderer_backend(&config);
+        /* The GLES backend must advertise GPU particles honestly: only when
+         * the transform-feedback function table is complete. */
+        CHECK((description.flags & MYX_RENDERER_BACKEND_GPU_PARTICLES) != 0);
+        CHECK(description.particle_ops != nullptr);
+        description.present_frame = count_presented_frame;
+        presented_frames = 0;
+        CHECK(renderer.set_backend(description));
+        CHECK(renderer.is_gpu());
+        renderer.set_scene(scene);
+        renderer.set_camera(camera);
+        renderer.set_lighting(&lighting);
+
+        myx::ParticleEmitterDesc pd{};
+        pd.simulation = myx::ParticleSimulationMode::Gpu;
+        pd.capacity = 16;
+        pd.seed = 7;
+        pd.position = M3_VEC3(0.0f, 0.0f, -2.0f);
+        pd.emission_rate = 0.0f;
+        pd.emitting = false;
+        pd.lifetime_min = pd.lifetime_max = 5.0f;
+        pd.size_begin_min = pd.size_begin_max = 0.2f;
+        pd.size_end_min = pd.size_end_max = 0.2f;
+        pd.color_begin_min = {1.0f, 0.0f, 0.0f, 1.0f};
+        pd.color_begin_max = {1.0f, 0.0f, 0.0f, 1.0f};
+        pd.color_end_min = {1.0f, 0.0f, 0.0f, 1.0f};
+        pd.color_end_max = {1.0f, 0.0f, 0.0f, 1.0f};
+        myx::ParticleEmitter *emitter = renderer.particles().create_emitter(pd);
+        CHECK(emitter != nullptr);
+        CHECK(emitter->burst(4) == 4);
+
+        const int tf_before = fake.tf_begin_count;
+        const int inst_before = fake.draw_instanced_count;
+        renderer.update_effects(0.016f);
+        CHECK(renderer.render() >= 0);
+        /* GPU path really simulated + drew via transform feedback. */
+        CHECK(emitter->gpu_simulated());
+        CHECK(fake.tf_begin_count > tf_before);
+        CHECK(fake.tf_end_count >= fake.tf_begin_count);
+        CHECK(fake.draw_instanced_count > inst_before);
+        CHECK(fake.last_tf_varyings.find("vPos") != std::string::npos);
+        CHECK(fake.last_tf_varyings.find("vVel") != std::string::npos);
+
+        /* A second frame reuses the binding (no leaked recreation storm):
+         * TF still runs, instanced draws continue. */
+        renderer.update_effects(0.016f);
+        CHECK(renderer.render() >= 0);
+        CHECK(fake.tf_begin_count > tf_before + 1);
+
+        /* Switching to the software backend must tear the GPU binding down:
+         * no stale TF calls afterwards, and the emitter falls back to CPU. */
+        const int tf_at_switch = fake.tf_begin_count;
+        const int deleted_tfs_before = fake.deleted_tfs;
+        CHECK(renderer.set_software_backend());
+        CHECK(fake.deleted_tfs >= deleted_tfs_before);
+        CHECK(emitter->burst(2) == 2); /* CPU pool now */
+        renderer.update_effects(0.016f);
+        CHECK(renderer.render() >= 0);
+        CHECK(fake.tf_begin_count == tf_at_switch);
+        CHECK(!emitter->gpu_simulated());
+
+        renderer.particles().destroy_emitter(emitter);
+    }
+
+    /* Without transform-feedback entry points the backend must NOT claim
+     * GPU particles, and a Gpu-requesting emitter runs on the CPU. */
+    {
+        FakeGL fake2;
+        fake2.offer_transform_feedback = false;
+        MyxGLConfig config2 = config_for(fake2);
+        MyxRendererBackend description2 = m3_gles_renderer_backend(&config2);
+        CHECK((description2.flags & MYX_RENDERER_BACKEND_GPU_PARTICLES) == 0);
+        CHECK(description2.particle_ops == nullptr);
+        MyxRenderer renderer2(4, 4);
+        description2.present_frame = count_presented_frame;
+        CHECK(renderer2.set_backend(description2));
+        renderer2.set_scene(scene);
+        renderer2.set_camera(camera);
+        renderer2.set_lighting(&lighting);
+        myx::ParticleEmitterDesc pd{};
+        pd.simulation = myx::ParticleSimulationMode::Gpu;
+        pd.capacity = 8;
+        pd.lifetime_min = pd.lifetime_max = 5.0f;
+        myx::ParticleEmitter *emitter2 = renderer2.particles().create_emitter(pd);
+        CHECK(emitter2 != nullptr);
+        CHECK(emitter2->burst(3) == 3);
+        CHECK(!emitter2->gpu_simulated()); /* honest CPU fallback */
+        CHECK(renderer2.render() >= 0);
+        CHECK(!emitter2->gpu_simulated());
+        CHECK(fake2.tf_begin_count == 0);
+        renderer2.particles().destroy_emitter(emitter2);
+    }
+
+    m3_camera_destroy(camera);
+    m3_material_destroy(material);
+    m3_mesh_destroy(mesh);
+    m3_scene_destroy(scene);
+}
+
 int main() {
     test_capabilities_and_direct_backend();
     test_renderer_integration_and_fallback();
     test_cubemap_sky_lifetime();
+    test_gpu_particles_transform_feedback();
     std::puts("GLES backend tests passed");
     return 0;
 }

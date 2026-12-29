@@ -171,6 +171,10 @@ add_test(NAME renderer_2d COMMAND test_2d)
 
 # GLES device conformance uses a recording driver, so CI needs no GPU or GL
 # SDK. The production backend still issues real GLES3 commands on a device.
+add_executable(test_particles_decals test_particles_decals.cpp)
+target_link_libraries(test_particles_decals PRIVATE myx_runtime)
+add_test(NAME particles_decals COMMAND test_particles_decals)
+
 add_executable(test_gles_backend test_gles_backend.cpp)
 target_link_libraries(test_gles_backend PRIVATE myx_renderer)
 add_test(NAME renderer_gles COMMAND test_gles_backend)

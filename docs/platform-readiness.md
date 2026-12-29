@@ -164,6 +164,10 @@ Win32, Android, or Emscripten headers.
   async/origin-scoped; no build/test performed. Not claimed.
 - Android: CI job exists (`host` + `android`); local device/menu/
   touch testing separate; this workspace does not have SDK/NDK.
+- GLES3 GPU particles (transform feedback) are verified against a recording
+  fake GL driver in `tests/test_gles_backend.cpp`, not on physical Android
+  hardware; where transform feedback is unavailable the renderer reports
+  CPU simulation instead of claiming GPU support.
 
 
 ## Corrective pass note (PR #12 follow-up)
