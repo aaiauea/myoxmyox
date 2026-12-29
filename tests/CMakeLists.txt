@@ -34,18 +34,24 @@ target_compile_definitions(myxm_check_api1 PRIVATE MYX_RUNTIME_API_LEVEL=1)
 
 # ---------------------------------------------------------------- character
 add_executable(test_character test_character.cpp)
-target_link_libraries(test_character PRIVATE myx_character)
+target_link_libraries(test_character PRIVATE myx_character myx_platform)
 add_test(NAME character COMMAND test_character)
 
 add_executable(test_character_store test_character_store.cpp)
-target_link_libraries(test_character_store PRIVATE myx_character)
+target_link_libraries(test_character_store PRIVATE myx_character myx_platform)
 add_test(NAME character_store COMMAND test_character_store)
+
+add_executable(test_platform_storage test_platform_storage.cpp)
+target_link_libraries(test_platform_storage PRIVATE myx_platform)
+add_test(NAME platform_storage COMMAND test_platform_storage)
 
 # ---------------------------------------------------------------- runtime
 add_executable(test_runtime test_runtime.cpp)
-target_link_libraries(test_runtime PRIVATE myx_runtime myx_character)
+target_link_libraries(test_runtime PRIVATE myx_runtime myx_character myx_platform)
 target_include_directories(test_runtime PRIVATE
-  ${CMAKE_SOURCE_DIR}/game_api ${CMAKE_SOURCE_DIR}/character)
+  ${CMAKE_SOURCE_DIR}/game_api ${CMAKE_SOURCE_DIR}/character
+  ${CMAKE_SOURCE_DIR}/platform/core
+  ${CMAKE_SOURCE_DIR}/platform/host/posix)
 add_test(NAME runtime COMMAND test_runtime)
 
 # a deliberately crashing game module for the launcher isolation e2e test

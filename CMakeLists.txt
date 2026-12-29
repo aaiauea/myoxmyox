@@ -70,6 +70,35 @@ target_link_libraries(myxmini3 PUBLIC m)
 # Vendored third-party code: no -Werror even when MYX_WARNINGS_AS_ERRORS is on.
 set_target_properties(myxmini3 PROPERTIES COMPILE_OPTIONS "")
 
+
+# ---------------------------------------------------------------- platform boundary (portable + POSIX adapter)
+# Small per-service interfaces (clock/storage/crash/module/process/surface/input)
+# split from one giant aggregate; host adapters own platform-specific sources.
+add_library(myx_platform STATIC
+  platform/std/myx_platform_std.cpp
+)
+# The POSIX host adapter (sigaction/dlopen/fork) is only built for the
+# explicitly supported POSIX targets: Linux and Android. Other targets (macOS,
+# Windows, WebAssembly, ...) must supply their own adapter before building;
+# selecting POSIX sources for them would pretend they work (see
+# docs/platform-readiness.md).
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_SYSTEM_NAME STREQUAL "Android")
+  target_sources(myx_platform PRIVATE
+    platform/host/posix/myx_platform_posix_crash.cpp
+    platform/host/posix/myx_platform_posix_module.cpp
+    platform/host/posix/myx_platform_posix_process.cpp
+  )
+else()
+  message(FATAL_ERROR "myx_platform: the POSIX host adapter is only supported on Linux and Android; other targets must provide their own platform adapter before building")
+endif()
+target_include_directories(myx_platform PUBLIC
+  ${CMAKE_SOURCE_DIR}/platform/core
+  ${CMAKE_SOURCE_DIR}/platform/std
+)
+# Portable std adapter is pure C++17 (no POSIX/Android/Emscripten headers).
+# POSIX adapter owns dlopen/fork/crash-reporter only; never leaks into core.
+target_compile_features(myx_platform PUBLIC cxx_std_17)
+
 # ---------------------------------------------------------------- .myxm package (C)
 add_library(myx_package STATIC
   package/myx_package.c
@@ -87,7 +116,8 @@ add_library(myx_character STATIC
   character/myx_character.cpp
   character/myx_character_store.cpp
 )
-target_include_directories(myx_character PUBLIC ${CMAKE_SOURCE_DIR}/character)
+target_include_directories(myx_character PUBLIC ${CMAKE_SOURCE_DIR}/character ${CMAKE_SOURCE_DIR}/platform/core)
+target_link_libraries(myx_character PUBLIC myxmini3 myx_platform)
 
 # ---------------------------------------------------------------- physics (C++)
 # Rigidbodies, rope constraints and scene raycasting. Depends only on mini3's
@@ -124,10 +154,12 @@ add_library(myx_runtime STATIC
 # myx_runtime.h includes myx_game_api.h, so the game_api dir is PUBLIC here.
 target_include_directories(myx_runtime PUBLIC
   ${CMAKE_SOURCE_DIR}/runtime
+  ${CMAKE_SOURCE_DIR}/platform/core
   ${CMAKE_SOURCE_DIR}/game_api
   ${CMAKE_SOURCE_DIR}/physics
 )
 target_link_libraries(myx_runtime PUBLIC myx_character myx_renderer myx_package myx_physics)
+target_link_libraries(myx_runtime PRIVATE myx_platform)
 
 # ---------------------------------------------------------------- example game
 add_library(hello_character MODULE examples/hello_character/hello_character.c)
@@ -142,9 +174,12 @@ add_executable(host_launcher launcher/host_launcher.cpp)
 target_include_directories(host_launcher PRIVATE
   ${CMAKE_SOURCE_DIR}/launcher
   ${CMAKE_SOURCE_DIR}/game_api
+  ${CMAKE_SOURCE_DIR}/platform/core
+  ${CMAKE_SOURCE_DIR}/platform/host/posix
 )
 target_link_libraries(host_launcher PRIVATE
-  myx_runtime myx_character myx_package ${CMAKE_DL_LIBS}
+  myx_platform myx_runtime myx_character myx_package
+  $<$<PLATFORM_ID:Linux>:${CMAKE_DL_LIBS}>
 )
 
 # ---------------------------------------------------------------- tests

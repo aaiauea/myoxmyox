@@ -36,6 +36,10 @@
 #include <dirent.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "myx_platform_services.h"
+#include "myx_platform_module.h"
+#include "myx_platform_process.h"
+#include "myx_platform_posix.h"
 
 static void mkdir_one(const char *path) {
     mkdir(path, 0755); /* best-effort; ignore EEXIST */
@@ -364,6 +368,7 @@ static int check_package(const char *myxm_path, int abi) {
 }
 
 int main(int argc, char **argv) {
+    myx::posix::install_platform_services();
     std::string mode, target, out, save_root = "/tmp/myox_saves", char_dir = "/tmp/myox_chars";
     int frames = 120, abi = MYX_HOST_ABI;
     for (int i = 1; i < argc; i++) {
