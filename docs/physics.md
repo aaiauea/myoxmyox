@@ -194,34 +194,81 @@ transform:
 | Direction | Function | Conversion |
 |---|---|---|
 | node → body (creation) | `myx::node_world_pose()` | world position from `m3_node_world()` + rotation composed through the ancestor chain (`world = parent * local`) |
-| body → node (sync) | `myx::body_world_pose_to_node_local()` | `local_position = inverse(parent_world) · body_position`, `local_rotation = conj(parent_rotation) * body_rotation`, node's own local scale preserved |
+| body → node (sync) | `myx::body_world_pose_to_node_local()` | `local_position` by inverting each ancestor in turn, outermost first (`S⁻¹ R⁻¹ (v − T)`, then verified by mapping the result forward again), `local_rotation = conj(parent_rotation) * body_rotation`, node's own local scale preserved |
 
 `myx::bind_body_to_node(body, node)` associates a body with a Mini3 node and
 `myx::sync_scene_transforms(world)` writes every bound body onto its node after
 stepping. Root nodes (no parent) keep the previous behaviour: their local
 transform is their world transform.
 
-**What is exact.** Position is exact for any invertible parent (translation,
-rotation and scale, including non-uniform scale, are all inverted through the
-full parent matrix — not by subtracting the parent position). Rotation is exact
-whenever every ancestor contributes rotation and *uniform* scale, at any depth:
-translated parents, rotated parents, translation+rotation, uniform scale, and
-combinations of those. This covers the parent hierarchies a game normally
-builds.
+**What is exact.** Position and rotation are reported separately
+(`NodeLocalPose::position_exact` / `rotation_exact`), because they fail for
+different reasons.
 
-**Known limitation.** A parent with **non-uniform scale** (or a mirrored,
-negative-scale parent) adds shear, and a `T * R * S` node transform cannot
-express shear. In that case the position is still exact, but the local rotation
-is the best fitting one and the resulting world orientation can differ from the
-body's. This is never silent:
+*Position.* The body's world position is mapped into the node's local space by
+inverting every ancestor in turn, outermost first — `S⁻¹ R⁻¹ (v − T)` per
+ancestor, not by subtracting the parent position and not by a matrix inverse.
+The result is then mapped forward again and compared with the requested point.
+This is exact for any invertible hierarchy (translation, rotation, translation +
+rotation, uniform and non-uniform scale, mirrored parents, any depth). When an
+ancestor collapses an axis (scale `0`), a matrix inverse does not exist; the
+component of the request along the collapsed direction is unobservable in world
+space, so the position is representable only if that component is zero. The
+zeroed-out result is again verified forward, so the reported status is a
+mathematical statement about the hierarchy, not an assumption.
 
-- `myx::node_supports_exact_physics_sync(node)` returns `false`;
-- `myx::sync_scene_transforms_checked(world)` reports the count in
-  `SceneSyncStats::approximate_rotation` (`NodeLocalPose::exact_rotation` on the
-  single-body path);
-- creating a body on such a node through the Game API logs a runtime warning;
-- a singular (zero-scale) parent cannot be inverted at all: the sync falls back
-  to the world position, stays finite, and is flagged the same way.
+*Rotation.* Exact whenever every ancestor contributes rotation and *uniform*
+scale (positive determinant), at any depth: translated, rotated,
+translation+rotation, uniformly scaled parents and combinations of those — the
+hierarchies a game normally builds. The local rotation is the body rotation
+conjugated by the chain-composed ancestor rotation (`conj(q_parent) * q_body`).
+
+**Known limitations.** Two distinct cases, both reported, neither silent:
+
+1. **Non-uniform or mirrored ancestors** make the world basis non-conformal: the
+   product of `T * R * S` ancestors with a sheared combination cannot be written
+   as one `T * R * S` node transform, so the shear is not representable.
+   Position stays exact (as long as no axis is collapsed); the local rotation is
+   the chain-composed ancestor conjugation — a well defined value that does
+   **not** reproduce the body's world orientation. It is deliberately *not*
+   described as a best fit or polar decomposition: no such computation is
+   performed, and the remaining angular error is not bounded by this code (it
+   depends on the shear, i.e. on how non-uniform the ancestors are and how far
+   the body rotation is from the ancestor rotation).
+2. **Singular (zero-scale) ancestors** additionally make world positions
+   unreachable in general, and the rendered basis is degenerate (a world axis
+   has no extent), so a world orientation is not meaningful either. If the body's
+   world position has a component along the collapsed direction, **no** node
+   transform reproduces it. In that case the node is *not* updated at all (it
+   keeps its previous transform) rather than being placed at a wrong world
+   position; the failure is reported and the world-space distance is given in
+   `NodeLocalPose::position_error`.
+
+Reporting surface:
+
+- `myx::node_supports_exact_physics_sync(node)` — `false` for non-uniform,
+  mirrored and singular ancestors;
+- `myx::node_has_singular_parent(node)` — `true` when an ancestor collapses an
+  axis (the only case where a position can be unreachable);
+- `myx::body_world_pose_to_node_local()` / `myx::sync_body_to_node()` return a
+  `NodeLocalPose` with `position_exact`, `rotation_exact` and `position_error`;
+- `myx::sync_scene_transforms_checked(world)` counts `synced`,
+  `approximate_rotation` (non-conformal ancestors), `unrepresentable_position`
+  (skipped nodes) and `singular_parent`, and its `exact()` shortcut is false if
+  either failure occurred. `myx::sync_scene_transforms(world)` still returns the
+  number of nodes actually written, so it simply skips unreachable bodies;
+- creating a body on such a node through the Game API logs a warning that
+  distinguishes a singular ancestor (position may be unreachable) from a merely
+  non-uniform/mirrored one (position exact, rotation approximate), and the first
+  skipped synchronization per world is logged too.
+
+Representability is decided by mapping the computed local position forward again
+and comparing it with the requested world point, so the reported status does not
+depend on how the inversion is implemented (a small relative tolerance of
+`1e-4`, floored at one world unit, absorbs float error). The current Game API
+creates root-level nodes only, so these ancestor cases come from engine-level
+code that parents Mini3 nodes; the runtime checks the whole ancestor chain
+regardless of how a node was built.
 
 Through the Game API the sync happens after **every** advance: automatically once
 per frame (before `on_render()`), and after each manual `physics_step()` call.
@@ -422,7 +469,12 @@ ctest --test-dir build --output-on-failure -R 'physics|raycast|mini3'
   bit-for-bit, world position/rotation verified through `m3_node_world()` (not
   local values), a 60-step simulation tracking a spinning body, and the
   non-uniform / mirrored / singular parent cases being flagged instead of
-  silently wrong.
+  silently wrong. The singular cases are exercised with a body moved **along the
+  collapsed axis** (position reported unrepresentable, world position of the node
+  verified unchanged through `m3_node_world()`, `position_error` equal to the
+  unreachable distance, recovery once the body returns to the representable
+  plane) and with a rotated zero-scale parent where the requested position **is**
+  representable (synchronized exactly, rotation reported as approximate).
 - `physics_auto`: runtime-driven stepping — physics advances and gravity acts
   without any `physics_step()` call, `get_delta_time()` reports the clamped frame
   delta (negative/NaN/spike handling), `on_render` sees synchronized transforms

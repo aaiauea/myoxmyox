@@ -139,6 +139,9 @@ struct myx_world {
     /* frame number in which the game called physics_step() manually; used to
      * suppress the automatic advance so nothing is stepped twice. */
     uint64_t manual_step_frame = 0;
+    /* one-shot diagnostic: synchronization that could not write a body's world
+     * position onto its node (zero-scale ancestor). Logged once per world. */
+    bool reported_unrepresentable_sync = false;
 };
 
 struct myx_save {
@@ -774,10 +777,17 @@ static myx_body create_body_handle(myx_world *w, myx_node node, const myx::Shape
     handle->value = body;
     if (node) {
         myx::bind_body_to_node(*body, (m3_node *)node);
-        /* A body's world rotation maps exactly onto a node only while every
-         * ancestor uses rotation + uniform scale. Say so instead of silently
-         * approximating (position stays exact either way). */
-        if (!myx::node_supports_exact_physics_sync((const m3_node *)node)) {
+        /* Two different defects, reported separately. A singular (zero-scale)
+         * ancestor can make the body's world position unreachable; a merely
+         * non-uniform or mirrored ancestor keeps the position exact and only
+         * makes the rotation approximate. */
+        if (myx::node_has_singular_parent((const m3_node *)node)) {
+            api_log(2, "physics",
+                    "node has a zero-scale (singular) ancestor: its world "
+                    "orientation is degenerate, so rigidbody rotation sync is "
+                    "not exact, and a world position that needs the collapsed "
+                    "axis cannot be written -- the node is then left unchanged");
+        } else if (!myx::node_supports_exact_physics_sync((const m3_node *)node)) {
             api_log(2, "physics",
                     "node has a non-uniformly scaled or mirrored ancestor; "
                     "rigidbody rotation sync is approximate (position is exact)");
@@ -883,6 +893,24 @@ static void api_body_apply_impulse_at(myx_body b, float ix, float iy, float iz, 
     if (b && b->value) b->value->apply_impulse_at(M3_VEC3(ix, iy, iz), M3_VEC3(px, py, pz));
 }
 
+/* Synchronizes bound nodes and reports (once per world) nodes that could not be
+ * synchronized because the hierarchy cannot produce the body's world position.
+ * A node is never written to a transform that does not match its body, so such a
+ * node simply keeps its previous transform until the body returns to a
+ * representable position. */
+static void runtime_sync_scene(myx_world *w) {
+    if (!w || !w->physics) return;
+    const myx::SceneSyncStats stats = myx::sync_scene_transforms_checked(*w->physics);
+    if (stats.unrepresentable_position > 0 && !w->reported_unrepresentable_sync) {
+        w->reported_unrepresentable_sync = true;
+        api_log(2, "physics",
+                "%zu bound node(s) could not be synchronized: a zero-scale "
+                "(singular) ancestor axis makes the body's world position "
+                "unreachable as a node-local transform. Those nodes keep their "
+                "previous transform.", stats.unrepresentable_position);
+    }
+}
+
 static int api_physics_step(myx_world *w, float frame_dt) {
     if (!w || !w->physics) return 0;
     /* Manual stepping claims the current frame: the runtime's automatic advance
@@ -890,7 +918,7 @@ static int api_physics_step(myx_world *w, float frame_dt) {
     if (g_rt && w == &g_rt->world && frame_dt > 0.0f)
         w->manual_step_frame = g_rt->frame_number;
     const int steps = w->physics->advance(frame_dt);
-    myx::sync_scene_transforms(*w->physics);
+    runtime_sync_scene(w);
     return steps;
 }
 
@@ -942,7 +970,7 @@ static void runtime_advance_physics(myx_runtime *rt) {
         return;
     }
     const int steps = w.physics->advance((float)rt->frame_delta);
-    if (steps > 0) myx::sync_scene_transforms(*w.physics);
+    if (steps > 0) runtime_sync_scene(&w);
 }
 
 static myx_rope api_physics_create_rope(myx_world *w, myx_body a, myx_body b,

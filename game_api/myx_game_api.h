@@ -237,9 +237,15 @@ struct myx_game_api {
      * transform, and after every simulation advance the body's world pose is
      * written back as the node's local transform (parent translation, rotation
      * and scale are accounted for; the node's authored local scale is left
-     * untouched). A non-uniformly scaled or mirrored ancestor cannot be
-     * represented by a T*R*S node transform: position stays exact, the rotation
-     * is approximate, and the runtime logs a warning.
+     * untouched). Two ancestor cases cannot be represented by a T*R*S node
+     * transform, and both are reported:
+     *   - non-uniform or mirrored scale: position stays exact, the rotation is
+     *     the composed ancestor rotation (approximate), runtime warning;
+     *   - zero (collapsed) scale on an axis: the world orientation is
+     *     degenerate and a world position needing that axis cannot be written at
+     *     all, so such a node keeps its previous transform instead of being
+     *     placed somewhere that does not match its body (distinct warning).
+     * Exactness never claims more than the hierarchy can produce.
      *
      * Simulation is fixed-timestep and automatic: the runtime accumulates the
      * frame delta on every tick and runs whole 1/60 s (configurable) substeps,

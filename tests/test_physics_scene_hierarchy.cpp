@@ -467,9 +467,14 @@ void test_non_uniform_parent_is_detected() {
     myx::RigidBody* body = create_body_on_node(world, child);
     body->set_position(M3_VEC3(5.0f, 2.0f, -1.0f));
     body->set_rotation(yaw(0.5f));
+    CHECK(!myx::node_has_singular_parent(child),
+          "non-uniform parent is not reported as singular");
+
     const myx::SceneSyncStats stats = myx::sync_scene_transforms_checked(world);
     CHECK(stats.synced == 1 && stats.approximate_rotation == 1,
           "non-uniform parent is counted as an approximate rotation");
+    CHECK(stats.unrepresentable_position == 0,
+          "non-uniform parent keeps the position representable");
 
     /* Position is still exact even though the rotation cannot be. */
     check_vec_near(world_position(child), body->position(), 1e-3f,
@@ -499,25 +504,129 @@ void test_mirrored_parent_is_detected() {
     m3_scene_destroy(uniform);
 }
 
-void test_singular_parent_is_safe() {
+/* A zero-scale ancestor collapses a world direction. A body moved along that
+ * direction has no local transform that reproduces its world position; the sync
+ * must report that and leave the node alone instead of pretending. */
+void test_singular_parent_unrepresentable_position() {
     m3_scene* scene = m3_scene_create();
     m3_node* parent = add_node(scene, nullptr, M3_VEC3(0, 0, 0), M3_QUAT_IDENTITY,
-                               M3_VEC3(0.0f, 1.0f, 1.0f)); /* zero scale: singular */
+                               M3_VEC3(0.0f, 1.0f, 1.0f)); /* x collapsed */
     m3_node* child = add_node(scene, parent, M3_VEC3(0, 0, 0), M3_QUAT_IDENTITY,
                               M3_VEC3(1, 1, 1));
     myx::PhysicsWorld world;
     myx::RigidBody* body = create_body_on_node(world, child);
-    body->set_position(M3_VEC3(3.0f, 1.0f, 2.0f));
+    CHECK(myx::node_has_singular_parent(child),
+          "zero-scale ancestor is reported as singular");
+    CHECK(!myx::node_supports_exact_physics_sync(child),
+          "singular ancestor never claims exact sync");
 
+    /* Move the body along the collapsed (world x) axis. */
+    body->set_position(M3_VEC3(3.0f, 1.0f, 2.0f));
+    const myx::NodeLocalPose pose = myx::body_world_pose_to_node_local(*body, child);
+    CHECK(!pose.position_exact,
+          "body moved along the collapsed axis: position reported unrepresentable");
+    CHECK_NEAR(pose.position_error, 3.0f, 1e-3,
+               "reported position error is the unreachable world distance");
+    CHECK(!pose.rotation_exact, "singular ancestor: rotation is not exact either");
+    CHECK(std::isfinite(pose.position.x) && std::isfinite(pose.position.y) &&
+              std::isfinite(pose.position.z),
+          "unrepresentable conversion still yields finite coordinates");
+    CHECK(std::isfinite(pose.rotation.x) && std::isfinite(pose.rotation.y) &&
+              std::isfinite(pose.rotation.z) && std::isfinite(pose.rotation.w),
+          "unrepresentable conversion still yields a finite quaternion");
+
+    /* Synchronization must not write a wrong world position onto the node. */
     const myx::SceneSyncStats stats = myx::sync_scene_transforms_checked(world);
-    CHECK(stats.synced == 1 && stats.approximate_rotation == 1,
-          "singular parent: flagged as approximate");
+    CHECK(stats.synced == 0, "unrepresentable body is not counted as synced");
+    CHECK(stats.unrepresentable_position == 1,
+          "sync reports one unrepresentable position");
+    CHECK(stats.approximate_rotation == 0,
+          "an unreachable position is not mislabelled as an approximate rotation");
+    CHECK(stats.singular_parent == 1, "sync reports one singular ancestor");
+    CHECK(!stats.exact(), "sync statistics are not exact");
+    CHECK(myx::sync_scene_transforms(world) == 0,
+          "sync_scene_transforms reports zero updated nodes");
+
+    check_vec_near(world_position(child), M3_VEC3(0, 0, 0), kEps,
+                   "node keeps its previous world position when sync fails");
+
+    /* The single-body path reports the same thing and also leaves the node. */
+    const myx::NodeLocalPose direct = myx::sync_body_to_node(*body, child);
+    CHECK(!direct.position_exact, "sync_body_to_node reports the failure");
+    check_vec_near(world_position(child), M3_VEC3(0, 0, 0), kEps,
+                   "sync_body_to_node leaves the node untouched on failure");
+
+    /* Moving back into the representable plane resynchronizes the node. */
+    body->set_position(M3_VEC3(0.0f, -2.0f, 4.0f));
+    const myx::SceneSyncStats recovered = myx::sync_scene_transforms_checked(world);
+    CHECK(recovered.synced == 1 && recovered.unrepresentable_position == 0,
+          "representable position synchronizes again after a failure");
+    check_vec_near(world_position(child), M3_VEC3(0.0f, -2.0f, 4.0f), 1e-3f,
+                   "recovered node matches the body's world position");
+
     m3_vec3 local_position, scale;
     m3_quat local_rotation;
     m3_node_get_transform(child, &local_position, &local_rotation, &scale);
     CHECK(std::isfinite(local_position.x) && std::isfinite(local_position.y) &&
               std::isfinite(local_position.z),
           "singular parent: synchronization stays finite (no NaN)");
+    m3_scene_destroy(scene);
+}
+
+/* Same singular ancestor, but the requested world position is reachable (it has
+ * no component along the collapsed axis): it must synchronize exactly. */
+void test_singular_parent_representable_position() {
+    m3_scene* scene = m3_scene_create();
+    const m3_quat parent_rotation = m3_quat_from_euler(0.3f, 0.6f, -0.2f);
+    m3_node* parent = add_node(scene, nullptr, M3_VEC3(1, 2, 3), parent_rotation,
+                               M3_VEC3(0.0f, 2.0f, 0.5f)); /* x collapsed */
+    m3_node* child = add_node(scene, parent, M3_VEC3(0, 0, 0), M3_QUAT_IDENTITY,
+                              M3_VEC3(1, 1, 1));
+    myx::PhysicsWorld world;
+    myx::RigidBody* body = create_body_on_node(world, child);
+
+    /* Point inside the collapsed plane: parent position plus any combination of
+     * the two axes the parent still spans. */
+    const m3_vec3 spread = m3_quat_rotate_vec3(
+        parent_rotation, M3_VEC3(0.0f, 2.5f * 2.0f, -1.5f * 0.5f));
+    const m3_vec3 reachable = m3_vec3_add(M3_VEC3(1, 2, 3), spread);
+    body->set_position(reachable);
+
+    const myx::NodeLocalPose pose = myx::body_world_pose_to_node_local(*body, child);
+    CHECK(pose.position_exact,
+          "reachable position under a singular ancestor is reported exact");
+    CHECK_NEAR(pose.position_error, 0.0f, 1e-4,
+               "reachable position has no error under a singular ancestor");
+    CHECK(!pose.rotation_exact,
+          "singular ancestor still reports a non-exact rotation");
+
+    const myx::SceneSyncStats stats = myx::sync_scene_transforms_checked(world);
+    CHECK(stats.synced == 1 && stats.unrepresentable_position == 0,
+          "reachable position under a singular ancestor is synchronized");
+    CHECK(stats.singular_parent == 1, "singular ancestor is still counted");
+    CHECK(stats.approximate_rotation == 1,
+          "rotation is reported as approximate for the singular ancestor");
+    check_vec_near(world_position(child), body->position(), 1e-3f,
+                   "singular ancestor: world position matches exactly");
+    /* The collapsed axis has no world extent, which is exactly why the world
+     * orientation cannot be reproduced - the node reports rotation_exact = false
+     * rather than pretending. */
+    {
+        const m3_mat4 m = m3_node_world(child);
+        const float collapsed_len =
+            m3_vec3_len(M3_VEC3(m.m[0], m.m[1], m.m[2]));
+        CHECK(collapsed_len < 1e-4f,
+              "singular ancestor: world basis column of the collapsed axis is empty");
+    }
+
+    /* And one step along the collapsed axis is again unrepresentable. */
+    const m3_vec3 collapsed = m3_quat_rotate_vec3(parent_rotation, unit_axis(0));
+    body->set_position(m3_vec3_add(reachable, m3_vec3_scale(collapsed, 2.0f)));
+    const myx::SceneSyncStats blocked = myx::sync_scene_transforms_checked(world);
+    CHECK(blocked.unrepresentable_position == 1 && blocked.synced == 0,
+          "offset along the collapsed axis is unrepresentable even when rotated");
+    check_vec_near(world_position(child), reachable, 1e-3f,
+                   "node is not moved onto the unreachable position");
     m3_scene_destroy(scene);
 }
 
@@ -626,7 +735,8 @@ int main() {
     test_simulation_preserves_world_pose();
     test_non_uniform_parent_is_detected();
     test_mirrored_parent_is_detected();
-    test_singular_parent_is_safe();
+    test_singular_parent_unrepresentable_position();
+    test_singular_parent_representable_position();
     test_sync_statistics();
     test_runtime_body_init_uses_world_pose();
 
