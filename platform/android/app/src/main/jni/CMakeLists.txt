@@ -71,9 +71,13 @@ target_compile_definitions(myxandroid PRIVATE MYX_HOST_ABI=${MYX_HOST_ABI})
 
 find_library(log-lib log)
 find_library(jnigraphics-lib jnigraphics)
+# ANativeWindow_fromSurface and ANativeWindow_release are exported by
+# libandroid; the native window JNI header does not provide another library.
+find_library(android-lib android)
 find_library(egl-lib EGL)
 # GLES3 core entry points (VAOs, framebuffers, shader objects) are exported by
 # libGLESv3 on the NDK; GLESv2 alone is not sufficient for this adapter.
 find_library(gles-lib GLESv3)
 target_link_libraries(myxandroid PRIVATE
-  ${log-lib} ${jnigraphics-lib} ${egl-lib} ${gles-lib} ${CMAKE_DL_LIBS})
+  ${log-lib} ${jnigraphics-lib} ${android-lib} ${egl-lib} ${gles-lib}
+  ${CMAKE_DL_LIBS})
