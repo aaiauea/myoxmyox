@@ -103,6 +103,10 @@ add_executable(test_physics_auto test_physics_auto.cpp)
 target_link_libraries(test_physics_auto PRIVATE myx_runtime)
 add_test(NAME physics_auto COMMAND test_physics_auto)
 
+add_executable(test_physics_scene_hierarchy test_physics_scene_hierarchy.cpp)
+target_link_libraries(test_physics_scene_hierarchy PRIVATE myx_runtime)
+add_test(NAME physics_scene_hierarchy COMMAND test_physics_scene_hierarchy)
+
 add_executable(test_input test_input.cpp)
 target_link_libraries(test_input PRIVATE myx_runtime)
 add_test(NAME input COMMAND test_input)

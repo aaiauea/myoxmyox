@@ -231,9 +231,15 @@ struct myx_game_api {
      *
      * Units: metres, kilograms, seconds; world gravity defaults to
      * (0, -9.81, 0). A body created with mass <= 0 is static. Bodies may be
-     * attached to a scene node (node may be NULL for a headless body); the
-     * node's position and rotation are synchronized from the body after every
-     * simulation advance, leaving node scale untouched.
+     * attached to a scene node (node may be NULL for a headless body). Bodies
+     * are world-space while node transforms are local to their parent, so the
+     * runtime converts in both directions: a body starts at the node's WORLD
+     * transform, and after every simulation advance the body's world pose is
+     * written back as the node's local transform (parent translation, rotation
+     * and scale are accounted for; the node's authored local scale is left
+     * untouched). A non-uniformly scaled or mirrored ancestor cannot be
+     * represented by a T*R*S node transform: position stays exact, the rotation
+     * is approximate, and the runtime logs a warning.
      *
      * Simulation is fixed-timestep and automatic: the runtime accumulates the
      * frame delta on every tick and runs whole 1/60 s (configurable) substeps,
@@ -252,7 +258,7 @@ struct myx_game_api {
     void (*physics_set_fixed_timestep)(myx_world *w, float dt, int max_substeps);
     void (*physics_set_solver_iterations)(myx_world *w, int iterations);
     /* Box (half extents) / sphere rigidbodies. Anchored at the node's current
-     * transform when `node` is non-NULL. Returns NULL on failure. */
+     * WORLD transform when `node` is non-NULL. Returns NULL on failure. */
     myx_body (*body_create_box)(myx_world *w, myx_node node,
                                 float hx, float hy, float hz, float mass);
     myx_body (*body_create_sphere)(myx_world *w, myx_node node,

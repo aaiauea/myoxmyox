@@ -26,7 +26,8 @@ from Mini3.
 | Path | Contents |
 |------|----------|
 | `physics/myx_physics.h/.cpp` | Rigidbody simulation, shapes, contacts, ropes |
-| `physics/myx_physics_scene.h/.cpp` | Body ↔ Mini3 node transform synchronization |
+| `physics/myx_physics_scene.h/.cpp` | Body ↔ Mini3 node transform synchronization (world ↔ local) |
+| `physics/myx_quat_math.h` | Quaternion composition workaround for the vendored Mini3 defect |
 | `physics/myx_raycast.h/.cpp` | Raycasting (scene queries + primitives) |
 | `game_api/myx_game_api.h` | Append-only Game API tail: bodies, ropes, raycasts |
 | `runtime/myx_runtime.cpp` | Game API implementation, world ownership, automatic per-frame stepping |
@@ -34,6 +35,7 @@ from Mini3.
 | `tests/test_raycast.cpp` | Raycast unit tests |
 | `tests/test_physics_api.cpp` | Game API / runtime integration tests |
 | `tests/test_physics_auto.cpp` | Automatic stepping, delta time, pause and no-double-step tests |
+| `tests/test_physics_scene_hierarchy.cpp` | Parented-node world/local transform tests |
 
 `myx_physics.h` includes only `mini3/m3_math.h`, so the simulation core is
 independent of rendering: no scenes, meshes, materials, cameras or backends.
@@ -183,14 +185,46 @@ solved against each other.
 
 ## Transform synchronization
 
-`myx::bind_body_to_node(body, node)` associates a body with a Mini3 node;
-`myx::sync_scene_transforms(world)` copies each bound body's position and
-rotation onto its node after stepping, leaving the authored node **scale**
-untouched. The physics core itself has no scene dependency — the adapter is
-`physics/myx_physics_scene.*`.
+**Spaces.** Rigidbody positions and rotations are world-space. Mini3 node
+transforms are local to the parent (`m3_node_world()` = `parent_world * local`,
+`local = T * R * S`, `m3_node_local()`/`m3_mat4_compose()`). The adapter converts
+explicitly in both directions — it never copies world values into a local
+transform:
 
-Through the Game API it happens after **every** advance: automatically once per
-frame (before `on_render()`), and after each manual `physics_step()` call.
+| Direction | Function | Conversion |
+|---|---|---|
+| node → body (creation) | `myx::node_world_pose()` | world position from `m3_node_world()` + rotation composed through the ancestor chain (`world = parent * local`) |
+| body → node (sync) | `myx::body_world_pose_to_node_local()` | `local_position = inverse(parent_world) · body_position`, `local_rotation = conj(parent_rotation) * body_rotation`, node's own local scale preserved |
+
+`myx::bind_body_to_node(body, node)` associates a body with a Mini3 node and
+`myx::sync_scene_transforms(world)` writes every bound body onto its node after
+stepping. Root nodes (no parent) keep the previous behaviour: their local
+transform is their world transform.
+
+**What is exact.** Position is exact for any invertible parent (translation,
+rotation and scale, including non-uniform scale, are all inverted through the
+full parent matrix — not by subtracting the parent position). Rotation is exact
+whenever every ancestor contributes rotation and *uniform* scale, at any depth:
+translated parents, rotated parents, translation+rotation, uniform scale, and
+combinations of those. This covers the parent hierarchies a game normally
+builds.
+
+**Known limitation.** A parent with **non-uniform scale** (or a mirrored,
+negative-scale parent) adds shear, and a `T * R * S` node transform cannot
+express shear. In that case the position is still exact, but the local rotation
+is the best fitting one and the resulting world orientation can differ from the
+body's. This is never silent:
+
+- `myx::node_supports_exact_physics_sync(node)` returns `false`;
+- `myx::sync_scene_transforms_checked(world)` reports the count in
+  `SceneSyncStats::approximate_rotation` (`NodeLocalPose::exact_rotation` on the
+  single-body path);
+- creating a body on such a node through the Game API logs a runtime warning;
+- a singular (zero-scale) parent cannot be inverted at all: the sync falls back
+  to the world position, stays finite, and is flagged the same way.
+
+Through the Game API the sync happens after **every** advance: automatically once
+per frame (before `on_render()`), and after each manual `physics_step()` call.
 
 ## Raycasting
 
@@ -382,6 +416,13 @@ ctest --test-dir build --output-on-failure -R 'physics|raycast|mini3'
 - `physics_api`: the same systems through the Game API, including node
   transform synchronization verified by raycasting, rope lifecycle, world
   recreation, and the pre-existing API/renderer still working.
+- `physics_scene_hierarchy`: rigidbodies on parented nodes — root, translated,
+  rotated, translated+rotated, uniformly scaled and deep (grandparent) parents,
+  bodies initialized from an already-transformed hierarchy, local scale preserved
+  bit-for-bit, world position/rotation verified through `m3_node_world()` (not
+  local values), a 60-step simulation tracking a spinning body, and the
+  non-uniform / mirrored / singular parent cases being flagged instead of
+  silently wrong.
 - `physics_auto`: runtime-driven stepping — physics advances and gravity acts
   without any `physics_step()` call, `get_delta_time()` reports the clamped frame
   delta (negative/NaN/spike handling), `on_render` sees synchronized transforms

@@ -39,6 +39,7 @@ namespace {
 
 using myx::BodyDesc;
 using myx::PhysicsWorld;
+using myx::RigidBody;
 using myx::RopeDesc;
 using myx::Shape;
 
@@ -73,6 +74,53 @@ BodyDesc dynamic_sphere(float radius, m3_vec3 position, float mass) {
 
 void step_for(PhysicsWorld& world, int fixed_steps) {
     for (int i = 0; i < fixed_steps; ++i) world.step_fixed();
+}
+
+/* ---------------- angular integration ---------------- */
+
+/* A constant world-space angular velocity must integrate to an exponential map
+ * rotation. The body starts from a non-axis-aligned orientation, so the update
+ * has to compose rotations correctly: composing through a broken quaternion
+ * product (see physics/myx_quat_math.h) rotates about the wrong axis and misses
+ * this by more than 1.5 in basis-vector components. */
+void test_angular_integration_matches_analytic_rotation() {
+    PhysicsWorld world;
+    world.set_gravity(M3_VEC3(0.0f, 0.0f, 0.0f));
+
+    const m3_quat start_rotation = m3_quat_from_euler(0.4f, 0.7f, -0.3f);
+    BodyDesc desc = dynamic_box(0.5f, 0.5f, 0.5f, M3_VEC3(0.0f, 0.0f, 0.0f), 1.0f);
+    desc.angular_damping = 0.0f;
+    desc.linear_damping = 0.0f;
+    desc.rotation = start_rotation;
+    RigidBody* body = world.create_body(desc);
+    const m3_vec3 omega = M3_VEC3(1.0f, 2.0f, 3.0f);
+    body->set_angular_velocity(omega);
+
+    step_for(world, 60); /* 1 s */
+
+    /* exp(omega * 1 s) applied to the starting rotation, as a matrix. */
+    const float speed = m3_vec3_len(omega);
+    const float half_angle = 0.5f * speed; /* |omega| * t / 2, t = 1 s */
+    const m3_vec3 axis = M3_VEC3(omega.x / speed, omega.y / speed, omega.z / speed);
+    const float s = sinf(half_angle);
+    const m3_quat delta = M3_QUAT(axis.x * s, axis.y * s, axis.z * s, cosf(half_angle));
+    const m3_mat4 expected = m3_mat4_multiply(m3_mat4_rotation_quat(delta),
+                                              m3_mat4_rotation_quat(start_rotation));
+
+    const m3_vec3 basis[3] = {M3_VEC3(1, 0, 0), M3_VEC3(0, 1, 0), M3_VEC3(0, 0, 1)};
+    float worst = 0.0f;
+    for (int i = 0; i < 3; ++i) {
+        const m3_vec3 actual = m3_quat_rotate_vec3(body->rotation(), basis[i]);
+        const m3_vec3 want = m3_mat4_transform_direction(expected, basis[i]);
+        worst = fmaxf(worst, fabsf(actual.x - want.x));
+        worst = fmaxf(worst, fabsf(actual.y - want.y));
+        worst = fmaxf(worst, fabsf(actual.z - want.z));
+    }
+    CHECK(worst < 0.005f, "angular integration matches the analytic rotation");
+    CHECK_NEAR(m3_quat_len(body->rotation()), 1.0f, 1e-5,
+               "integrated rotation stays a unit quaternion");
+    CHECK_NEAR(m3_vec3_len(body->angular_velocity()), speed, 1e-4,
+               "angular velocity is unchanged without torque or damping");
 }
 
 /* ---------------- gravity and integration ---------------- */
@@ -734,6 +782,7 @@ void test_world_bookkeeping() {
 
 int main() {
     test_gravity();
+    test_angular_integration_matches_analytic_rotation();
     test_forces_and_impulses();
     test_static_collision();
     test_dynamic_collision();

@@ -754,9 +754,10 @@ static void prune_rope_handles(myx_world *w) {
 }
 
 /* Reads a node's current transform so a new body starts where it is drawn. */
+/* Bodies live in world space; Mini3 node transforms are local to their parent,
+ * so the initial body pose comes from the node's world transform. */
 static void body_transform_from_node(myx_node node, m3_vec3 *position, m3_quat *rotation) {
-    m3_vec3 scale;
-    m3_node_get_transform((m3_node *)node, position, rotation, &scale);
+    myx::node_world_pose((const m3_node *)node, position, rotation);
 }
 
 static myx_body create_body_handle(myx_world *w, myx_node node, const myx::Shape &shape, float mass) {
@@ -771,7 +772,17 @@ static myx_body create_body_handle(myx_world *w, myx_node node, const myx::Shape
     myx_body_impl *handle = new (std::nothrow) myx_body_impl();
     if (!handle) { pw->destroy_body(body); return nullptr; }
     handle->value = body;
-    if (node) myx::bind_body_to_node(*body, (m3_node *)node);
+    if (node) {
+        myx::bind_body_to_node(*body, (m3_node *)node);
+        /* A body's world rotation maps exactly onto a node only while every
+         * ancestor uses rotation + uniform scale. Say so instead of silently
+         * approximating (position stays exact either way). */
+        if (!myx::node_supports_exact_physics_sync((const m3_node *)node)) {
+            api_log(2, "physics",
+                    "node has a non-uniformly scaled or mirrored ancestor; "
+                    "rigidbody rotation sync is approximate (position is exact)");
+        }
+    }
     w->bodies.push_back(handle);
     return handle;
 }
