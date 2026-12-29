@@ -4,6 +4,7 @@
  *   - an existing empty file reads as Ok with empty data
  *   - write_file / delete_file semantics (delete is idempotent)
  *   - list_directory fails safely and never returns a partial listing
+ *   - is_regular_file is true only for regular files and never opens the path
  *   - errors are propagated consistently
  */
 #include "myx_platform_std.h"
@@ -205,6 +206,48 @@ int main(void) {
         std::vector<std::string> names;
         CHECK(!st.list_directory(p, names), "list a file -> false");
         CHECK(names.empty(), "list a file clears output");
+    }
+
+    /* ---------------- is_regular_file ---------------- */
+
+    /* Probing must not open the path: a FIFO probed here must neither
+     * block nor be reported as regular. */
+    {
+        char p[1200];
+        snprintf(p, sizeof(p), "%s/reg.bin", dir);
+        write_raw(p, "x", 1);
+        CHECK(st.is_regular_file(p), "is_regular_file regular file -> true");
+
+        snprintf(p, sizeof(p), "%s/regdir", dir);
+        if (mkdir(p, 0755) != 0 && errno != EEXIST) { perror("mkdir"); }
+        CHECK(!st.is_regular_file(p), "is_regular_file directory -> false");
+
+        snprintf(p, sizeof(p), "%s/nope.bin", dir);
+        CHECK(!st.is_regular_file(p), "is_regular_file missing -> false");
+
+        snprintf(p, sizeof(p), "%s/empty.bin", dir);
+        CHECK(st.is_regular_file(p), "is_regular_file empty regular -> true");
+
+        /* A symlink to a regular file is not itself a regular file. */
+        char src[1200];
+        char link[1200];
+        snprintf(src, sizeof(src), "%s/reg.bin", dir);
+        snprintf(link, sizeof(link), "%s/link.bin", dir);
+        if (symlink(src, link) != 0) { perror("symlink"); }
+        else {
+            CHECK(!st.is_regular_file(link),
+                  "is_regular_file symlink -> false (never follows)");
+            unlink(link);
+        }
+
+        /* A FIFO must be reported as not-regular without blocking. */
+        char fifo[1200];
+        snprintf(fifo, sizeof(fifo), "%s/fifo.bin", dir);
+        if (mkfifo(fifo, 0644) != 0) { perror("mkfifo"); }
+        else {
+            CHECK(!st.is_regular_file(fifo), "is_regular_file FIFO -> false");
+            unlink(fifo);
+        }
     }
 
     /* ---------------- create_directory ---------------- */
