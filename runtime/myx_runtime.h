@@ -60,7 +60,15 @@ myx::DPad *myx_runtime_dpad(myx_runtime *rt);
 void myx_runtime_set_move(myx_runtime *rt, float fwd, float strafe);
 void myx_runtime_set_action(myx_runtime *rt, int action, int down);
 
-/* Run one fixed-timestep tick: on_update(dt) + on_render() + present.
+/* Run one frame tick: on_update(dt) + automatic physics advance/sync +
+ * on_render() + present.
+ *
+ * `dt` is the elapsed frame time in seconds. It is clamped to [0, 0.25] and is
+ * the value handed to on_update() and reported by the Game API's
+ * get_delta_time(); the same delta drives automatic physics stepping (fixed
+ * substeps, so behaviour does not depend on the frame rate). While paused the
+ * tick is a no-op, no physics advances and the frame delta is reported as 0.
+ *
  * Returns the number of non-clear pixels drawn, or -1 on error. */
 int  myx_runtime_tick(myx_runtime *rt, myx_game_entry_info *entry, void *user, double dt);
 

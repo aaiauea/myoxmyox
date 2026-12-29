@@ -231,13 +231,22 @@ struct myx_game_api {
      *
      * Units: metres, kilograms, seconds; world gravity defaults to
      * (0, -9.81, 0). A body created with mass <= 0 is static. Bodies may be
-     * attached to a scene node (node may be NULL for a headless body); after
-     * every physics_step() the node's position and rotation are synchronized
-     * from the body, leaving node scale untouched.
+     * attached to a scene node (node may be NULL for a headless body); the
+     * node's position and rotation are synchronized from the body after every
+     * simulation advance, leaving node scale untouched.
      *
-     * Simulation is fixed-timestep: physics_step(frame_dt) accumulates the
-     * frame delta and runs whole 1/60 s (configurable) substeps, so behaviour
-     * does not depend on the rendering frame rate. */
+     * Simulation is fixed-timestep and automatic: the runtime accumulates the
+     * frame delta on every tick and runs whole 1/60 s (configurable) substeps,
+     * so behaviour does not depend on the rendering frame rate and games do not
+     * need to call physics_step() at all. The frame delta comes from
+     * myx_runtime_tick()'s `dt` (see get_delta_time) and is clamped to
+     * [0, 0.25] s; pauses do not accumulate simulation debt.
+     *
+     * physics_step(frame_dt) stays available for manual or specialized use. A
+     * manual call made during the current frame suppresses the runtime's
+     * automatic advance for that frame, so a game that keeps calling it is
+     * never advanced twice. physics_set_auto_step(w, 0) disables automatic
+     * stepping for a world entirely. */
     void (*physics_set_gravity)(myx_world *w, float x, float y, float z);
     /* Fixed step (clamped to [1/240, 1/10] s) and substep cap (default 8). */
     void (*physics_set_fixed_timestep)(myx_world *w, float dt, int max_substeps);
@@ -271,8 +280,11 @@ struct myx_game_api {
     void (*body_apply_torque)(myx_body b, float x, float y, float z);
     void (*body_apply_impulse_at)(myx_body b, float ix, float iy, float iz,
                                   float px, float py, float pz);
-    /* Advance the simulation and synchronize attached nodes. Returns the
-     * number of fixed substeps that ran (0 if body-less or frame_dt <= 0). */
+    /* Manual stepping (optional): advance the simulation now and synchronize
+     * attached nodes. Returns the number of fixed substeps that ran (0 if the
+     * world has no physics or frame_dt <= 0). Calling this inside on_update()
+     * marks the frame as manually stepped and suppresses the runtime's
+     * automatic advance for that frame. */
     int (*physics_step)(myx_world *w, float frame_dt);
     /* Rope: a maximum-distance constraint, never a rigid rod. Slack while the
      * anchors are closer than `length`. A NULL body means a fixed world anchor
@@ -298,6 +310,22 @@ struct myx_game_api {
      * 0 when the ray misses. */
     int (*world_raycast_all)(myx_world *w, const myx_ray *ray,
                              myx_raycast_hit *out, int max_hits);
+
+    /* ---- automatic stepping / frame timing tail (check struct_size) ----
+     * Automatic stepping is on by default for the active world. The fixed
+     * timestep, substep cap and damping/length configuration above still
+     * apply; automatic stepping only decides *who* calls the advance. */
+    /* Enable (1, default) or disable (0) automatic stepping. Disabling it
+     * hands full control to physics_step(). */
+    void (*physics_set_auto_step)(myx_world *w, int enabled);
+    int  (*physics_auto_step_enabled)(myx_world *w);
+    /* Simulated physics time in seconds (sum of executed fixed steps). Useful
+     * to verify that automatic and manual stepping do not double advance. */
+    float (*physics_simulated_time)(myx_world *w);
+    /* Delta time of the current frame in seconds: the value the runtime passed
+     * to on_update() and used for automatic physics stepping, after clamping.
+     * Returns 0 while paused. */
+    float (*get_delta_time)(void);
 };
 
 /* ---- game entry point ----

@@ -99,6 +99,10 @@ add_executable(test_physics_api test_physics_api.cpp)
 target_link_libraries(test_physics_api PRIVATE myx_runtime)
 add_test(NAME physics_api COMMAND test_physics_api)
 
+add_executable(test_physics_auto test_physics_auto.cpp)
+target_link_libraries(test_physics_auto PRIVATE myx_runtime)
+add_test(NAME physics_auto COMMAND test_physics_auto)
+
 add_executable(test_input test_input.cpp)
 target_link_libraries(test_input PRIVATE myx_runtime)
 add_test(NAME input COMMAND test_input)

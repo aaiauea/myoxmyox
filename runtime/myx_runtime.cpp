@@ -133,6 +133,12 @@ struct myx_world {
     std::unique_ptr<myx::PhysicsWorld> physics;
     std::vector<myx_body_impl *> bodies;
     std::vector<myx_rope_impl *> ropes;
+    /* automatic stepping: the runtime advances this world once per tick after
+     * on_update() and before on_render() (see runtime_advance_physics). */
+    int physics_auto_step = 1;
+    /* frame number in which the game called physics_step() manually; used to
+     * suppress the automatic advance so nothing is stepped twice. */
+    uint64_t manual_step_frame = 0;
 };
 
 struct myx_save {
@@ -149,6 +155,8 @@ static void world_reset(myx_world *w) {
     for (auto *r : w->ropes) delete r;
     w->bodies.clear(); w->ropes.clear();
     w->physics.reset();
+    w->physics_auto_step = 1;
+    w->manual_step_frame = 0;
     if (w->scene) m3_scene_destroy(w->scene);
     if (w->camera) m3_camera_destroy(w->camera);
     for (auto *m : w->meshes) m3_mesh_destroy(m);
@@ -182,6 +190,11 @@ struct myx_runtime {
 
     double start_time = 0.0;
     uint64_t frame_number = 0;
+    /* clamped delta of the current frame (seconds), exposed via
+     * get_delta_time() and consumed by automatic physics stepping. Kept as
+     * double so the value delivered to on_update(dt) is bit-identical to the
+     * caller's dt whenever it is inside the accepted range. */
+    double frame_delta = 0.0;
 };
 
 static myx_runtime *g_rt = nullptr;
@@ -256,6 +269,10 @@ static int api_rope_is_taut(myx_rope r);
 static void api_rope_destroy(myx_rope r);
 static int api_world_raycast(myx_world *w, const myx_ray *ray, myx_raycast_hit *out);
 static int api_world_raycast_all(myx_world *w, const myx_ray *ray, myx_raycast_hit *out, int max_hits);
+static void api_physics_set_auto_step(myx_world *w, int enabled);
+static int api_physics_auto_step_enabled(myx_world *w);
+static float api_physics_simulated_time(myx_world *w);
+static float api_get_delta_time(void);
 
 /* ----------------------------- box mesh ----------------------------- */
 static m3_mesh *build_box_mesh(float w, float h, float d) {
@@ -857,9 +874,64 @@ static void api_body_apply_impulse_at(myx_body b, float ix, float iy, float iz, 
 
 static int api_physics_step(myx_world *w, float frame_dt) {
     if (!w || !w->physics) return 0;
+    /* Manual stepping claims the current frame: the runtime's automatic advance
+     * is skipped so the world is never stepped twice for the same delta. */
+    if (g_rt && w == &g_rt->world && frame_dt > 0.0f)
+        w->manual_step_frame = g_rt->frame_number;
     const int steps = w->physics->advance(frame_dt);
     myx::sync_scene_transforms(*w->physics);
     return steps;
+}
+
+static void api_physics_set_auto_step(myx_world *w, int enabled) {
+    if (w) w->physics_auto_step = enabled ? 1 : 0;
+}
+
+static int api_physics_auto_step_enabled(myx_world *w) {
+    return w ? w->physics_auto_step : 0;
+}
+
+static float api_physics_simulated_time(myx_world *w) {
+    return (w && w->physics) ? (float)w->physics->simulated_time() : 0.0f;
+}
+
+/* ----------------------------- frame timing ----------------------------- */
+
+/* Longest frame delta a single tick may consume, in seconds. Everything beyond
+ * this is dropped rather than accumulated, so a stalled or debugger-paused
+ * frame cannot create a burst of catch-up substeps. */
+static constexpr double kMaxFrameDelta = 0.25;
+
+/* Clamps a caller-supplied frame delta into [0, kMaxFrameDelta]. Values inside
+ * the range are preserved exactly (no float round-trip). */
+static double clamp_frame_delta(double dt) {
+    if (!(dt > 0.0)) return 0.0;                        /* also rejects NaN */
+    if (dt > kMaxFrameDelta) return kMaxFrameDelta;
+    return dt;
+}
+
+static float api_get_delta_time(void) {
+    return g_rt ? (float)g_rt->frame_delta : 0.0f;
+}
+
+/* Runtime-driven physics advance for the active world. Called once per frame,
+ * after the game's on_update() (so forces, impulses and spawned bodies are in)
+ * and before on_render() (so rendering sees the synchronized transforms). */
+static void runtime_advance_physics(myx_runtime *rt) {
+    if (!rt) return;
+    myx_world &w = rt->world;
+    if (!w.physics) return;              /* no bodies/ropes: nothing to simulate */
+    if (!w.physics_auto_step) {          /* the game drives the world itself */
+        w.manual_step_frame = 0;
+        return;
+    }
+    if (w.manual_step_frame == rt->frame_number) {
+        /* physics_step() already advanced this world for this frame. */
+        w.manual_step_frame = 0;
+        return;
+    }
+    const int steps = w.physics->advance((float)rt->frame_delta);
+    if (steps > 0) myx::sync_scene_transforms(*w.physics);
 }
 
 static myx_rope api_physics_create_rope(myx_world *w, myx_body a, myx_body b,
@@ -1063,6 +1135,10 @@ myx_runtime *myx_runtime_create(const char *save_root, const char *active_char_d
     a.rope_destroy = api_rope_destroy;
     a.world_raycast = api_world_raycast;
     a.world_raycast_all = api_world_raycast_all;
+    a.physics_set_auto_step = api_physics_set_auto_step;
+    a.physics_auto_step_enabled = api_physics_auto_step_enabled;
+    a.physics_simulated_time = api_physics_simulated_time;
+    a.get_delta_time = api_get_delta_time;
     a.get_time = api_get_time;
     a.audio_play_sfx = api_audio_play_sfx;
     a.audio_play_music = api_audio_play_music;
@@ -1155,14 +1231,25 @@ void myx_runtime_set_action(myx_runtime *rt, int action, int down) {
 
 int myx_runtime_tick(myx_runtime *rt, myx_game_entry_info *entry, void *user, double dt) {
     if (!rt || !entry) return -1;
-    if (rt->state == MYX_RT_PAUSED) return 0;
+    if (rt->state == MYX_RT_PAUSED) {
+        /* Paused: no game update, no physics. Report a zero delta so game code
+         * that queries it cannot integrate a paused interval. */
+        rt->frame_delta = 0.0;
+        return 0;
+    }
     if (rt->state == MYX_RT_INITIALIZED) rt->state = MYX_RT_RUNNING;
+    /* One delta per frame drives everything: on_update(dt), automatic physics
+     * stepping and get_delta_time() all see the same clamped value. */
+    rt->frame_delta = clamp_frame_delta(dt);
     rt->input.set_update_context(++rt->frame_number,monotonic_seconds()-rt->start_time);
     if (rt->world.camera) {
         m3_vec3 p=m3_camera_position(rt->world.camera); m3_quat q=m3_camera_rotation(rt->world.camera);
         myx::CameraState c; c.position={p.x,p.y,p.z}; c.rotation_xyzw[0]=q.x;c.rotation_xyzw[1]=q.y;c.rotation_xyzw[2]=q.z;c.rotation_xyzw[3]=q.w;c.valid=true; rt->input.set_camera(c);
     }
-    if (entry->on_update) entry->on_update(user, &rt->api, dt);
+    if (entry->on_update) entry->on_update(user, &rt->api, rt->frame_delta);
+    /* Automatic physics: after gameplay mutations, before anything renders, so
+     * the whole frame (rendering, raycasts in on_render) sees current transforms. */
+    runtime_advance_physics(rt);
     if (entry->on_render) entry->on_render(user, &rt->api);
     return api_present();
 }
@@ -1189,12 +1276,23 @@ int myx_runtime_height(const myx_runtime *rt) {
 
 void myx_runtime_pause(myx_runtime *rt) {
     if (!rt) return;
-    if (rt->state == MYX_RT_RUNNING) rt->state = MYX_RT_PAUSED;
+    if (rt->state == MYX_RT_RUNNING) {
+        rt->state = MYX_RT_PAUSED;
+        /* Drop partial simulation time and the frame delta: a paused interval
+         * must not be converted into catch-up substeps on resume. */
+        rt->frame_delta = 0.0;
+        if (rt->world.physics) rt->world.physics->reset_accumulator();
+    }
 }
 
 void myx_runtime_resume(myx_runtime *rt) {
     if (!rt) return;
-    if (rt->state == MYX_RT_PAUSED) rt->state = MYX_RT_RUNNING;
+    if (rt->state == MYX_RT_PAUSED) {
+        rt->state = MYX_RT_RUNNING;
+        rt->frame_delta = 0.0;
+        rt->world.manual_step_frame = 0;
+        if (rt->world.physics) rt->world.physics->reset_accumulator();
+    }
 }
 
 char *myx_runtime_diagnostics(myx_runtime *rt) {
@@ -1209,6 +1307,8 @@ char *myx_runtime_diagnostics(myx_runtime *rt) {
                     "  material emission: supported\n"
                     "  smoothing: m3_mesh_compute_smooth_normals, custom camera matrices\n"
                     "  physics: rigidbodies (box/sphere), ropes, scene raycasting\n"
+                    "  physics stepping: automatic per frame (fixed 1/60 s substeps, "
+                    "delta clamped to 0.25 s); manual physics_step() supported\n"
                     "  texture update: recreate-only (see ADR 0002)\n";
     char *out = (char *)malloc(strlen(s) + 1);
     if (out) strcpy(out, s);

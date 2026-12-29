@@ -84,7 +84,8 @@ See [docs/building.md](docs/building.md) for complete build requirements, Androi
 
 V0.1 ships the first physics foundation: box and sphere rigidbodies (mass,
 position/rotation, linear and angular velocity, gravity, damping, restitution,
-friction, static and kinematic modes) with a fixed-timestep impulse solver,
+friction, static and kinematic modes) with a fixed-timestep impulse solver that
+the runtime advances automatically every frame from the frame delta time,
 maximum-distance rope constraints, and raycasting against scene geometry
 (ray/AABB, ray/sphere, ray/triangle; nearest-hit and all-hits; correct normals
 under rotation and non-uniform scaling). All of it is implemented in this

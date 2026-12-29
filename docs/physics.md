@@ -29,10 +29,11 @@ from Mini3.
 | `physics/myx_physics_scene.h/.cpp` | Body ↔ Mini3 node transform synchronization |
 | `physics/myx_raycast.h/.cpp` | Raycasting (scene queries + primitives) |
 | `game_api/myx_game_api.h` | Append-only Game API tail: bodies, ropes, raycasts |
-| `runtime/myx_runtime.cpp` | Game API implementation and world ownership |
+| `runtime/myx_runtime.cpp` | Game API implementation, world ownership, automatic per-frame stepping |
 | `tests/test_physics.cpp` | Rigidbody + rope unit tests |
 | `tests/test_raycast.cpp` | Raycast unit tests |
 | `tests/test_physics_api.cpp` | Game API / runtime integration tests |
+| `tests/test_physics_auto.cpp` | Automatic stepping, delta time, pause and no-double-step tests |
 
 `myx_physics.h` includes only `mini3/m3_math.h`, so the simulation core is
 independent of rendering: no scenes, meshes, materials, cameras or backends.
@@ -105,6 +106,65 @@ step; `step_exact(dt)` runs one explicit step (tests/tools).
 Forces and torques accumulate until the next fixed step consumes them (they are
 not re-applied). Impulses change velocities immediately.
 
+### Automatic stepping (default)
+
+Games do not call `physics_step()`. The runtime advances the active world once
+per frame, inside `myx_runtime_tick()`:
+
+1. the frame delta arrives as the `dt` argument of `myx_runtime_tick()` (seconds,
+   supplied by the host loop: wall-clock on Android, the fixed launcher delta in
+   headless runs, arbitrary values in tests);
+2. the delta is clamped to `[0, 0.25] s` and stored; the game's `on_update(dt)`
+   and `get_delta_time()` see exactly that value;
+3. `on_update()` runs — gameplay applies forces/impulses, spawns or destroys
+   bodies, moves kinematic bodies;
+4. the runtime calls `advance(dt)` on the world's physics (fixed substeps,
+   including multiple substeps for slow frames) and synchronizes every bound
+   node;
+5. `on_render()` runs, so rendering, and any raycast issued while rendering, sees
+   the current transforms;
+6. the frame is presented.
+
+Consequences:
+
+- **Pause** — `myx_runtime_pause()` stops the loop before step 3, so physics
+  does not advance. The accumulator and the frame delta are dropped on pause and
+  on resume, so a paused interval never turns into catch-up substeps.
+- **No debt** — a stalled frame is clamped to `0.25 s` and the substep cap bounds
+  the work; any leftover backlog is discarded rather than accumulated, so the
+  simulation cannot fall behind indefinitely.
+- **Variable frame rate** — the fixed step is unaffected: 30, 60, 144 and 240 fps
+  and jittered deltas all execute the same 1/60 s substeps (one accumulator
+  remainder, i.e. at most one substep of divergence is possible at a given
+  instant).
+- **Configurable timestep** — `physics_set_fixed_timestep(w, dt, max_substeps)`
+  applies to automatic stepping too.
+
+### Manual stepping
+
+`physics_step(w, dt)` remains fully supported for specialized games (custom
+time control, replay/rollback, a second world, editor scrubbing, determinism
+harnessing):
+
+```c
+/* inside on_update — manual control for this frame */
+api->physics_step(world, (float)dt);
+```
+
+- A manual call made during the current frame **suppresses the automatic
+  advance for that frame**, so the world is advanced exactly once with the game's
+  own delta. Calling it every frame is therefore safe and produces the same
+  motion as automatic stepping, only under game control.
+- `physics_step()` returns the number of fixed substeps executed; `0` means
+  "nothing consumed" (no physics yet, or a non-positive delta) and does not
+  claim the frame.
+- `physics_set_auto_step(w, 0)` disables automatic stepping for the world
+  entirely and hands all stepping to the game. `physics_auto_step_enabled(w)`
+  reports the current mode; automatic stepping is on by default.
+- `physics_simulated_time(w)` returns the accumulated fixed-step time in
+  seconds — a quick way to confirm automatic and manual stepping did not both
+  run for the same frame.
+
 ### Collision detection and response
 
 - Broadphase: world-space AABB overlap (rotation-aware box extents, sphere
@@ -129,7 +189,8 @@ rotation onto its node after stepping, leaving the authored node **scale**
 untouched. The physics core itself has no scene dependency — the adapter is
 `physics/myx_physics_scene.*`.
 
-Through the Game API this happens automatically after every `physics_step()`.
+Through the Game API it happens after **every** advance: automatically once per
+frame (before `on_render()`), and after each manual `physics_step()` call.
 
 ## Raycasting
 
@@ -229,7 +290,9 @@ myx_body ball = api->body_create_sphere(w, node, 0.5f, 1.0f);
 api->body_apply_impulse(ball, 0, 5, 0);           /* applyImpulse([0,5,0]) */
 api->body_apply_force(ball, 0, 10, 0);            /* applyForce([0,10,0])   */
 api->body_apply_torque(ball, 0, 1, 0);            /* applyTorque([0,1,0])   */
-api->physics_step(w, 1.0 / 60.0);                  /* fixed-step + node sync */
+
+/* No physics_step() needed: the runtime advances this world every frame with
+ * the frame delta, after on_update and before on_render. */
 
 float p[3];
 api->body_get_position(ball, p);
@@ -245,13 +308,27 @@ myx_rope rope = api->physics_create_rope(w, NULL, ball, NULL, NULL, 3.0f, 8, 1);
 
 Bodies and ropes are owned by the world; they are destroyed by
 `body_destroy`/`rope_destroy`, by recreating the world, or when the runtime is
-destroyed. `physics_step()` returns the number of fixed substeps that ran and
-synchronizes attached nodes. The runtime does not step physics implicitly: a
-game drives it from `on_update` (typically `physics_step(world, dt)`).
+destroyed.
 
 World configuration helpers: `physics_set_gravity`,
 `physics_set_fixed_timestep(world, dt, max_substeps)`,
 `physics_set_solver_iterations`.
+
+Stepping and frame timing:
+
+| Function | Meaning |
+|----------|---------|
+| automatic (default) | the runtime calls `advance(frame_dt)` once per tick, after `on_update()` and before `on_render()` |
+| `physics_step(w, dt)` | manual advance; returns substeps and suppresses the automatic advance for that frame |
+| `physics_set_auto_step(w, 0/1)` | disable/enable automatic stepping (on by default) for a world |
+| `physics_auto_step_enabled(w)` | current mode (1 = automatic) |
+| `physics_simulated_time(w)` | simulated fixed-step time in seconds (double-step detector) |
+| `get_delta_time()` | current frame delta in seconds, clamped to `[0, 0.25]`; `0` while paused |
+
+A game that wants full control over time calls `physics_set_auto_step(w, 0)`
+once and steps the world itself; a game that only needs manual stepping in
+specific frames can call `physics_step()` within `on_update()` and rely on the
+automatic path otherwise. Neither pattern advances a frame twice.
 
 ## Limitations
 
@@ -274,6 +351,13 @@ Deliberately out of scope for this first foundation:
   in — `point_at()` exposes the data.
 - Raycasting uses per-mesh local AABBs recomputed per query (no BVH); all-hits
   reports one hit per object, not per triangle.
+- Automatic stepping simulates at most `max_substeps` fixed steps per frame
+  (8 by default, `0.133 s` of simulation). A frame longer than that — or longer
+  than the 0.25 s delta clamp — loses simulated time by design rather than
+  accumulating debt, so a stall makes the world run slower for a frame instead
+  of fast-forwarding.
+- There is no sub-frame interpolation: rendering shows the state at the last
+  executed fixed step, so very high refresh rates can show duplicate poses.
 - The Game API does not yet expose smoothed-normal generation or custom camera
   matrices from the updated Mini3; they are available to engine code
   (`m3_mesh_compute_smooth_normals`, `m3_camera_set_view_matrix` /
@@ -298,5 +382,12 @@ ctest --test-dir build --output-on-failure -R 'physics|raycast|mini3'
 - `physics_api`: the same systems through the Game API, including node
   transform synchronization verified by raycasting, rope lifecycle, world
   recreation, and the pre-existing API/renderer still working.
+- `physics_auto`: runtime-driven stepping — physics advances and gravity acts
+  without any `physics_step()` call, `get_delta_time()` reports the clamped frame
+  delta (negative/NaN/spike handling), `on_render` sees synchronized transforms
+  (checked by raycasting the moved node), 30/60/144/240 fps and jittered deltas
+  agree, a custom fixed timestep is honoured, pausing freezes the simulation and
+  leaves no debt on resume, manual stepping and manual+automatic stepping never
+  double-step, and a stalled frame is clamped and capped.
 
 The suites also pass under `-fsanitize=address,undefined`.
