@@ -18,7 +18,9 @@
 #include <map>
 #include <set>
 #include <string>
+#include <system_error>
 #include <vector>
+#include <filesystem>
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -227,7 +229,8 @@ int main(void) {
         CHECK(st0 != nullptr, "first-time store open");
         CHECK(myx_character_store_active(st0) == 0, "first-time active is 0");
         myx_character_store_close(st0);
-        char cmd2[1300]; snprintf(cmd2, sizeof(cmd2), "rm -rf '%s'", newdir); system(cmd2);
+        std::error_code cleanup_ec;
+        std::filesystem::remove_all(newdir, cleanup_ec);
     }
 
     /* ------------------------------------------------------------------
@@ -549,9 +552,8 @@ int main(void) {
 
     myx_character_destroy(a);
     myx_character_store_close(st);
-    char cmd[1300];
-    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
-    if (system(cmd) != 0) printf("warning: temp dir cleanup failed\n");
+    std::error_code cleanup_ec;
+    std::filesystem::remove_all(dir, cleanup_ec);
 
     if (failures) { printf("%d FAILURES\n", failures); return 1; }
     printf("character_store: all tests passed\n");

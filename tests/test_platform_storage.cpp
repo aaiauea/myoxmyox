@@ -14,8 +14,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <set>
 #include <string>
+#include <system_error>
 #include <vector>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -250,6 +252,45 @@ int main(void) {
         }
     }
 
+    /* Special files and symlinks must be rejected rather than opened. */
+    {
+        char fifo[1200];
+        snprintf(fifo, sizeof(fifo), "%s/read_fifo", dir);
+        if (mkfifo(fifo, 0644) == 0) {
+            std::vector<unsigned char> out;
+            out.push_back(0xAA);
+            CHECK(st.read_file(fifo, out) == myx::StorageStatus::Error,
+                  "read FIFO -> Error without opening");
+            CHECK(out.empty(), "read FIFO clears output");
+            CHECK(!st.write_file(fifo, "x", 1),
+                  "write FIFO -> false without opening");
+            CHECK(!st.delete_file(fifo),
+                  "delete FIFO -> false rather than removing special entry");
+            unlink(fifo);
+        }
+
+        char src[1200];
+        char link[1200];
+        snprintf(src, sizeof(src), "%s/reg.bin", dir);
+        snprintf(link, sizeof(link), "%s/read_link", dir);
+        if (symlink(src, link) == 0) {
+            std::vector<unsigned char> out;
+            CHECK(st.read_file(link, out) == myx::StorageStatus::Error,
+                  "read symlink -> Error");
+            CHECK(out.empty(), "read symlink clears output");
+            CHECK(!st.write_file(link, "x", 1),
+                  "write symlink -> false");
+            CHECK(st.delete_file(link),
+                  "delete symlink removes link itself");
+            unlink(link);
+        }
+
+        char dirpath[1200];
+        snprintf(dirpath, sizeof(dirpath), "%s/regdir", dir);
+        CHECK(!st.delete_file(dirpath),
+              "delete directory -> false");
+    }
+
     /* ---------------- create_directory ---------------- */
 
     {
@@ -262,9 +303,8 @@ int main(void) {
         CHECK(st.create_directory(p), "create_directory existing -> true");
     }
 
-    char cmd[1300];
-    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
-    if (system(cmd) != 0) printf("warning: temp dir cleanup failed\n");
+    std::error_code cleanup_ec;
+    std::filesystem::remove_all(dir, cleanup_ec);
 
     if (failures) { printf("%d FAILURES\n", failures); return 1; }
     printf("platform_storage: all tests passed\n");

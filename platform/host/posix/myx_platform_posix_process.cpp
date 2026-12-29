@@ -10,6 +10,7 @@
 #include "myx_platform_posix.h"
 
 #include <cstdio>
+#include <cerrno>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -34,7 +35,11 @@ public:
         }
 
         int status = 0;
-        if (waitpid(pid, &status, 0) < 0) return result;
+        for (;;) {
+            if (waitpid(pid, &status, 0) >= 0) break;
+            if (errno == EINTR) continue;
+            return result;
+        }
         result.launched = true;
         if (WIFEXITED(status)) {
             result.exited = true;

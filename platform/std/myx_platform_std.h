@@ -7,6 +7,7 @@
 #include <system_error>
 #include <vector>
 #include <string>
+#include <limits>
 namespace myx {
 class StdPlatformStorage final : public PlatformStorage {
 public:
@@ -22,13 +23,17 @@ public:
         /* Distinguish a genuinely missing file from a file that exists but
          * cannot be read: existence is checked first, then the read. */
         std::error_code ec;
-        const auto status = std::filesystem::status(path, ec);
+        const auto status = std::filesystem::symlink_status(path, ec);
         /* A missing file may set ec (ENOENT) while still reporting
          * file_type::not_found; check the type first so NotFound is not
          * misclassified as Error. */
-        if (status.type() == std::filesystem::file_type::not_found)
+        if (status.type() == std::filesystem::file_type::not_found &&
+            (!ec || ec == std::errc::no_such_file_or_directory ||
+             ec == std::errc::not_a_directory))
             return StorageStatus::NotFound;
         if (ec) return StorageStatus::Error;
+        if (status.type() != std::filesystem::file_type::regular)
+            return StorageStatus::Error;
         std::ifstream f(path, std::ios::binary);
         if (!f) return StorageStatus::Error;
         out.assign(std::istreambuf_iterator<char>(f),
@@ -47,6 +52,16 @@ public:
          * rather than dereferencing null (which would be undefined behavior or
          * a silent no-op depending on the stream implementation). */
         if (size > 0 && !data) return false;
+        if (size >
+            static_cast<std::size_t>((std::numeric_limits<std::streamsize>::max)()))
+            return false;
+        std::error_code ec;
+        const auto existing = std::filesystem::symlink_status(path, ec);
+        if (!ec && existing.type() != std::filesystem::file_type::not_found &&
+            existing.type() != std::filesystem::file_type::regular)
+            return false;
+        if (ec && existing.type() != std::filesystem::file_type::not_found)
+            return false;
         std::ofstream f(path, std::ios::binary | std::ios::trunc);
         if (!f) return false;
         if (size > 0) {
@@ -69,6 +84,11 @@ public:
         /* Deliberately idempotent: removing a nonexistent file is not an
          * error, so it reports success (see myx_platform_storage.h). */
         std::error_code ec;
+        const auto status = std::filesystem::symlink_status(path, ec);
+        if (!ec && status.type() != std::filesystem::file_type::not_found &&
+            status.type() != std::filesystem::file_type::regular &&
+            status.type() != std::filesystem::file_type::symlink)
+            return false;
         std::filesystem::remove(path, ec);
         return !ec;
     }
