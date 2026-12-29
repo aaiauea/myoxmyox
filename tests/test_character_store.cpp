@@ -95,6 +95,32 @@ int main(void) {
     CHECK(myx_character_store_count(st) == 1, "count after delete");
     CHECK(myx_character_store_delete(st, 1) == 0, "delete idempotent");
 
+
+    /* regression: active slot preserved across reopen */
+    {
+        myx_character_store *st2 = myx_character_store_open(dir);
+        CHECK(st2 != nullptr, "reopen store");
+        CHECK(myx_character_store_active(st2) == 1, "active preserved after reopen");
+        myx_character_store_set_active(st2, 3);
+        CHECK(myx_character_store_active(st2) == 3, "set active to 3");
+        myx_character_store_close(st2);
+        myx_character_store *st3 = myx_character_store_open(dir);
+        CHECK(st3 != nullptr, "reopen again");
+        CHECK(myx_character_store_active(st3) == 3, "active preserved at 3");
+        myx_character_store_set_active(st3, 0);
+        CHECK(myx_character_store_active(st3) == 0, "reset to 0");
+        myx_character_store_close(st3);
+    }
+    /* first-time init: new dir should default to 0 */
+    {
+        char newdir[1200]; snprintf(newdir, sizeof(newdir), "%s_init", dir);
+        myx_character_store *st0 = myx_character_store_open(newdir);
+        CHECK(st0 != nullptr, "first-time store open");
+        CHECK(myx_character_store_active(st0) == 0, "first-time active is 0");
+        myx_character_store_close(st0);
+        char cmd2[1300]; snprintf(cmd2, sizeof(cmd2), "rm -rf '%s'", newdir); system(cmd2);
+    }
+
     myx_character_destroy(a);
     myx_character_store_close(st);
     char cmd[1300];

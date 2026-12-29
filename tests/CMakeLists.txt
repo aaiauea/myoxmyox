@@ -33,7 +33,7 @@ add_test(NAME character_store COMMAND test_character_store)
 
 # ---------------------------------------------------------------- runtime
 add_executable(test_runtime test_runtime.cpp)
-target_link_libraries(test_runtime PRIVATE -Wl,--start-group myx_platform myx_runtime myx_character -Wl,--end-group)
+target_link_libraries(test_runtime PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang>:-Wl,--start-group> myx_platform myx_runtime myx_character $<$<CXX_COMPILER_ID:GNU,Clang>:-Wl,--end-group>)
 target_include_directories(test_runtime PRIVATE
   ${CMAKE_SOURCE_DIR}/game_api ${CMAKE_SOURCE_DIR}/character
   ${CMAKE_SOURCE_DIR}/platform/core

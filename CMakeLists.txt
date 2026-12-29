@@ -76,10 +76,16 @@ set_target_properties(myxmini3 PROPERTIES COMPILE_OPTIONS "")
 # split from one giant aggregate; host adapters own platform-specific sources.
 add_library(myx_platform STATIC
   platform/std/myx_platform_std.cpp
-  platform/host/posix/myx_platform_posix_crash.cpp
-  platform/host/posix/myx_platform_posix_module.cpp
-  platform/host/posix/myx_platform_posix_process.cpp
 )
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_SYSTEM_NAME STREQUAL "Android" OR UNIX)
+  target_sources(myx_platform PRIVATE
+    platform/host/posix/myx_platform_posix_crash.cpp
+    platform/host/posix/myx_platform_posix_module.cpp
+    platform/host/posix/myx_platform_posix_process.cpp
+  )
+else()
+  message(FATAL_ERROR "myx_platform: POSIX adapter required for Linux/Unix hosts; other targets need an adapter before building")
+endif()
 target_include_directories(myx_platform PUBLIC
   ${CMAKE_SOURCE_DIR}/platform/core
   ${CMAKE_SOURCE_DIR}/platform/std
@@ -167,12 +173,13 @@ target_include_directories(host_launcher PRIVATE
   ${CMAKE_SOURCE_DIR}/launcher
   ${CMAKE_SOURCE_DIR}/game_api
   ${CMAKE_SOURCE_DIR}/platform/core
+  ${CMAKE_SOURCE_DIR}/platform/host/posix
 )
 target_link_libraries(host_launcher PRIVATE
-  -Wl,--start-group
+  $<$<CXX_COMPILER_ID:GNU,Clang>:-Wl,--start-group>
   myx_platform myx_runtime myx_character myx_package
   $<$<PLATFORM_ID:Linux>:${CMAKE_DL_LIBS}>
-  -Wl,--end-group
+  $<$<CXX_COMPILER_ID:GNU,Clang>:-Wl,--end-group>
 )
 
 # ---------------------------------------------------------------- tests

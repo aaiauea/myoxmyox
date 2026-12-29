@@ -143,3 +143,7 @@ Win32, Android, or Emscripten headers.
   async/origin-scoped; no build/test performed. Not claimed.
 - Android: CI job exists (`host` + `android`); local device/menu/
   touch testing separate; this workspace does not have SDK/NDK.
+
+
+## Corrective pass note (PR #12 follow-up)
+The host launcher (launcher/host_launcher.cpp) remains a POSIX-specific harness; module loading and process supervision are not yet abstracted into the core interface from the launcher (option B documented in docs/platform-architecture.md). The core interfaces exist; the launcher uses them where clean, but retains direct POSIX APIs (fork/waitpid/dlopen) as host responsibility.
