@@ -8,13 +8,20 @@ Exit code 0 if valid, 1 on any integrity/compatibility failure.
 
 Usage:  myxm-inspect [--abi N] game.myxm
 """
-import sys, struct, hashlib, argparse
+import sys, struct, hashlib, argparse, os
+
+# Shared schema 1 / schema 2 rules (tools/myxm_meta.py) live next to this script.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import myxm_meta  # noqa: E402
 
 MAGIC = b'MYXM'
 HEADER_SIZE = 64
 SEC_ENTRY = 44
 SEC = {1: 'METADATA', 2: 'ICON', 3: 'RESOURCES', 4: 'BINARY'}
 ABI_NAME = {0: 'arm64-v8a', 1: 'x86_64', 2: 'armeabi-v7a'}
+RES_NAME = {0: 'other', 1: 'png', 2: 'text', 3: 'binary'}
+# API level of the desktop host (host_launcher built with MYX_RUNTIME_API_LEVEL=2).
+DESKTOP_API_LEVEL = 2
 
 
 def sha256(b):
@@ -116,8 +123,8 @@ def main():
         entry_abi = int(meta['entry_abi'])
     except ValueError:
         fail("min_api/entry_abi must be decimal integers")
-    if min_api > 1:
-        fail(f"game requires API {min_api}, this app supports 1")
+    if min_api > DESKTOP_API_LEVEL:
+        fail(f"game requires API {min_api}, this app supports {DESKTOP_API_LEVEL}")
     if entry_abi > 1:
         fail(f"game entry ABI {entry_abi} unsupported")
 
@@ -146,6 +153,8 @@ def main():
         fail(f"no binary for required ABI {args.abi} ({ABI_NAME.get(args.abi,'?')})")
 
     # resources (same validation; presence optional)
+    res_types = {}   # name -> type name (for schema checks)
+    res_sizes = {}
     if 3 in by_type:
         off, ln = by_type[3][0]
         body = buf[off:off+ln]
@@ -157,13 +166,24 @@ def main():
             if p + nl > len(body): fail("resource name truncated")
             name = body[p:p+nl].decode('utf-8', errors='replace'); p += nl
             if p + 10 > len(body): fail("resource table truncated")
-            p += 1 + 1  # type + compression
+            rtype = body[p]; p += 1 + 1  # type + compression
             doff = rd_u32(body, p); p += 4; dln = rd_u32(body, p); p += 4
             if doff + dln > len(body):
                 fail(f"resource '{name}' data out of section bounds")
             if name in seen:
                 fail(f"duplicate resource name {name}")
             seen.add(name)
+            res_types[name] = RES_NAME.get(rtype, 'other')
+            res_sizes[name] = dln
+
+    # schema 1 / schema 2 declarations (license, dependencies, ABI list)
+    schema, _ = myxm_meta.schema_of(meta)
+    if schema is None:
+        fail(myxm_meta.schema_of(meta)[1])
+    errors = myxm_meta.validate_metadata(
+        meta, [ABI_NAME.get(a, str(a)) for (a, _, _) in present], res_types)
+    if errors:
+        fail(errors[0])
 
     # report
     print(f"VALID: {args.path} ({n} bytes, {scount} sections)")
@@ -176,7 +196,29 @@ def main():
         print(f"  icon: present ({by_type[2][0][1]} bytes)")
     if 3 in by_type:
         print(f"  resources: present ({len(seen)} entries)")
+    print_declarations(meta, res_sizes)
     sys.exit(0)
+
+
+def print_declarations(meta, res_sizes):
+    """Human-readable schema, license and dependency report."""
+    schema, _ = myxm_meta.schema_of(meta)
+    if schema == 1:
+        print("  schema: 1 (V0.1 package: no license or dependency declarations)")
+        return
+    print("  schema: 2")
+    print(f"  license: {meta['license']}")
+    if 'license_file' in meta:
+        lf = meta['license_file']
+        print(f"  license_file: {lf} (resource type text, {res_sizes.get(lf, 0)} bytes)")
+    names = [d for d in meta['deps'].split(',') if d] if meta['deps'] else []
+    if not names:
+        print("  dependencies: none declared")
+        return
+    for d in names:
+        print(f"  dependency: {d} version={meta['dep.%s.version' % d]} "
+              f"license={meta['dep.%s.license' % d]} soname={meta['dep.%s.soname' % d]} "
+              f"(bundled, resource dep/{d}, {res_sizes.get('dep/' + d, 0)} bytes)")
 
 
 if __name__ == '__main__':

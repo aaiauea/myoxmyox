@@ -44,6 +44,9 @@ int main(int argc, char **argv) {
     printf("VALID id=%s name=%s version=%s\n",
            myx_package_meta(pkg, "id"), myx_package_meta(pkg, "name"),
            myx_package_meta(pkg, "version"));
+    printf("schema=%d license=%s deps=%zu\n", myx_package_schema(pkg),
+           myx_package_license(pkg) ? myx_package_license(pkg) : "-",
+           myx_package_dep_count(pkg));
     const uint8_t *lib = NULL; size_t len = 0; const char *son = NULL; uint16_t ea = 0;
     if (myx_package_binary(pkg, abi, &lib, &len, &son, &ea))
         printf("binary %s: %zu bytes (first=%02x)\n", son, len, len ? lib[0] : 0);

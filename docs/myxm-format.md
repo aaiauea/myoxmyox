@@ -83,13 +83,148 @@ Well-known keys (all required unless marked optional):
 | `version`    | Semantic version `MAJOR.MINOR.PATCH`     | `1.0.0`                |
 | `author`     | Author name                              | `Myoxmyox`             |
 | `description`| Short description                         | `Walk your character.` |
-| `min_api`    | Minimum API level required (decimal u16) | `1`                    |
+| `min_api`    | Minimum API level required (decimal u16). `1` = V0.1 level, `2` = level that loads bundled dependencies (see "API level and bundled dependencies") | `1`                    |
 | `abis`       | Comma-separated supported ABIs           | `arm64-v8a,x86_64`     |
 | `perms`      | Comma-separated requested permissions     | `""` (may be empty)    |
 | `entry_abi`  | Game entry ABI version (decimal u16)     | `1`                    |
 
 `icon_ref` is intentionally **not** used: the icon is carried in the dedicated
 `ICON` section.
+
+### Metadata schema (schema 1 = V0.1, schema 2 = license and dependencies)
+
+The binary layout above is unchanged in schema 2. Schema 2 adds **optional
+METADATA keys** and is selected explicitly with `meta_schema`. See
+[ADR 0007](adr/0007-package-metadata-schema-2.md) for the versioning decision.
+
+| Key | Schema | Meaning |
+|-----|--------|---------|
+| `meta_schema` | 2 | `"2"` selects schema 2. `"1"` (or absence) selects V0.1 rules. Any other value is rejected. |
+| `license` | 2 (required) | License expression for the **game's own code** (SPDX-style, see below). |
+| `license_file` | 2 (optional) | Name of a RESOURCES entry of type `text` holding the full license text. The entry must exist and must be type `text`; `binary`, `png` and `other` are rejected. |
+| `deps` | 2 (required) | Comma-separated dependency names declared by the game. Empty value = no dependencies. |
+| `dep.<name>.version` | 2 (per dep) | `MAJOR`, `MAJOR.MINOR` or `MAJOR.MINOR.PATCH` (decimal). |
+| `dep.<name>.license` | 2 (per dep) | License expression of the dependency. |
+| `dep.<name>.soname` | 2 (per dep) | Bare shared-library file name (no `/`, must contain `.so`). |
+
+Rules:
+
+- **Reserved keys.** `license`, `license_file`, `deps` and any `dep.*` key are
+  reserved. A package that contains one without `meta_schema = "2"` is rejected,
+  so declarations are never silently ignored. (V0.1 never defined these keys;
+  packages that used them as free-form metadata must be re-packed.)
+- **Dependency name:** `[a-z0-9][a-z0-9_-]{0,31}`; no duplicates in `deps`.
+- **Dependency payload:** each declared dependency is **bundled**: its shared
+  library must be a RESOURCES entry of type `binary` named `dep/<name>`. The
+  launcher extracts it and loads it (`RTLD_GLOBAL`) before the game, so the
+  game's `DT_NEEDED` entry for the soname resolves to it. Only `bundled` is
+  defined in schema 2; system or network-fetched dependencies are not.
+- **Unknown `dep.<name>.<field>`** keys are rejected (no silent extension).
+- **ABI list:** in schema 2, `abis` must list exactly the ABIs that have a BINARY
+  entry, every name must be known (`arm64-v8a`, `x86_64`, `armeabi-v7a`), and no
+  name may repeat. V0.1 packages are not held to this rule.
+- **License expression syntax** (checked for syntax only, not against the SPDX
+  list):
+
+  ```
+  expr := term ( ("AND" | "OR") term )*
+  term := "(" expr ")" | id [ "WITH" id ]
+  id   := [A-Za-z0-9.+-]+        (AND, OR, WITH are not ids)
+  ```
+  Tokens are separated by single spaces; at most 255 bytes. Example:
+  `GPL-3.0-only AND (MIT OR Apache-2.0 WITH LLVM-exception)`.
+
+### What schema 2 verifies, and what it does not
+
+**Verified** (by `tools/myxm-pack`, `tools/myxm-inspect`, and the C parser; the
+C parser is authoritative):
+
+- every declared dependency has a valid name, version, license and soname, with
+  no duplicate names and no duplicate sonames;
+- every declared dependency has a bundled `binary` RESOURCES entry `dep/<name>`,
+  and every `dep.<name>.*` key belongs to a declared dependency;
+- `license_file`, when present, names a `text` resource;
+- `abis` matches the BINARY table exactly;
+- packages with dependencies declare `min_api >= 2` (see below).
+
+**Not verified** (the package format and the validators do not check these):
+
+- **ELF dependency closure.** The validators do not parse ELF files and do not
+  audit `DT_NEEDED` entries. A game or bundled dependency may need a library that
+  is neither declared nor bundled. That is detected only at launch, when the
+  dynamic linker fails and the launcher reports the missing soname and refuses to
+  start the game. Packages can pass validation and still fail to launch.
+- **Transitive dependencies.** A declared dependency's own `DT_NEEDED` entries
+  are not resolved from the package. They must be declared too.
+- **Payload contents.** Bundled payloads are checked for length and hash, not for
+  being valid shared objects. Invalid payloads fail at launch.
+- **Licence correctness.** Declared licenses are checked for syntax only. See
+  [docs/licensing.md](licensing.md).
+
+Nothing in schema 2 guarantees that every runtime dependency of a game is
+present. It guarantees that what the package *declares* is present and consistent.
+
+### Dependency loading (host launcher)
+
+The desktop host (`host_launcher`) handles schema-2 dependencies as follows:
+
+1. Validates the package (the rules above).
+2. Removes the regular files and symbolic links directly inside
+   `<save-root>/deps/` left by earlier runs. Symlinks are unlinked, never followed,
+   so nothing outside that directory is touched. Subdirectories are left in place,
+   and a directory on a dependency's path makes its extraction fail. It then writes
+   each bundled dependency to `<save-root>/deps/<soname>`.
+   Stale files are never loaded.
+3. Re-reads each extracted file and requires it to match the package payload
+   byte for byte. The sha256 it reports is that of the extracted file. A mismatch
+   stops the launch.
+4. In the supervised child, loads the dependencies **in the order listed in
+   `deps`**, each with `dlopen(RTLD_NOW | RTLD_GLOBAL)`. The game's `DT_NEEDED`
+   entries then match the preloaded libraries by soname.
+5. Stops at the first dependency that fails to load. It reports the dependency
+   name, soname and the dynamic linker's message, and exits non-zero. The game is
+   not loaded and no screenshot is written.
+
+Ordering limits: the metadata has **no dependency graph**. The launcher does not
+sort, does not infer edges from `DT_NEEDED`, and does not resolve transitive
+dependencies. If dependency B needs dependency A, the author must list A before
+B. Listing them the other way round fails at launch. Recursive dependency
+resolution is not supported in schema 2.
+
+### API level and bundled dependencies
+
+Bundled dependencies are only loaded by runtimes that implement this rule.
+Schema 2 uses the existing `min_api` field, with no format change:
+
+- A package with **one or more dependencies must declare `min_api` >= 2**. The
+  packer and the validators refuse it otherwise (`MYX_PKG_E_DEPENDENCY`).
+- A runtime with API level 1 (V0.1, and the Android app as built today) refuses
+  any package whose `min_api` is above its level (`MYX_PKG_E_API`). So it refuses
+  dependency packages instead of launching the game without its dependencies.
+- The desktop host has API level 2 and loads them.
+- Values `0` and `1` keep their V0.1 meaning. Every V0.1 runtime rejects
+  `min_api` above 1, so no package that could load before can change behaviour.
+  A value of `2` used to be refused everywhere, and now means "understands bundled
+  dependencies".
+
+Practical consequences:
+
+| Package | V0.1 / API-level-1 runtime | API-level-2 runtime (desktop host) |
+|---------|----------------------------|-------------------------------------|
+| V0.1 package (no `meta_schema`) | loads, as before | loads, as before |
+| Schema 2, license only, no dependencies, `min_api` 1 | loads; license declarations are ignored (no runtime behaviour depends on them) | loads; prints the declarations |
+| Schema 2, with dependencies, `min_api` 2 | **refused** (`MYX_PKG_E_API`), never launched without its dependencies | loads dependencies, then the game |
+| Schema 2, with dependencies, `min_api` 1 | cannot be produced: the packer and validators refuse it | same |
+
+**Recommendation for packaging:** any package with bundled dependencies must be
+built with `min_api` 2 and distributed only to runtimes that implement API level
+2 (the desktop host today; not Android until its launcher loads dependencies).
+
+**Limits of this guarantee:** it holds only for runtimes that enforce `min_api`
+as described here, which V0.1 runtimes do. A third-party reader that ignores
+`min_api` would still load the package, and so would the game without its
+dependencies. The guarantee also does not extend to license declarations, which
+a V0.1 runtime ignores by design.
 
 ### RESOURCES body
 
@@ -146,8 +281,9 @@ then: concatenated shared-library bytes
 6. No two sections overlap (sort by offset; reject overlaps).
 7. `package_sha256` matches recomputation with the field zeroed.
 8. Each section `hash[32]` matches its payload.
-9. METADATA present; required keys present; values valid UTF-8; `version` and
-   `min_api` parse; `abis` non-empty; duplicate keys rejected.
+9. METADATA present; required keys present; values valid UTF-8 without embedded
+   NUL bytes; `version` and `min_api` parse; `abis` non-empty; duplicate keys
+   rejected.
 10. `BINARY` present with ≥ 1 entry; at least one ABI supported by the runtime
     (`MYX_HOST_ABI` or the Android ABI); per-entry `entry_abi ≤
     MYX_SUPPORTED_ENTRY_ABI`. Resource/binary `data_offset + data_length` must
@@ -155,17 +291,41 @@ then: concatenated shared-library bytes
 11. No duplicate resource names.
 12. `icon` (PNG) optional but, if present, must be at least 1 byte and decodable
     by the PNG loader (soft check — format is reported, decode is lazy).
+13. Schema selection (see "Metadata schema"): reserved schema-2 keys require
+    `meta_schema = "2"`; `meta_schema` must be decimal, `1` or `2`; values above
+    2 are rejected with `MYX_PKG_E_VERSION`.
+14. Schema 2 only: `license` is required and is a valid license expression
+    (`MYX_PKG_E_LICENSE`); `license_file`, when present, names an existing
+    resource of type `text` (`MYX_PKG_E_LICENSE`).
+15. Schema 2 only: `deps` is required; each name is valid and unique; every
+    `dep.<name>.*` key belongs to a declared dependency and uses a known field
+    (`MYX_PKG_E_DEPENDENCY` / `MYX_PKG_E_METADATA`); each dependency has a valid
+    `version` and `soname`, a valid `license` (`MYX_PKG_E_LICENSE`), a unique
+    soname, and a bundled `binary` resource `dep/<name>`.
+16. Schema 2 only: `abis` lists exactly the ABIs present in BINARY, with known,
+    unique names (`MYX_PKG_E_ABI`).
+17. Schema 2 only: a package with one or more dependencies declares
+    `min_api >= 2` (`MYX_PKG_E_DEPENDENCY`). A runtime whose API level is below
+    `min_api` refuses it (`MYX_PKG_E_API`), as rule 10 already does.
 
 ## Compatibility / forward-compatibility
 
 - Unknown `section_type` values: validated by hash, otherwise ignored.
-- Unknown METADATA keys: ignored.
+- Unknown METADATA keys (keys that are neither V0.1 keys nor reserved schema-2
+keys): ignored.
 - `flags`/`reserved` bytes: must be zero in V0.1; non-zero is a soft warning,
   not a hard error (so future flags can be introduced).
 
 ## Tools
 
 - `tools/myxm-pack` — builds a `.myxm` from metadata + icon + resources + one or
-  more native libraries. Writes the format above and computes all hashes.
+  more native libraries. Validates schema declarations first (refuses to write
+  an invalid package), then writes the format above and computes all hashes.
 - `tools/myxm-inspect` — dumps and verifies a `.myxm` (header, sections, hashes,
-  metadata, ABI/API compatibility). Exits non-zero on any integrity failure.
+  metadata, ABI/API compatibility, and the schema 1/2 license and dependency
+  report). Exits non-zero on any integrity failure.
+- `tools/myxm_meta.py` — the schema rules shared by the packer and inspector.
+  The C parser (`package/myx_package.c`, `validate_schema`) is authoritative; the
+  test suite checks that both implementations accept and reject the same inputs.
+- `host_launcher --check` / `--run` print the license and dependency declarations
+  and load bundled dependencies (see the launcher section in `docs/building.md`).

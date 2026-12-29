@@ -257,9 +257,9 @@ static void test_malformed(void) {
                 const char *k = (const char *)buf + p; p += kl;
                 uint16_t vl = buf[p] | (buf[p + 1] << 8); p += 2;
                 if (kl == 7 && memcmp(k, "min_api", 7) == 0) {
-                    /* value must stay same length: '1' -> '2' (runtime level is
-                     * 1, so 2 > supported) */
-                    ((uint8_t *)buf + p)[0] = '2';
+                    /* value must stay same length: '1' -> '3' (the host parser
+                     * supports level 2, so 3 > supported) */
+                    ((uint8_t *)buf + p)[0] = '3';
                 }
                 p += vl;
             }
@@ -392,10 +392,307 @@ static void test_malformed(void) {
     free(buf);
 }
 
+/* ---- schema 2: license + dependency declarations ---------------------- */
+
+typedef struct { const char *k; const char *v; } kv_t;
+
+/* Build a schema-2 package. Each override (k, v) replaces the default value of
+ * key k; v == NULL removes the key; unknown keys are added. dep_res selects the
+ * RESOURCES entry "dep/libfoo": 0 none, 1 binary, 2 text (wrong type). */
+static int g_lic_type = MYX_RES_TEXT;   /* type of the LICENSE.txt resource */
+
+static uint8_t *build_v2(const kv_t *ov, size_t n_ov, int dep_res, size_t *out_len) {
+    static const kv_t defaults[] = {
+        { "id", "org.test.v2" }, { "name", "V2 Game" }, { "version", "2.0.0" },
+        { "author", "Tester" }, { "description", "schema 2" },
+        { "min_api", "2" }, { "abis", "x86_64" }, { "perms", "" }, { "entry_abi", "1" },
+        { "meta_schema", "2" }, { "license", "GPL-3.0-only" }, { "deps", "libfoo" },
+        { "dep.libfoo.version", "1.2.3" }, { "dep.libfoo.license", "MIT" },
+        { "dep.libfoo.soname", "libfoo.so" },
+    };
+    myx_pkg_builder *b = myx_pkg_builder_create();
+    size_t nd = sizeof(defaults) / sizeof(defaults[0]);
+    for (size_t i = 0; i < nd; i++) {
+        const char *v = defaults[i].v;
+        for (size_t j = 0; j < n_ov; j++)
+            if (strcmp(ov[j].k, defaults[i].k) == 0) v = ov[j].v;
+        if (v) myx_pkg_builder_set_meta(b, defaults[i].k, v);
+    }
+    for (size_t j = 0; j < n_ov; j++) {
+        int in_defaults = 0;
+        for (size_t i = 0; i < nd; i++) if (strcmp(ov[j].k, defaults[i].k) == 0) in_defaults = 1;
+        if (!in_defaults && ov[j].v) myx_pkg_builder_set_meta(b, ov[j].k, ov[j].v);
+    }
+    myx_pkg_builder_add_binary(b, MYX_ABI_X86_64, "libgame.so", 1, lib_bytes, sizeof(lib_bytes));
+    if (dep_res == 1)
+        myx_pkg_builder_add_resource(b, "dep/libfoo", MYX_RES_BINARY,
+                                     (const uint8_t *)"\x7f" "ELFdep", 7);
+    else if (dep_res == 2)
+        myx_pkg_builder_add_resource(b, "dep/libfoo", MYX_RES_TEXT, (const uint8_t *)"txt", 3);
+    myx_pkg_builder_add_resource(b, "LICENSE.txt", (myx_res_type)g_lic_type,
+                                 (const uint8_t *)"GPL text", 8);
+    uint8_t *buf = NULL; size_t len = 0;
+    int r = myx_pkg_builder_serialize(b, &buf, &len);
+    myx_pkg_builder_destroy(b);
+    if (r != MYX_PKG_OK) { free(buf); return NULL; }
+    if (out_len) *out_len = len;
+    return buf;
+}
+
+static int open_expect(const kv_t *ov, size_t n_ov, int dep_res) {
+    size_t len = 0;
+    uint8_t *buf = build_v2(ov, n_ov, dep_res, &len);
+    if (!buf) return -999;
+    int ec = 0;
+    int r = try_open(buf, len, MYX_ABI_X86_64, &ec);
+    free(buf);
+    return r;
+}
+
+static void test_schema2(void) {
+    /* ---- V0.1 compatibility ---- */
+    {
+        size_t len = 0;
+        uint8_t *buf = make_valid(&len);
+        myx_package *p = NULL; int ec = 0;
+        CHECK(buf && myx_package_open(buf, len, MYX_ABI_X86_64, &p, &ec) == MYX_PKG_OK,
+              "V0.1 package still opens");
+        CHECK(p && myx_package_schema(p) == 1, "V0.1 package reports schema 1");
+        CHECK(p && myx_package_license(p) == NULL && myx_package_dep_count(p) == 0,
+              "V0.1 package has no license/dependency declarations");
+        if (p) myx_package_close(p);
+        free(buf);
+    }
+    {
+        /* V0.1 manifests may list ABIs without a binary for each (example game);
+         * the ABI cross-check applies to schema 2 only. */
+        kv_t ov[] = { { "meta_schema", NULL }, { "license", NULL }, { "deps", NULL },
+                      { "dep.libfoo.version", NULL }, { "dep.libfoo.license", NULL },
+                      { "dep.libfoo.soname", NULL }, { "abis", "x86_64,arm64-v8a" } };
+        CHECK(open_expect(ov, sizeof ov / sizeof ov[0], 0) == MYX_PKG_OK,
+              "V0.1 package with unbacked ABI in abis still opens");
+    }
+
+    /* ---- valid schema 2 + accessors ---- */
+    {
+        kv_t ov[] = { { "license", "GPL-3.0-only AND (MIT OR Apache-2.0 WITH LLVM-exception)" },
+                      { "license_file", "LICENSE.txt" } };
+        size_t len = 0;
+        uint8_t *buf = build_v2(ov, 2, 1, &len);
+        myx_package *p = NULL; int ec = 0;
+        int r = buf ? myx_package_open(buf, len, MYX_ABI_X86_64, &p, &ec) : -1;
+        CHECK(r == MYX_PKG_OK, "valid schema-2 package opens");
+        if (p) {
+            CHECK(myx_package_schema(p) == 2, "schema-2 package reports schema 2");
+            const char *lic = myx_package_license(p);
+            CHECK(lic && strcmp(lic, "GPL-3.0-only AND (MIT OR Apache-2.0 WITH LLVM-exception)") == 0,
+                  "license expression exposed");
+            const char *lf = myx_package_license_file(p);
+            CHECK(lf && strcmp(lf, "LICENSE.txt") == 0, "license_file exposed");
+            CHECK(myx_package_dep_count(p) == 1, "one declared dependency");
+            const char *dn = NULL, *dv = NULL, *dl = NULL, *ds = NULL;
+            CHECK(myx_package_dep(p, 0, &dn, &dv, &dl, &ds) && strcmp(dn, "libfoo") == 0 &&
+                  strcmp(dv, "1.2.3") == 0 && strcmp(dl, "MIT") == 0 &&
+                  strcmp(ds, "libfoo.so") == 0, "dependency name/version/license/soname exposed");
+            CHECK(!myx_package_dep(p, 1, &dn, &dv, &dl, &ds), "dependency index out of range");
+            const uint8_t *rd = NULL; size_t rl = 0; myx_res_type rt = MYX_RES_OTHER;
+            CHECK(myx_package_resource(p, "dep/libfoo", &rd, &rl, &rt) && rt == MYX_RES_BINARY && rl == 7,
+                  "bundled dependency payload resolvable by dep/<name>");
+            myx_package_close(p);
+        }
+        free(buf);
+    }
+    {
+        /* explicit empty dependency list is valid */
+        kv_t ov[] = { { "deps", "" }, { "dep.libfoo.version", NULL }, { "dep.libfoo.license", NULL },
+                      { "dep.libfoo.soname", NULL } };
+        CHECK(open_expect(ov, 4, 0) == MYX_PKG_OK, "schema 2 with empty deps list accepted");
+    }
+
+    /* ---- license grammar ---- */
+    {
+        const char *good[] = { "MIT", "GPL-3.0-only", "LicenseRef-Proprietary",
+                               "MIT OR Apache-2.0", "(MIT)", "GPL-2.0+ WITH Classpath-exception-2.0" };
+        const char *bad[]  = { "", "GPL-3.0-only AND", "(MIT", "MIT)", "AND MIT", "MIT WITH",
+                               "MIT XOR X", "MIT / Apache", "MIT,Apache", "MIT OR OR X", "((MIT)" };
+        int ok_all = 1, bad_all = 1;
+        for (size_t i = 0; i < sizeof good / sizeof good[0]; i++) {
+            kv_t ov[] = { { "license", good[i] } };
+            if (open_expect(ov, 1, 1) != MYX_PKG_OK) { ok_all = 0; printf("  good license rejected: '%s'\n", good[i]); }
+        }
+        for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+            kv_t ov[] = { { "license", bad[i] } };
+            if (open_expect(ov, 1, 1) != MYX_PKG_E_LICENSE) { bad_all = 0; printf("  bad license accepted: '%s'\n", bad[i]); }
+        }
+        CHECK(ok_all, "well-formed license expressions accepted");
+        CHECK(bad_all, "malformed license expressions rejected (MYX_PKG_E_LICENSE)");
+    }
+    {
+        kv_t ov[] = { { "license", NULL } };
+        CHECK(open_expect(ov, 1, 1) == MYX_PKG_E_METADATA, "schema 2 without license rejected");
+    }
+    {
+        kv_t ov[] = { { "dep.libfoo.license", "MIT OR" } };
+        CHECK(open_expect(ov, 1, 1) == MYX_PKG_E_LICENSE, "malformed dependency license rejected");
+    }
+    {
+        kv_t ov[] = { { "dep.libfoo.license", NULL } };
+        CHECK(open_expect(ov, 1, 1) == MYX_PKG_E_LICENSE, "dependency without license rejected");
+    }
+    {
+        kv_t ov[] = { { "license_file", "NOPE.txt" } };
+        CHECK(open_expect(ov, 1, 1) == MYX_PKG_E_LICENSE, "license_file naming a missing resource rejected");
+    }
+
+    /* ---- dependency declarations ---- */
+    {
+        kv_t ov[] = { { "deps", NULL } };
+        CHECK(open_expect(ov, 1, 1) == MYX_PKG_E_METADATA, "schema 2 without deps key rejected");
+    }
+    {
+        kv_t ov[] = { { "deps", "libfoo," } };
+        CHECK(open_expect(ov, 1, 1) == MYX_PKG_E_DEPENDENCY, "empty entry in deps list rejected");
+    }
+    {
+        kv_t ov[] = { { "deps", "libfoo,libfoo" } };
+        CHECK(open_expect(ov, 1, 1) == MYX_PKG_E_DEPENDENCY, "duplicate dependency in deps list rejected");
+    }
+    {
+        kv_t ov[] = { { "deps", "Lib_Foo" } };
+        CHECK(open_expect(ov, 1, 1) == MYX_PKG_E_DEPENDENCY, "invalid dependency name rejected");
+    }
+    {
+        kv_t ov[] = { { "deps", "libfoo bar" } };
+        CHECK(open_expect(ov, 1, 1) == MYX_PKG_E_DEPENDENCY, "whitespace in deps list rejected");
+    }
+    {
+        kv_t ov[] = { { "dep.libfoo.version", NULL } };
+        CHECK(open_expect(ov, 1, 1) == MYX_PKG_E_DEPENDENCY, "dependency without version rejected");
+    }
+    {
+        kv_t ov[] = { { "dep.libfoo.version", "1.x" } };
+        CHECK(open_expect(ov, 1, 1) == MYX_PKG_E_DEPENDENCY, "non-numeric dependency version rejected");
+    }
+    {
+        kv_t ov[] = { { "dep.libfoo.soname", NULL } };
+        CHECK(open_expect(ov, 1, 1) == MYX_PKG_E_DEPENDENCY, "dependency without soname rejected");
+    }
+    {
+        kv_t ov[] = { { "dep.libfoo.soname", "../evil.so" } };
+        CHECK(open_expect(ov, 1, 1) == MYX_PKG_E_DEPENDENCY, "soname with path component rejected");
+    }
+    {
+        kv_t ov[] = { { "dep.libfoo.soname", "libfoo" } };
+        CHECK(open_expect(ov, 1, 1) == MYX_PKG_E_DEPENDENCY, "soname without .so rejected");
+    }
+    {
+        kv_t ov[] = { { "dep.ghost.version", "1.0.0" } };
+        CHECK(open_expect(ov, 1, 1) == MYX_PKG_E_DEPENDENCY, "dep.* key for undeclared dependency rejected");
+    }
+    {
+        kv_t ov[] = { { "dep.libfoo.source", "bundled" } };
+        CHECK(open_expect(ov, 1, 1) == MYX_PKG_E_METADATA, "unknown dependency field rejected");
+    }
+    {
+        kv_t ov[] = { { "deps", "libfoo,libbar" }, { "dep.libbar.version", "1.0.0" },
+                      { "dep.libbar.license", "MIT" }, { "dep.libbar.soname", "libfoo.so" } };
+        CHECK(open_expect(ov, 4, 1) == MYX_PKG_E_DEPENDENCY, "two dependencies with the same soname rejected");
+    }
+    CHECK(open_expect(NULL, 0, 0) == MYX_PKG_E_DEPENDENCY,
+          "bundled dependency without its resource rejected");
+    CHECK(open_expect(NULL, 0, 2) == MYX_PKG_E_DEPENDENCY,
+          "bundled dependency resource of wrong type rejected");
+
+    /* ---- license_file must reference a TEXT resource ---- */
+    {
+        g_lic_type = MYX_RES_TEXT;
+        kv_t ov[] = { { "license_file", "LICENSE.txt" } };
+        CHECK(open_expect(ov, 1, 1) == MYX_PKG_OK, "license_file naming a text resource accepted");
+    }
+    {
+        const int bad_types[] = { MYX_RES_OTHER, MYX_RES_PNG, MYX_RES_BINARY };
+        const char *names[] = { "other", "png", "binary" };
+        for (size_t i = 0; i < 3; i++) {
+            g_lic_type = bad_types[i];
+            kv_t ov[] = { { "license_file", "LICENSE.txt" } };
+            char label[96];
+            snprintf(label, sizeof label, "license_file naming a %s resource rejected", names[i]);
+            CHECK(open_expect(ov, 1, 1) == MYX_PKG_E_LICENSE, label);
+        }
+        g_lic_type = MYX_RES_TEXT;
+    }
+
+    /* ---- bundled dependencies require min_api >= 2 ---- */
+    {
+        kv_t ov[] = { { "min_api", "1" } };
+        CHECK(open_expect(ov, 1, 1) == MYX_PKG_E_DEPENDENCY,
+              "bundled dependencies with min_api 1 rejected (V0.1 level cannot load them)");
+    }
+    {
+        kv_t ov[] = { { "min_api", "3" } };
+        CHECK(open_expect(ov, 1, 1) == MYX_PKG_E_API,
+              "min_api above the host API level rejected");
+    }
+    {
+        /* license-only schema 2 has no dependencies: min_api 1 is allowed */
+        kv_t ov[] = { { "min_api", "1" }, { "deps", "" },
+                      { "dep.libfoo.version", NULL }, { "dep.libfoo.license", NULL },
+                      { "dep.libfoo.soname", NULL } };
+        CHECK(open_expect(ov, 5, 0) == MYX_PKG_OK,
+              "schema 2 license-only package with min_api 1 accepted");
+    }
+
+    /* ---- schema selection / reserved keys ---- */
+    {
+        kv_t ov[] = { { "meta_schema", "3" } };
+        CHECK(open_expect(ov, 1, 1) == MYX_PKG_E_VERSION, "unknown future meta_schema rejected");
+    }
+    {
+        kv_t ov[] = { { "meta_schema", "two" } };
+        CHECK(open_expect(ov, 1, 1) == MYX_PKG_E_METADATA, "non-numeric meta_schema rejected");
+    }
+    {
+        kv_t ov[] = { { "meta_schema", "1" } };
+        CHECK(open_expect(ov, 1, 1) == MYX_PKG_E_METADATA,
+              "meta_schema 1 contradicting schema-2 keys rejected");
+    }
+    {
+        kv_t ov[] = { { "meta_schema", NULL } };
+        CHECK(open_expect(ov, 1, 1) == MYX_PKG_E_METADATA,
+              "schema-2 keys without meta_schema rejected (not silently ignored)");
+    }
+    {
+        /* plain V0.1 metadata with meta_schema = 1 is fine */
+        kv_t ov[] = { { "meta_schema", "1" }, { "license", NULL }, { "deps", NULL },
+                      { "dep.libfoo.version", NULL }, { "dep.libfoo.license", NULL },
+                      { "dep.libfoo.soname", NULL } };
+        CHECK(open_expect(ov, 6, 0) == MYX_PKG_OK, "meta_schema 1 without schema-2 keys accepted");
+    }
+
+    /* ---- ABI cross-check (schema 2 only) ---- */
+    {
+        kv_t ov[] = { { "abis", "x86_64,arm64-v8a" } };
+        CHECK(open_expect(ov, 1, 1) == MYX_PKG_E_ABI, "abis lists ABI without binary rejected");
+    }
+    {
+        kv_t ov[] = { { "abis", "x86_64,mips" } };
+        CHECK(open_expect(ov, 1, 1) == MYX_PKG_E_ABI, "unknown ABI name in abis rejected");
+    }
+    {
+        kv_t ov[] = { { "abis", "x86_64,x86_64" } };
+        CHECK(open_expect(ov, 1, 1) == MYX_PKG_E_ABI, "duplicate ABI in abis rejected");
+    }
+    {
+        kv_t ov[] = { { "abis", "arm64-v8a" } };
+        CHECK(open_expect(ov, 1, 1) == MYX_PKG_E_ABI, "binary for ABI not listed in abis rejected");
+    }
+}
+
 int main(void) {
     test_roundtrip();
     test_builder_rejects();
     test_malformed();
+    test_schema2();
     if (failures) { printf("%d FAILURES\n", failures); return 1; }
     printf("package: all tests passed\n");
     return 0;

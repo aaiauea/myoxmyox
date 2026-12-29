@@ -49,7 +49,9 @@ typedef enum {
     MYX_PKG_E_ABI       = 12,  /* no binary for a supported ABI */
     MYX_PKG_E_DUP       = 13,  /* duplicate id (resource name / metadata key) */
     MYX_PKG_E_NOMEM     = 14,  /* allocation failure */
-    MYX_PKG_E_GENERIC   = 15
+    MYX_PKG_E_GENERIC   = 15,
+    MYX_PKG_E_LICENSE   = 16,  /* malformed license expression / license_file */
+    MYX_PKG_E_DEPENDENCY= 17   /* malformed or unresolved dependency declaration */
 } myx_pkg_error;
 
 typedef enum {
@@ -90,6 +92,29 @@ bool myx_package_binary(const myx_package *pkg, int abi,
 /* Resource lookup by name. Borrowed pointers. */
 bool myx_package_resource(const myx_package *pkg, const char *name,
                           const uint8_t **data, size_t *len, myx_res_type *type);
+
+/* ---- schema 2: license and dependency declarations (see docs/myxm-format.md)
+ * myx_package_schema() returns 1 for V0.1 packages (no declarations) and 2 for
+ * packages that declare `meta_schema = 2`. Accessors return NULL / 0 for V0.1. */
+#define MYX_PKG_SCHEMA_V1 1
+#define MYX_PKG_SCHEMA_V2 2
+#define MYX_PKG_MAX_DEPS  32
+/* Bundled dependency payloads are RESOURCES entries named MYX_PKG_DEP_RES_PREFIX + name. */
+#define MYX_PKG_DEP_RES_PREFIX "dep/"
+/* First min_api value whose runtimes load bundled dependencies. Packages with
+ * one or more dependencies must declare min_api >= this value. Values 0 and 1
+ * keep their V0.1 meaning. */
+#define MYX_PKG_DEPENDENCY_MIN_API 2
+
+int         myx_package_schema(const myx_package *pkg);
+const char *myx_package_license(const myx_package *pkg);      /* SPDX-style expression */
+const char *myx_package_license_file(const myx_package *pkg); /* resource name or NULL */
+size_t      myx_package_dep_count(const myx_package *pkg);
+bool        myx_package_dep(const myx_package *pkg, size_t idx, const char **name,
+                            const char **version, const char **license, const char **soname);
+
+/* SPDX-style license expression syntax check (syntax only, not SPDX list). */
+bool myx_license_expr_valid(const char *s);
 
 /* Extract the binary for `abi` to a file at `path`. Returns MYX_PKG_OK or error. */
 int myx_package_extract_binary(const myx_package *pkg, int abi, const char *path);
