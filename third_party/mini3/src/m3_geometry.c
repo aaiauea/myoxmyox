@@ -13,10 +13,11 @@ struct m3_mesh {
     m3_vec3* normals;   /* NULL if not provided */
     float* colors;      /* 3 floats per vertex, NULL if not provided */
     float* uvs;
+    float* alphas;      /* 1 float per vertex, NULL if not provided */
     uint32_t* indices;
 };
 
-static m3_mesh* mesh_create(const m3_mesh_desc* desc, const float* uvs) {
+static m3_mesh* mesh_create(const m3_mesh_desc* desc, const float* uvs, const float* alphas) {
     if (!desc || !desc->positions || !desc->indices || desc->vertex_count == 0 || desc->index_count == 0)
         return NULL;
     if (desc->index_count % 3 != 0) return NULL;
@@ -37,6 +38,7 @@ static m3_mesh* mesh_create(const m3_mesh_desc* desc, const float* uvs) {
         if (desc->colors) for (int c = 0; c < 3; c++)
             if (!isfinite(desc->colors[3*i+c])) return NULL;
         if (uvs && (!isfinite(uvs[2*i]) || !isfinite(uvs[2*i+1]))) return NULL;
+        if (alphas && !isfinite(alphas[i])) return NULL;
     }
 
     m3_mesh* mesh = calloc(1, sizeof(m3_mesh));
@@ -65,17 +67,26 @@ static m3_mesh* mesh_create(const m3_mesh_desc* desc, const float* uvs) {
         if (!mesh->uvs) { m3_mesh_destroy(mesh); return NULL; }
         memcpy(mesh->uvs, uvs, sizeof(float) * 2 * desc->vertex_count);
     }
+    if (alphas) {
+        mesh->alphas = malloc(sizeof(float) * desc->vertex_count);
+        if (!mesh->alphas) { m3_mesh_destroy(mesh); return NULL; }
+        memcpy(mesh->alphas, alphas, sizeof(float) * desc->vertex_count);
+    }
     return mesh;
 }
 
 /* Never inspect the appended field on the legacy entry point: callers may
  * initialize only the original six members, leaving uvs indeterminate. */
 m3_mesh* m3_mesh_create(const m3_mesh_desc* desc) {
-    return mesh_create(desc, NULL);
+    return mesh_create(desc, NULL, NULL);
 }
 
 m3_mesh* m3_mesh_create_with_uvs(const m3_mesh_desc* desc) {
-    return desc ? mesh_create(desc, desc->uvs) : NULL;
+    return desc ? mesh_create(desc, desc->uvs, NULL) : NULL;
+}
+
+m3_mesh* m3_mesh_create_full(const m3_mesh_desc* desc) {
+    return desc ? mesh_create(desc, desc->uvs, desc->alphas) : NULL;
 }
 
 void m3_mesh_destroy(m3_mesh* mesh) {
@@ -84,6 +95,7 @@ void m3_mesh_destroy(m3_mesh* mesh) {
     free(mesh->normals);
     free(mesh->colors);
     free(mesh->uvs);
+    free(mesh->alphas);
     free(mesh->indices);
     free(mesh);
 }
@@ -95,6 +107,7 @@ const m3_vec3* m3_mesh_positions(const m3_mesh* mesh) { return mesh ? mesh->posi
 const m3_vec3* m3_mesh_normals(const m3_mesh* mesh) { return mesh ? mesh->normals : NULL; }
 const float* m3_mesh_colors(const m3_mesh* mesh) { return mesh ? mesh->colors : NULL; }
 const float* m3_mesh_uvs(const m3_mesh* mesh) { return mesh ? mesh->uvs : NULL; }
+const float*       m3_mesh_alphas(const m3_mesh* mesh) { return mesh ? mesh->alphas : NULL; }
 const uint32_t* m3_mesh_indices(const m3_mesh* mesh) { return mesh ? mesh->indices : NULL; }
 
 int m3_mesh_compute_smooth_normals(m3_mesh* mesh) {

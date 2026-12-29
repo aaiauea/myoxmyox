@@ -38,6 +38,8 @@ typedef struct {
     size_t index_count;          /* should be a multiple of 3 */
     const float* uvs;            /* optional interleaved U,V; 2 per vertex;
                                  * used ONLY by m3_mesh_create_with_uvs() */
+    const float* alphas;         /* optional per-vertex alpha, 1 per vertex;
+                                 * used ONLY by m3_mesh_create_full() */
 } m3_mesh_desc;
 
 /* Legacy constructor: reads only the original six descriptor fields and
@@ -51,6 +53,10 @@ m3_mesh* m3_mesh_create(const m3_mesh_desc* desc);
  * Nonfinite UVs are rejected; finite UVs outside [0,1] allow wrapping.
  * Like m3_mesh_create(), returns NULL on invalid input/allocation failure. */
 m3_mesh* m3_mesh_create_with_uvs(const m3_mesh_desc* desc);
+/* Full constructor: like create_with_uvs, plus desc->alphas (NULL = none;
+ * backends then treat every vertex alpha as 1). Local Myoxmyox extension
+ * for particles/decals. Initialize ALL fields with {0}/designated init. */
+m3_mesh* m3_mesh_create_full(const m3_mesh_desc* desc);
 void     m3_mesh_destroy(m3_mesh* mesh); /* accepts NULL */
 
 /* Accessors (const views into the mesh — do not free or mutate). */
@@ -61,6 +67,7 @@ const m3_vec3*      m3_mesh_positions(const m3_mesh* mesh);
 const m3_vec3*      m3_mesh_normals(const m3_mesh* mesh); /* NULL if none */
 const float*        m3_mesh_colors(const m3_mesh* mesh);  /* NULL if none */
 const float*       m3_mesh_uvs(const m3_mesh* mesh); /* NULL if none */
+const float*       m3_mesh_alphas(const m3_mesh* mesh); /* NULL if none */
 const uint32_t*     m3_mesh_indices(const m3_mesh* mesh);
 
 /* ---- smoothed normals ---- */
