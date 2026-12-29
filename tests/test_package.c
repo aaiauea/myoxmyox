@@ -257,9 +257,9 @@ static void test_malformed(void) {
                 const char *k = (const char *)buf + p; p += kl;
                 uint16_t vl = buf[p] | (buf[p + 1] << 8); p += 2;
                 if (kl == 7 && memcmp(k, "min_api", 7) == 0) {
-                    /* value must stay same length: '1' -> '2' (runtime level is
-                     * 1, so 2 > supported) */
-                    ((uint8_t *)buf + p)[0] = '2';
+                    /* value must stay same length: '1' -> '3' (the host parser
+                     * supports level 2, so 3 > supported) */
+                    ((uint8_t *)buf + p)[0] = '3';
                 }
                 p += vl;
             }
@@ -399,11 +399,13 @@ typedef struct { const char *k; const char *v; } kv_t;
 /* Build a schema-2 package. Each override (k, v) replaces the default value of
  * key k; v == NULL removes the key; unknown keys are added. dep_res selects the
  * RESOURCES entry "dep/libfoo": 0 none, 1 binary, 2 text (wrong type). */
+static int g_lic_type = MYX_RES_TEXT;   /* type of the LICENSE.txt resource */
+
 static uint8_t *build_v2(const kv_t *ov, size_t n_ov, int dep_res, size_t *out_len) {
     static const kv_t defaults[] = {
         { "id", "org.test.v2" }, { "name", "V2 Game" }, { "version", "2.0.0" },
         { "author", "Tester" }, { "description", "schema 2" },
-        { "min_api", "1" }, { "abis", "x86_64" }, { "perms", "" }, { "entry_abi", "1" },
+        { "min_api", "2" }, { "abis", "x86_64" }, { "perms", "" }, { "entry_abi", "1" },
         { "meta_schema", "2" }, { "license", "GPL-3.0-only" }, { "deps", "libfoo" },
         { "dep.libfoo.version", "1.2.3" }, { "dep.libfoo.license", "MIT" },
         { "dep.libfoo.soname", "libfoo.so" },
@@ -427,7 +429,8 @@ static uint8_t *build_v2(const kv_t *ov, size_t n_ov, int dep_res, size_t *out_l
                                      (const uint8_t *)"\x7f" "ELFdep", 7);
     else if (dep_res == 2)
         myx_pkg_builder_add_resource(b, "dep/libfoo", MYX_RES_TEXT, (const uint8_t *)"txt", 3);
-    myx_pkg_builder_add_resource(b, "LICENSE.txt", MYX_RES_TEXT, (const uint8_t *)"GPL text", 8);
+    myx_pkg_builder_add_resource(b, "LICENSE.txt", (myx_res_type)g_lic_type,
+                                 (const uint8_t *)"GPL text", 8);
     uint8_t *buf = NULL; size_t len = 0;
     int r = myx_pkg_builder_serialize(b, &buf, &len);
     myx_pkg_builder_destroy(b);
@@ -599,6 +602,45 @@ static void test_schema2(void) {
           "bundled dependency without its resource rejected");
     CHECK(open_expect(NULL, 0, 2) == MYX_PKG_E_DEPENDENCY,
           "bundled dependency resource of wrong type rejected");
+
+    /* ---- license_file must reference a TEXT resource ---- */
+    {
+        g_lic_type = MYX_RES_TEXT;
+        kv_t ov[] = { { "license_file", "LICENSE.txt" } };
+        CHECK(open_expect(ov, 1, 1) == MYX_PKG_OK, "license_file naming a text resource accepted");
+    }
+    {
+        const int bad_types[] = { MYX_RES_OTHER, MYX_RES_PNG, MYX_RES_BINARY };
+        const char *names[] = { "other", "png", "binary" };
+        for (size_t i = 0; i < 3; i++) {
+            g_lic_type = bad_types[i];
+            kv_t ov[] = { { "license_file", "LICENSE.txt" } };
+            char label[96];
+            snprintf(label, sizeof label, "license_file naming a %s resource rejected", names[i]);
+            CHECK(open_expect(ov, 1, 1) == MYX_PKG_E_LICENSE, label);
+        }
+        g_lic_type = MYX_RES_TEXT;
+    }
+
+    /* ---- bundled dependencies require min_api >= 2 ---- */
+    {
+        kv_t ov[] = { { "min_api", "1" } };
+        CHECK(open_expect(ov, 1, 1) == MYX_PKG_E_DEPENDENCY,
+              "bundled dependencies with min_api 1 rejected (V0.1 level cannot load them)");
+    }
+    {
+        kv_t ov[] = { { "min_api", "3" } };
+        CHECK(open_expect(ov, 1, 1) == MYX_PKG_E_API,
+              "min_api above the host API level rejected");
+    }
+    {
+        /* license-only schema 2 has no dependencies: min_api 1 is allowed */
+        kv_t ov[] = { { "min_api", "1" }, { "deps", "" },
+                      { "dep.libfoo.version", NULL }, { "dep.libfoo.license", NULL },
+                      { "dep.libfoo.soname", NULL } };
+        CHECK(open_expect(ov, 5, 0) == MYX_PKG_OK,
+              "schema 2 license-only package with min_api 1 accepted");
+    }
 
     /* ---- schema selection / reserved keys ---- */
     {

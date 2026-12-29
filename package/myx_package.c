@@ -21,7 +21,12 @@ static char *xstrdup(const char *s) {
 #define MYX_PKG_MAGIC2 'X'
 #define MYX_PKG_MAGIC3 'M'
 
-/* Runtime API level the launcher supports (see docs/myxm-format.md). */
+/* Runtime API level this parser build supports (see docs/myxm-format.md).
+ * 1 = V0.1 runtimes (Android today). 2 = runtimes that load bundled schema-2
+ * dependencies; the desktop host is built with 2 (see CMakeLists.txt). Packages
+ * with bundled dependencies require min_api >= MYX_PKG_DEPENDENCY_MIN_API, so a
+ * runtime below that level refuses them with MYX_PKG_E_API instead of loading
+ * the game without its dependencies. */
 #ifndef MYX_RUNTIME_API_LEVEL
 #define MYX_RUNTIME_API_LEVEL 1
 #endif
@@ -315,7 +320,11 @@ static int validate_schema(myx_package *pkg) {
     if (!myx_license_expr_valid(lic)) return MYX_PKG_E_LICENSE;
 
     const char *lf = myx_package_meta(pkg, "license_file");
-    if (lf && (!*lf || !find_res(pkg, lf))) return MYX_PKG_E_LICENSE;
+    if (lf) {
+        /* must name an existing TEXT resource: binary/PNG/other are refused */
+        const struct res *lr = find_res(pkg, lf);
+        if (!*lf || !lr || lr->type != MYX_RES_TEXT) return MYX_PKG_E_LICENSE;
+    }
 
     const char *deps = myx_package_meta(pkg, "deps");
     if (!deps) return MYX_PKG_E_METADATA;            /* required: "" = none */
@@ -386,6 +395,14 @@ static int validate_schema(myx_package *pkg) {
         snprintf(rname, sizeof rname, "%s%s", MYX_PKG_DEP_RES_PREFIX, dd->name);
         const struct res *r = find_res(pkg, rname);
         if (!r || r->type != MYX_RES_BINARY) return MYX_PKG_E_DEPENDENCY;
+    }
+
+    /* A package that bundles dependencies must declare an API level that
+     * understands them. Lower levels refuse it (MYX_PKG_E_API) rather than
+     * launching the game without its dependencies. */
+    if (n > 0) {
+        unsigned long ma = strtoul(myx_package_meta(pkg, "min_api"), NULL, 10);
+        if (ma < MYX_PKG_DEPENDENCY_MIN_API) return MYX_PKG_E_DEPENDENCY;
     }
 
     const char *abis = myx_package_meta(pkg, "abis");

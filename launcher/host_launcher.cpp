@@ -21,6 +21,7 @@
 #include "myx_runtime.h"
 #include "myx_game_api.h"
 #include "myx_package.h"
+#include "sha256.h"
 #include "myx_character.h"
 #include "myx_character_store.h"
 
@@ -32,6 +33,7 @@
 #include <dlfcn.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <dirent.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -57,7 +59,7 @@ static void ensure_character(const char *char_dir) {
 /* A declared, bundled dependency: extracted to disk by the parent, preloaded by
  * the child (RTLD_GLOBAL) so the game's DT_NEEDED entry resolves to it by soname. */
 struct dep_load {
-    std::string name, version, license, soname, path;
+    std::string name, version, license, soname, path, digest;
 };
 
 /* Print the license and dependency declarations of a validated package. */
@@ -78,13 +80,40 @@ static void print_declarations(const myx_package *pkg) {
     }
 }
 
-/* Write each bundled dependency to <save_root>/deps/<soname>. */
+/* Remove every regular file directly inside `dir`. The directory is owned by
+ * the launcher: anything left by an earlier run (a previous package's
+ * dependency, or a file that was replaced on disk) must never be loaded. */
+static void clear_dir_files(const std::string &dir) {
+    DIR *d = opendir(dir.c_str());
+    if (!d) return;
+    while (struct dirent *e = readdir(d)) {
+        if (e->d_name[0] == '.') continue;
+        std::string p = dir + "/" + e->d_name;
+        struct stat st;
+        if (lstat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode)) unlink(p.c_str());
+    }
+    closedir(d);
+}
+
+static std::string hex_digest(const uint8_t *data, size_t len) {
+    uint8_t h[MYX_SHA256_DIGEST_SIZE];
+    myx_sha256(data, len, h);
+    static const char *hx = "0123456789abcdef";
+    std::string out;
+    for (size_t i = 0; i < sizeof h; i++) { out += hx[h[i] >> 4]; out += hx[h[i] & 15]; }
+    return out;
+}
+
+/* Write each bundled dependency to <save_root>/deps/<soname>, after clearing
+ * stale files from earlier runs. Declaration order is kept: the metadata has no
+ * dependency graph, so the launcher loads in the order `deps` lists them. */
 static bool extract_dependencies(const myx_package *pkg, const char *save_root,
                                  std::vector<dep_load> &out) {
     size_t n = myx_package_dep_count(pkg);
-    if (n == 0) return true;
     std::string dir = std::string(save_root) + "/deps";
     mkdir_one(dir.c_str());
+    clear_dir_files(dir);
+    if (n == 0) return true;
     for (size_t i = 0; i < n; i++) {
         const char *name, *ver, *lic, *so;
         if (!myx_package_dep(pkg, i, &name, &ver, &lic, &so)) return false;
@@ -97,11 +126,18 @@ static bool extract_dependencies(const myx_package *pkg, const char *save_root,
         dep_load d;
         d.name = name; d.version = ver; d.license = lic; d.soname = so;
         d.path = dir + "/" + so;
+        unlink(d.path.c_str());   /* never write through a stale entry */
         FILE *f = fopen(d.path.c_str(), "wb");
         if (!f) { fprintf(stderr, "cannot write dependency %s\n", d.path.c_str()); return false; }
         size_t w = fwrite(data, 1, len, f);
-        fclose(f);
-        if (w != len) { fprintf(stderr, "short write for dependency %s\n", d.path.c_str()); return false; }
+        int closed = fclose(f);
+        if (w != len || closed != 0) {
+            fprintf(stderr, "short write for dependency %s\n", d.path.c_str());
+            return false;
+        }
+        d.digest = hex_digest(data, len);
+        printf("Extracted dependency '%s' (%zu bytes, sha256 %s)\n",
+               name, len, d.digest.c_str());
         out.push_back(d);
     }
     return true;
@@ -123,8 +159,9 @@ static int run_game_child(const char *lib_path, int frames, const char *out_png,
                     d.name.c_str(), d.soname.c_str(), dlerror());
             return 4;
         }
-        printf("Loaded dependency '%s' %s (%s, license %s)\n",
-               d.name.c_str(), d.version.c_str(), d.soname.c_str(), d.license.c_str());
+        printf("Loaded dependency '%s' %s (%s, license %s, sha256 %s)\n",
+               d.name.c_str(), d.version.c_str(), d.soname.c_str(), d.license.c_str(),
+               d.digest.c_str());
     }
     fflush(stdout);
 

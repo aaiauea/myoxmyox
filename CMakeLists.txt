@@ -77,6 +77,10 @@ add_library(myx_package STATIC
   package/sha256.c
 )
 target_include_directories(myx_package PUBLIC ${CMAKE_SOURCE_DIR}/package)
+# The desktop host loads bundled schema-2 dependencies, so it is API level 2.
+# Android compiles package/myx_package.c itself (platform/android/.../CMakeLists.txt)
+# and keeps the default level 1, so it refuses packages that bundle dependencies.
+target_compile_definitions(myx_package PRIVATE MYX_RUNTIME_API_LEVEL=2)
 
 # ---------------------------------------------------------------- character (C++)
 add_library(myx_character STATIC

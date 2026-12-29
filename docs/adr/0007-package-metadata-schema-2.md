@@ -62,20 +62,43 @@ change it; the new tests assert it.
 - `format_version` is bumped only if the binary layout changes. Schema 2 does
   not bump it.
 
-## Known limitation: V0.1 runtimes
+## Amendment (2026-12-29, corrective review): API level for bundled dependencies
 
-A V0.1 runtime treats unknown METADATA keys as ignorable, so it accepts a
-schema-2 package without enforcing or showing its declarations. A game with a
-bundled dependency may then fail at dlopen with a linker error. Two mitigations
-were considered:
+The original decision left V0.1 runtimes able to load a schema-2 package without
+its dependencies. This amendment closes that gap using the existing `min_api`
+field. No format change is needed.
 
-- Raise `min_api` to `2` for schema-2 packages. This is the mechanism V0.1
-  already uses to refuse packages from the future, but `min_api` describes the
-  Game API level. Schema and API level are separate concerns, so the mitigation
-  is deferred until the runtime is released with an API-level bump of its own.
-- Put declarations in a new BINARY-like section type. Rejected: old readers skip
-  unknown section types, so this would be a silent failure, and it would need a
-  `format_version` bump.
+Options considered:
+
+1. **Refuse all schema-2 packages in V0.1 runtimes via `format_version` 2.**
+   Rejected: breaks the V0.1 reader for all packages, including license-only ones
+   that are safe to load.
+2. **A new METADATA key such as `requires = bundled-deps`.** Rejected for now:
+   it adds a format concept when `min_api` already expresses "minimum runtime
+   capability".
+3. **Use `min_api` with a new level.** Chosen. Level 2 means "the runtime loads
+   bundled schema-2 dependencies". The rules:
+   - A package with one or more dependencies must declare `min_api >= 2`. The
+     packer and every validator enforce this (`MYX_PKG_E_DEPENDENCY`).
+   - Level-1 runtimes already refuse `min_api` above 1 (`MYX_PKG_E_API`), so they
+     refuse dependency packages instead of loading them without their dependencies.
+   - The desktop host is built at level 2 (`MYX_RUNTIME_API_LEVEL=2`, applied to
+     the `myx_package` target only). Android compiles `package/myx_package.c`
+     itself and keeps level 1, so it refuses dependency packages until its
+     launcher loads dependencies.
+   - Existing values are not changed in meaning. Level 1 still means V0.1.
+     Before this amendment, every runtime refused `min_api` 2, so no package that
+     could load before changes behaviour.
+
+Limits: the guarantee depends on runtimes enforcing `min_api`, as V0.1 runtimes
+do. A reader that ignores `min_api` is outside the guarantee. License declarations
+are not covered by the guarantee: a V0.1 runtime ignores them, and that is
+harmless because no runtime behaviour depends on them.
+
+Verification: `tests/test_package.c` (level-2 parser), and `tests/test_package_schema.py`
+through `myxm_check_api1`, a parser built at level 1 from the same sources. The
+latter shows that a level-1 runtime refuses a dependency package with `E_API`,
+and accepts a license-only package.
 
 ## Alternatives rejected
 
@@ -91,10 +114,12 @@ were considered:
 ## Consequences
 
 - Schema-2 packages are backward compatible for installed V0.1 runtimes at the
-  byte level. The limitation above applies to games that use the new features.
+  byte level. Packages with bundled dependencies are refused by V0.1 runtimes
+  (see the amendment). License-only schema-2 packages load unchanged.
 - The packer refuses invalid manifests, so a bad package is not produced by the
   supported tool path.
 - Tests: `tests/test_package.c` (C matrix), `tests/test_package_schema.py`
-  (packer, inspector, launcher, parity and isolation).
+  (packer, inspector, launcher dependency loading, level-1 compatibility, parity,
+  and isolation).
 - Legal meaning of the declarations is out of scope. `docs/licensing.md`
   explains what the metadata does and does not establish.

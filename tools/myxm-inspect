@@ -20,6 +20,8 @@ SEC_ENTRY = 44
 SEC = {1: 'METADATA', 2: 'ICON', 3: 'RESOURCES', 4: 'BINARY'}
 ABI_NAME = {0: 'arm64-v8a', 1: 'x86_64', 2: 'armeabi-v7a'}
 RES_NAME = {0: 'other', 1: 'png', 2: 'text', 3: 'binary'}
+# API level of the desktop host (host_launcher built with MYX_RUNTIME_API_LEVEL=2).
+DESKTOP_API_LEVEL = 2
 
 
 def sha256(b):
@@ -121,8 +123,8 @@ def main():
         entry_abi = int(meta['entry_abi'])
     except ValueError:
         fail("min_api/entry_abi must be decimal integers")
-    if min_api > 1:
-        fail(f"game requires API {min_api}, this app supports 1")
+    if min_api > DESKTOP_API_LEVEL:
+        fail(f"game requires API {min_api}, this app supports {DESKTOP_API_LEVEL}")
     if entry_abi > 1:
         fail(f"game entry ABI {entry_abi} unsupported")
 
@@ -207,7 +209,8 @@ def print_declarations(meta, res_sizes):
     print("  schema: 2")
     print(f"  license: {meta['license']}")
     if 'license_file' in meta:
-        print(f"  license_file: {meta['license_file']} (resource, {res_sizes.get(meta['license_file'], 0)} bytes)")
+        lf = meta['license_file']
+        print(f"  license_file: {lf} (resource type text, {res_sizes.get(lf, 0)} bytes)")
     names = [d for d in meta['deps'].split(',') if d] if meta['deps'] else []
     if not names:
         print("  dependencies: none declared")

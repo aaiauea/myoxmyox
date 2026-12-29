@@ -53,10 +53,26 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-Package-format regression tests (V0.1 compatibility, schema 2 license and
-dependency declarations, bundled-dependency loading, and engine-isolation checks)
-run as `package`, `e2e_interop`, `host_e2e` and `package_schema`. See
-[docs/myxm-format.md](myxm-format.md) and [docs/adr/0007-package-metadata-schema-2.md](adr/0007-package-metadata-schema-2.md).
+Package-format regression tests run as `package`, `e2e_interop`, `host_e2e` and
+`package_schema`. They cover V0.1 compatibility, schema-2 license and dependency
+declarations, the API-level rule for bundled dependencies (checked against a
+level-1 parser build), bundled-dependency loading (multiple dependencies, load
+order, failure reporting, stale files), and engine-isolation checks. See
+[docs/myxm-format.md](myxm-format.md) and
+[docs/adr/0007-package-metadata-schema-2.md](adr/0007-package-metadata-schema-2.md).
+
+The `package_schema` test fixtures are plain C shared libraries built by CMake.
+`libmyx_test_dep_b.so` depends on `libmyx_test_dep_a.so`, and its RUNPATH is
+dropped, so the order tests are meaningful. The Linux `-Wl,-soname` link flag is
+used to give fixtures explicit sonames.
+
+Launcher dependency behaviour: bundled dependencies are extracted to
+`<save-root>/deps/`, where earlier files are cleared first, then loaded in the
+order listed in the package metadata, before the game. The metadata has no
+dependency graph, so the launcher does not reorder or resolve transitive
+dependencies. A failed load stops the launch before the game is loaded.
+The launcher does **not** audit ELF `DT_NEEDED` entries. A dependency that is
+missing from the package fails at launch with the dynamic linker's message.
 
 This builds:
 

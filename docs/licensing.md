@@ -155,7 +155,12 @@ the declarations. The validator does **not** check:
 - whether a license identifier is an official SPDX identifier (it checks syntax only),
 - whether a declared license is correct or complete,
 - whether licenses are compatible with one another, or with GPL-3.0-only,
-- whether the engine and a game form a single work.
+- whether the engine and a game form a single work,
+- whether every native library a game needs is declared. The validators do not
+  parse ELF files or audit `DT_NEEDED`. A missing library is detected only at
+  launch (see [docs/myxm-format.md](myxm-format.md#what-schema-2-verifies-and-what-it-does-not)).
+  Declaring a dependency therefore does not prove that the dependency set is
+  complete, and does not establish what any bundled library is licensed under.
 
 ## 7. Summary of open items
 

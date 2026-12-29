@@ -24,6 +24,10 @@ DEP_FIELDS = ("version", "license", "soname")
 ABI_NAMES = {"arm64-v8a": 0, "x86_64": 1, "armeabi-v7a": 2}
 DEP_RES_PREFIX = "dep/"
 RES_BINARY = "binary"
+RES_TEXT = "text"
+# First min_api whose runtimes load bundled dependencies (mirrors
+# MYX_PKG_DEPENDENCY_MIN_API in package/myx_package.h).
+DEPENDENCY_MIN_API = 2
 
 _DEP_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z")
 _VERSION_RE = re.compile(r"^[0-9]+(\.[0-9]+){0,2}\Z")
@@ -139,8 +143,10 @@ def validate_metadata(meta, binaries, resources):
 
     if "license_file" in meta:
         lf = meta["license_file"]
-        if not lf or resources.get(lf) is None:
+        if not lf or lf not in resources:
             errors.append("license_file %r does not name a RESOURCES entry" % lf)
+        elif resources[lf] != RES_TEXT:
+            errors.append("license_file %r must be a text resource, not %s" % (lf, resources[lf]))
 
     if "deps" not in meta:
         return errors + ["schema 2 requires a 'deps' key (empty value = no dependencies)"]
@@ -170,6 +176,15 @@ def validate_metadata(meta, binaries, resources):
             errors.append("%s refers to an undeclared dependency" % k)
         elif field not in DEP_FIELDS:
             errors.append("unknown dependency field in %r" % k)
+
+    if names:
+        try:
+            min_api = int(meta.get("min_api", "0"))
+        except ValueError:
+            min_api = 0
+        if min_api < DEPENDENCY_MIN_API:
+            errors.append("packages with bundled dependencies require min_api >= %d "
+                          "(got %s)" % (DEPENDENCY_MIN_API, meta.get("min_api")))
 
     sonames = []
     for name in names:

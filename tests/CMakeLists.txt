@@ -22,6 +22,16 @@ add_test(NAME package COMMAND test_package)
 add_executable(myxm_check test_package_e2e.c)
 target_link_libraries(myxm_check PRIVATE myx_package)
 
+# The same parser built at API level 1, i.e. what a V0.1 runtime (and today's
+# Android app) does. Used to check that such runtimes refuse schema-2 packages
+# that bundle dependencies instead of loading them without their dependencies.
+add_executable(myxm_check_api1 test_package_e2e.c
+  ${CMAKE_SOURCE_DIR}/package/myx_package.c
+  ${CMAKE_SOURCE_DIR}/package/myx_package_write.c
+  ${CMAKE_SOURCE_DIR}/package/sha256.c)
+target_include_directories(myxm_check_api1 PRIVATE ${CMAKE_SOURCE_DIR}/package)
+target_compile_definitions(myxm_check_api1 PRIVATE MYX_RUNTIME_API_LEVEL=1)
+
 # ---------------------------------------------------------------- character
 add_executable(test_character test_character.cpp)
 target_link_libraries(test_character PRIVATE myx_character)
@@ -43,9 +53,25 @@ add_library(crash_game MODULE crash_game.c)
 set_target_properties(crash_game PROPERTIES PREFIX "lib")
 target_include_directories(crash_game PRIVATE ${CMAKE_SOURCE_DIR}/game_api)
 
-# bundled-dependency fixture for the schema-2 launcher test (plain C, no engine)
+# Bundled-dependency fixtures for the schema-2 launcher tests (plain C, no
+# engine). Each has an explicit SONAME so DT_NEEDED matches the declared soname.
+# libmyx_test_dep_b.so calls into libmyx_test_dep_a.so, so it has its own
+# DT_NEEDED entry. Its build-tree RUNPATH is dropped so that A is only found if
+# the launcher loaded it first (otherwise the order test would pass for the
+# wrong reason).
 add_library(myx_test_dep SHARED test_dep.c)
-set_target_properties(myx_test_dep PROPERTIES C_STANDARD 11 POSITION_INDEPENDENT_CODE ON)
+set_target_properties(myx_test_dep PROPERTIES C_STANDARD 11 POSITION_INDEPENDENT_CODE ON
+  LINK_FLAGS "-Wl,-soname,libmyx_test_dep.so")
+
+add_library(myx_test_dep_a SHARED test_dep_a.c)
+set_target_properties(myx_test_dep_a PROPERTIES C_STANDARD 11 POSITION_INDEPENDENT_CODE ON
+  LINK_FLAGS "-Wl,-soname,libmyx_test_dep_a.so")
+
+add_library(myx_test_dep_b SHARED test_dep_b.c)
+target_link_libraries(myx_test_dep_b PRIVATE myx_test_dep_a)
+set_target_properties(myx_test_dep_b PROPERTIES C_STANDARD 11 POSITION_INDEPENDENT_CODE ON
+  SKIP_BUILD_RPATH ON
+  LINK_FLAGS "-Wl,-soname,libmyx_test_dep_b.so")
 
 # ---------------------------------------------------------------- e2e (python)
 add_test(NAME e2e_interop
@@ -71,8 +97,11 @@ add_test(NAME package_schema
           --pack ${CMAKE_SOURCE_DIR}/tools/myxm-pack
           --inspect ${CMAKE_SOURCE_DIR}/tools/myxm-inspect
           --check $<TARGET_FILE:myxm_check>
+          --check-api1 $<TARGET_FILE:myxm_check_api1>
           --game-so $<TARGET_FILE:hello_character>
-          --dep-so $<TARGET_FILE:myx_test_dep>)
+          --dep-so $<TARGET_FILE:myx_test_dep>
+          --dep-a-so $<TARGET_FILE:myx_test_dep_a>
+          --dep-b-so $<TARGET_FILE:myx_test_dep_b>)
 set_tests_properties(package_schema PROPERTIES TIMEOUT 300)
 
 # Upstream Mini3 regression suite from the pinned revision. The Myoxmyox

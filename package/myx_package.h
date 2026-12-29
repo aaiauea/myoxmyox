@@ -101,6 +101,10 @@ bool myx_package_resource(const myx_package *pkg, const char *name,
 #define MYX_PKG_MAX_DEPS  32
 /* Bundled dependency payloads are RESOURCES entries named MYX_PKG_DEP_RES_PREFIX + name. */
 #define MYX_PKG_DEP_RES_PREFIX "dep/"
+/* First min_api value whose runtimes load bundled dependencies. Packages with
+ * one or more dependencies must declare min_api >= this value. Values 0 and 1
+ * keep their V0.1 meaning. */
+#define MYX_PKG_DEPENDENCY_MIN_API 2
 
 int         myx_package_schema(const myx_package *pkg);
 const char *myx_package_license(const myx_package *pkg);      /* SPDX-style expression */
