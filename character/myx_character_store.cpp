@@ -40,7 +40,12 @@ myx_character_store *myx_character_store_open(const char *dir) {
     s->storage = const_cast<myx::PlatformStorage*>(myx::platform_services().storage);
     if (s->storage) s->storage->create_directory(s->dir);
     char ap[1100]; active_path(ap, sizeof(ap), s->dir);
-    if (s->storage && s->storage->write_file(ap, "0\n", 2)) { /* default active */ }
+    bool has_active = false;
+    if (s->storage) { std::vector<uint8_t> d; if (s->storage->read_file(ap, d) && !d.empty()) has_active = true; }
+    if (!has_active) {
+        if (s->storage && s->storage->write_file(ap, "0\n", 2)) { /* default */ }
+        else { std::ofstream f(ap); if (f) f << "0\n"; }
+    }
 
     return s;
 }
