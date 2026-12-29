@@ -90,7 +90,7 @@ static void clear_dir_files(const std::string &dir) {
     DIR *d = opendir(dir.c_str());
     if (!d) return;
     while (struct dirent *e = readdir(d)) {
-        if (e->d_name[0] == '.') continue;
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
         std::string p = dir + "/" + e->d_name;
         struct stat st;
         if (lstat(p.c_str(), &st) != 0) continue;

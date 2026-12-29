@@ -485,6 +485,29 @@ def main():
         check(os.path.isdir(os.path.join(link_deps, "leftover_dir")),
               "subdirectories in deps/ are left alone (documented)")
 
+        # Hidden (dot-prefixed) entries are stale too: they are removed, and a
+        # hidden symlink must not let the launcher write outside deps/.
+        hid_save = os.path.join(td, "save_hidden")
+        r = launch(args.launcher, multi_out, hid_save, chars)
+        check(r.returncode == 0, "baseline run for hidden-entry test succeeds")
+        hid_deps = os.path.join(hid_save, "deps")
+        hid_sentinel = write(os.path.join(td, "hidden_sentinel.txt"), "outside deps, untouched")
+        hidden_file = os.path.join(hid_deps, ".stale_hidden_file")
+        hidden_link = os.path.join(hid_deps, ".stale_hidden_link")
+        write(hidden_file, b"hidden stale regular file")
+        os.symlink(hid_sentinel, hidden_link)
+        r = launch(args.launcher, multi_out, hid_save, chars)
+        loaded = re.findall(r"Loaded dependency '(\w+)' .*sha256 ([0-9a-f]{64})", r.stdout)
+        check(r.returncode == 0 and len(loaded) == 3,
+              "hidden stale entries present: launch still succeeds")
+        check(not os.path.lexists(hidden_file),
+              "hidden stale regular file is removed from deps/")
+        check(not os.path.lexists(hidden_link),
+              "hidden stale symlink is removed from deps/")
+        with open(hid_sentinel, "r") as f:
+            check(f.read() == "outside deps, untouched",
+                  "hidden symlink target outside deps/ is not written or removed")
+
         # A package without dependencies clears everything left in deps/.
         plain = os.path.join(td, "plain.myxm")
         raw_package(pack_mod, args.game_so, v2_meta(min_api="1", deps="", **{
