@@ -112,21 +112,30 @@ Unicode shaping. The descriptor borrows its atlas ID.
 
 ## Presentation and Android
 
-Mini3's software framebuffer is **not** a mutable RGBA8 array. `MyxRenderer`
-reads RGB floats via `m3_software_get_pixel` and converts them to opaque RGBA8.
-With a callback installed it does this once into a reusable buffer at present,
+Mini3's software framebuffer is **not** a mutable RGBA8 array. On the CPU path,
+`MyxRenderer` reads RGB floats and converts them to opaque RGBA8. With a
+callback installed it does this once into a reusable buffer at present,
 executes the 2D frame, then retains the composite for readback and PNG export.
 Without an overlay the original direct conversion path remains. Depth and the
 reported count of visible 3D pixels are untouched.
 
+On the optional GLES3 path, the scene renders into an offscreen RGBA8/depth
+target. A CPU overlay or software-sky composite is read back, drawn by the 2D
+renderer, uploaded to GLES, and then presented; a plain GPU frame can go
+directly to the EGL surface without a bitmap readback. Android's adapter uses
+nearest-neighbor blitting and centered letterboxing before `eglSwapBuffers`.
+If GPU setup or presentation fails, the runtime selects software before EGL
+is destroyed and the same overlay/readback path remains available.
+
 The JNI session mutex serializes load, tick (including the callback), pause,
 readback and teardown. No Java or surface pointer is held by the renderer.
 `nativeReadFrame` checks the locked RGBA_8888 Bitmap's dimensions and respects
-padded stride. Source-over on an opaque scene stays opaque, so Android's
-premultiplied Bitmap convention needs no extra conversion. `GameActivity`
-scales the entire fixed 320×320 composite to fit the current surface on each
-presentation, including after resize or rotation. It stops the render thread
-on surface destruction and restarts when ready. Paused ticks retain the last
-frame. CPU textures need no EGL context restoration. Runtime destruction
+padded stride; it is used for CPU presentation and GPU-fallback presentation,
+not for a plain direct-GPU frame. Source-over on an opaque scene stays opaque,
+so Android's premultiplied Bitmap convention needs no extra conversion.
+`GameActivity` scales the fixed 320×320 image to fit the current surface on
+each CPU presentation, including after resize or rotation. It stops the render
+thread on surface destruction and restarts when ready. Paused ticks retain the
+last frame. CPU textures need no EGL context restoration. Runtime destruction
 releases the canvas, textures and composite before unloading the game; a new
 session must register its own callback and recreate textures.

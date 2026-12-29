@@ -11,6 +11,7 @@
 #define MYX_RUNTIME_H
 
 #include "myx_game_api.h"
+#include "myx_render_backend.h"
 #include <stddef.h>
 #ifdef __cplusplus
 #include "myx_input.h"
@@ -46,6 +47,17 @@ int          myx_runtime_load_active_character(myx_runtime *rt);
 /* The fully-populated Game API table. */
 const myx_game_api *myx_runtime_api(myx_runtime *rt);
 
+/* Native engine extension: select a rendering device. The descriptor and its
+ * user object must remain alive until another device is selected or the
+ * runtime is destroyed. Returns 0 on success and -1 on failure; the previous
+ * device remains active when selection fails. */
+int myx_runtime_set_backend(myx_runtime *rt, const MyxRendererBackend *backend);
+/* Restore the portable in-memory software device. This is also the safe
+ * transition before a platform destroys a GPU context. Returns 0/-1. */
+int myx_runtime_set_software_backend(myx_runtime *rt);
+const char *myx_runtime_backend_name(const myx_runtime *rt);
+int myx_runtime_backend_is_gpu(const myx_runtime *rt);
+
 myx_runtime_state_e myx_runtime_state(const myx_runtime *rt);
 
 #ifdef __cplusplus
@@ -69,7 +81,8 @@ void myx_runtime_set_action(myx_runtime *rt, int action, int down);
  * substeps, so behaviour does not depend on the frame rate). While paused the
  * tick is a no-op, no physics advances and the frame delta is reported as 0.
  *
- * Returns the number of non-clear pixels drawn, or -1 on error. */
+ * Returns the backend's visible-pixel count when available (software), zero
+ * when a GPU count would require an expensive readback, or -1 on error. */
 int  myx_runtime_tick(myx_runtime *rt, myx_game_entry_info *entry, void *user, double dt);
 
 /* Render-only (no update). */

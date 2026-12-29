@@ -47,6 +47,8 @@ struct m3_software {
     float clear_r, clear_g, clear_b;
     float* buffer;       /* 3 floats per pixel */
     float* zbuffer;      /* 1 float per pixel; inf = empty */
+    float (*clips)[4];   /* reusable clip-space transform storage */
+    size_t clips_capacity;
 };
 
 /* ------------------------------------------------------------------ */
@@ -147,14 +149,26 @@ static void sw_begin_frame(void* backend_ptr, const m3_frame* frame) {
     if(frame && frame->skybox && backend->width>0 && backend->height>0) {
         m3_mat4 inv_view; float px=frame->proj.m[0], py=frame->proj.m[5];
         if(m3_mat4_inverse(frame->view,&inv_view) && isfinite(px)&&isfinite(py)&&fabsf(px)>1e-12f&&fabsf(py)>1e-12f) {
-            for(int y=0;y<backend->height;y++) for(int x=0;x<backend->width;x++) {
-                float nx=2.0f*((float)x+0.5f)/(float)backend->width-1.0f;
-                float ny=1.0f-2.0f*((float)y+0.5f)/(float)backend->height;
-                m3_vec3 ray; if(!m3_vec3_normalize(M3_VEC3(nx/px,ny/py,-1.0f),&ray)) ray=M3_VEC3(0,0,-1);
-                m3_vec3 world=m3_mat4_transform_direction(inv_view,ray); float rgb[3];
-                if(m3_skybox_sample(frame->skybox,world,rgb)) {
-                    int i=(y*backend->width+x)*3;
-                    backend->buffer[i]=sw_clamp01(rgb[0]);backend->buffer[i+1]=sw_clamp01(rgb[1]);backend->buffer[i+2]=sw_clamp01(rgb[2]);
+            m3_skybox_desc description;
+            float solid[3];
+            int use_solid = m3_skybox_describe(frame->skybox,&description) &&
+                            description.kind==M3_SKYBOX_SOLID &&
+                            m3_skybox_sample(frame->skybox,M3_VEC3(0,0,-1),solid);
+            if(use_solid) {
+                float r=sw_clamp01(solid[0]),g=sw_clamp01(solid[1]),b=sw_clamp01(solid[2]);
+                for(int i=0;i<n;i++) {
+                    backend->buffer[i*3]=r;backend->buffer[i*3+1]=g;backend->buffer[i*3+2]=b;
+                }
+            } else {
+                for(int y=0;y<backend->height;y++) for(int x=0;x<backend->width;x++) {
+                    float nx=2.0f*((float)x+0.5f)/(float)backend->width-1.0f;
+                    float ny=1.0f-2.0f*((float)y+0.5f)/(float)backend->height;
+                    m3_vec3 ray; if(!m3_vec3_normalize(M3_VEC3(nx/px,ny/py,-1.0f),&ray)) ray=M3_VEC3(0,0,-1);
+                    m3_vec3 world=m3_mat4_transform_direction(inv_view,ray); float rgb[3];
+                    if(m3_skybox_sample(frame->skybox,world,rgb)) {
+                        int i=(y*backend->width+x)*3;
+                        backend->buffer[i]=sw_clamp01(rgb[0]);backend->buffer[i+1]=sw_clamp01(rgb[1]);backend->buffer[i+2]=sw_clamp01(rgb[2]);
+                    }
                 }
             }
         }
@@ -351,24 +365,27 @@ static void sw_rasterize_triangle(m3_software* backend, int width, int height,
     int maxy = (int)ceilf(fminf(max_screen_y, (float)(height - 1)));
     if (minx > maxx || miny > maxy) return;
 
-    /* Compute screen-space barycentrics in double precision; the denominator
-       is proportional to squared area and also rejects degenerate triangles. */
+    /* Two edge functions replace the per-pixel dot-product solve. They are
+       initialized at the first pixel and updated by additions across the
+       scanline and between rows. The squared area retains the legacy
+       degeneracy threshold. */
     double v0x = (double)sx[1] - sx[0], v0y = (double)sy[1] - sy[0];
     double v1x = (double)sx[2] - sx[0], v1y = (double)sy[2] - sy[0];
-    double dot00 = v0x * v0x + v0y * v0y;
-    double dot01 = v0x * v1x + v0y * v1y;
-    double dot11 = v1x * v1x + v1y * v1y;
-    double denominator = dot00 * dot11 - dot01 * dot01;
+    double area = v0x * v1y - v0y * v1x;
+    double denominator = area * area;
     if (!isfinite(denominator) || fabs(denominator) < 1e-12) return;
+    double edge0_row = v1x * ((double)miny + 0.5 - sy[0]) -
+                       v1y * ((double)minx + 0.5 - sx[0]);
+    double edge1_row = v0x * ((double)miny + 0.5 - sy[0]) -
+                       v0y * ((double)minx + 0.5 - sx[0]);
 
-    for (int y = miny; y <= maxy; y++) {
-        for (int x = minx; x <= maxx; x++) {
-            double px = (double)x + 0.5, py = (double)y + 0.5;
-            double v2x = px - sx[0], v2y = py - sy[0];
-            double dot02 = v0x * v2x + v0y * v2y;
-            double dot12 = v1x * v2x + v1y * v2y;
-            double lw1 = (dot11 * dot02 - dot01 * dot12) / denominator;
-            double lw2 = (dot00 * dot12 - dot01 * dot02) / denominator;
+    for (int y = miny; y <= maxy;
+         ++y, edge0_row += v1x, edge1_row += v0x) {
+        double edge0 = edge0_row, edge1 = edge1_row;
+        for (int x = minx; x <= maxx;
+             ++x, edge0 -= v1y, edge1 -= v0y) {
+            double lw1 = -edge0 / area;
+            double lw2 = edge1 / area;
             double lw0 = 1.0 - lw1 - lw2;
             if (!isfinite(lw0) || !isfinite(lw1) || !isfinite(lw2) ||
                 lw0 < -0.001 || lw1 < -0.001 || lw2 < -0.001) continue;
@@ -411,6 +428,18 @@ static void sw_rasterize_triangle(m3_software* backend, int width, int height,
     }
 }
 
+static float (*sw_clip_storage(m3_software* backend, size_t vertex_count))[4] {
+    if (vertex_count > backend->clips_capacity) {
+        if (vertex_count > SIZE_MAX / sizeof(float[4])) return NULL;
+        float (*clips)[4] = (float (*)[4])realloc(
+            backend->clips, sizeof(float[4]) * vertex_count);
+        if (!clips) return NULL;
+        backend->clips = clips;
+        backend->clips_capacity = vertex_count;
+    }
+    return backend->clips;
+}
+
 static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_item* draw,
                       void* geometry_ptr, void* shader_ptr) {
     m3_software* backend = (m3_software*)backend_ptr;
@@ -433,7 +462,7 @@ static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_it
     if (width <= 0 || height <= 0) return;
 
     size_t vertex_count = geometry->vertex_count;
-    float (*clips)[4] = malloc(sizeof(float[4]) * vertex_count);
+    float (*clips)[4] = sw_clip_storage(backend, vertex_count);
     if (!clips) return;
     for (size_t i = 0; i < vertex_count; i++)
         sw_clip_transform(composite, geometry->positions[i], clips[i]);
@@ -537,7 +566,6 @@ static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_it
             sw_rasterize_triangle(backend, width, height, texture, clipped_triangle);
         }
     }
-    free(clips);
 }
 
 /* ------------------------------------------------------------------ */
@@ -574,6 +602,7 @@ static void sw_destroy(void* backend_ptr) {
     if (!backend) return;
     free(backend->buffer);
     free(backend->zbuffer);
+    free(backend->clips);
     free(backend);
 }
 
@@ -592,6 +621,15 @@ static bool sw_set_viewport(void* backend_ptr, int32_t x, int32_t y, int32_t w, 
     backend->zbuffer = zbuffer;
     backend->width = w;
     backend->height = h;
+    /* A viewport is a valid framebuffer even before the first draw. Initialize
+     * it to the same clear color/depth used by sw_begin_frame so an early
+     * readback never exposes uninitialized memory. */
+    for (int i = 0; i < n; ++i) {
+        buffer[i * 3] = backend->clear_r;
+        buffer[i * 3 + 1] = backend->clear_g;
+        buffer[i * 3 + 2] = backend->clear_b;
+        zbuffer[i] = 2.0f;
+    }
     return true;
 }
 
@@ -660,6 +698,27 @@ int m3_software_get_pixel(const m3_software* backend, int x, int y, float rgb[3]
     rgb[0] = backend->buffer[idx * 3 + 0];
     rgb[1] = backend->buffer[idx * 3 + 1];
     rgb[2] = backend->buffer[idx * 3 + 2];
+    return 1;
+}
+
+int m3_software_read_rgba(const m3_software* backend, uint8_t* out_rgba,
+                          int width, int height) {
+    if (!backend || !out_rgba || width <= 0 || height <= 0 ||
+        width != backend->width || height != backend->height || !backend->buffer)
+        return 0;
+    size_t row_bytes = (size_t)width * 4;
+    if ((size_t)height > SIZE_MAX / row_bytes) return 0;
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            const float* source = backend->buffer +
+                ((size_t)y * (size_t)width + (size_t)x) * 3;
+            uint8_t* pixel = out_rgba + (size_t)y * row_bytes + (size_t)x * 4;
+            pixel[0] = (uint8_t)(sw_clamp01(source[0]) * 255.0f);
+            pixel[1] = (uint8_t)(sw_clamp01(source[1]) * 255.0f);
+            pixel[2] = (uint8_t)(sw_clamp01(source[2]) * 255.0f);
+            pixel[3] = 255;
+        }
+    }
     return 1;
 }
 

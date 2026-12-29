@@ -61,10 +61,11 @@ This builds:
 - `libmyx_physics` — rigidbodies (box/sphere), fixed-timestep solver, rope
   constraints and scene raycasting; see [physics.md](physics.md).
 - `libmyx_2d` — [native 2D renderer and game overlay API](renderer-2d.md), independent of mini3.
-- `libmyx_renderer` + `libmyxmini3` — mini3 wrapper (software backend), compiled
-  from the vendored mini3 sources (its own CMakeLists/Makefile reference
-  example/test files that are intentionally not vendored, so Myoxmyox builds the
-  needed sources itself).
+- `libmyx_renderer` + `libmyxmini3` — mini3 wrapper with the default software
+  backend and the optional GLES3 implementation, compiled from the vendored
+  mini3 base and its documented local patches (its own CMakeLists/Makefile
+  reference example/test files that are intentionally not vendored, so
+  Myoxmyox builds the needed sources itself).
 - `hello_character` (example game `.so`).
 - `host_launcher` — the desktop harness driver (install → launch → play → quit).
 
@@ -101,7 +102,8 @@ gradle wrapper --gradle-version 8.9   # one-time (wrapper JAR is not committed)
 ```
 
 The Android app is a **skeleton**: Gradle + NDK config, a JNI bridge that
-reuses `libmyx_package` and `libmyx_runtime`, and activities that mirror the
+reuses `libmyx_package` and `libmyx_runtime`, an optional EGL/GLES3 adapter
+with software fallback, and activities that mirror the
 host Install → Launch → Play → Quit flow (each game in its own process,
 ADR 0003). It is **not compiled in this sandbox** because the Android SDK/NDK
 and an emulator are unavailable here; the CI android job compiles it on

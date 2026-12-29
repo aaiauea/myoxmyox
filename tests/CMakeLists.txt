@@ -118,3 +118,21 @@ add_test(NAME renderer_features COMMAND test_renderer_features)
 add_executable(test_2d test_2d.c)
 target_link_libraries(test_2d PRIVATE myx_2d)
 add_test(NAME renderer_2d COMMAND test_2d)
+
+# GLES device conformance uses a recording driver, so CI needs no GPU or GL
+# SDK. The production backend still issues real GLES3 commands on a device.
+add_executable(test_gles_backend test_gles_backend.cpp)
+target_link_libraries(test_gles_backend PRIVATE myx_renderer)
+add_test(NAME renderer_gles COMMAND test_gles_backend)
+
+# ---------------------------------------------------------------- CPU rendering
+add_executable(test_cpu_render test_cpu_render.cpp)
+target_link_libraries(test_cpu_render PRIVATE myxmini3)
+add_test(NAME renderer_cpu COMMAND test_cpu_render)
+
+if(MYX_BUILD_BENCHMARKS)
+  add_executable(bench_render bench_render.cpp)
+  target_link_libraries(bench_render PRIVATE myx_2d myxmini3)
+  # Report measurements without imposing a machine-dependent timing limit.
+  add_test(NAME renderer_benchmark COMMAND bench_render)
+endif()

@@ -38,14 +38,28 @@ object MyxNative {
     ): String
 
     /**
-     * Run one frame: on_update(dtSeconds) + on_render() + present() into the
-     * software framebuffer. Returns visible pixel count, or -1 on error/pause.
+     * Run one frame: on_update(dtSeconds) + on_render() + present(). GPU
+     * presentation may return zero visible pixels; CPU fallback returns the
+     * software visible-pixel count. Negative means error or pause. A GPU
+     * failure switches to software before EGL is destroyed.
      */
     external fun nativeTick(dtSeconds: Double): Int
 
+    /** Try a GLES3/EGL surface on the calling render thread. Returns false and
+     * leaves the software renderer active when GPU setup is unavailable. */
+    external fun nativeGraphicsInitialize(surface: android.view.Surface): Boolean
+
+    /** Switch to software before destroying EGL. Called by the render thread
+     * during teardown or after a GPU frame failure. */
+    external fun nativeGraphicsShutdown()
+
+    /** True only while the direct EGL/GLES presentation path is active. */
+    external fun nativeUsesGpu(): Boolean
+
     /**
-     * Copy the current software framebuffer (RGBA8) into [bitmap], which must
-     * be ARGB_8888 and match the runtime dimensions. Returns true on success.
+     * Copy the current RGBA8 framebuffer into [bitmap], which must be
+     * ARGB_8888 and match the runtime dimensions. Used by the CPU presentation
+     * path (including after a GPU failure). Returns true on success.
      */
     external fun nativeReadFrame(bitmap: Bitmap): Boolean
 

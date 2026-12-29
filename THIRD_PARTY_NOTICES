@@ -13,10 +13,12 @@ Upstream  : https://github.com/aaiauea/mini3
 Version   : 0.1.0
 Revision  : 45e4569653ac35c8ee864de38dbd7ba422d0a3da
 License   : MIT License
-Vendored  : third_party/mini3 (upstream sources; see docs/mini3-integration.md)
+Vendored  : third_party/mini3 (upstream base plus the local patches listed in
+            docs/mini3-integration.md; see ADR 0006)
 Used for  : All 3D rendering (scene graph, geometry, materials, cameras,
             software lighting, skyboxes and frame building) via the mini3
-            renderer contract. Host and Android use the software CPU backend.
+            renderer contract. Host uses software by default; Android can use
+            Myoxmyox's optional GLES3 adapter with software fallback.
             Myoxmyox's physics/raycast modules also reuse mini3's math,
             geometry accessors and scene-graph world transforms.
 

@@ -12,10 +12,11 @@
 # The Android app has its own Gradle/NDK build under platform/android (see
 # docs/building.md for its verification status).
 #
-# Note on mini3: third_party/mini3 is pinned and fully vendored at upstream
-# 45e4569653ac35c8ee864de38dbd7ba422d0a3da (see docs/mini3-integration.md). We
-# build the engine's core/software sources into myxmini3 and compile upstream
-# regression tests selectively under tests/.
+# Note on mini3: third_party/mini3 uses upstream base
+# 45e4569653ac35c8ee864de38dbd7ba422d0a3da plus the local patches listed in
+# docs/mini3-integration.md (ADR 0006). We build the engine's core/software
+# sources into myxmini3 and compile upstream regression tests selectively
+# under tests/.
 
 cmake_minimum_required(VERSION 3.20)
 project(myoxmyox VERSION 0.1.0 LANGUAGES C CXX
@@ -36,6 +37,7 @@ add_compile_options(-Wall -Wextra)
 
 # ---------------------------------------------------------------- options
 option(MYX_BUILD_TESTS "Build the test suite" ON)
+option(MYX_BUILD_BENCHMARKS "Build rendering microbenchmarks" OFF)
 option(MYX_WARNINGS_AS_ERRORS "Treat warnings as errors" OFF)
 if(MYX_WARNINGS_AS_ERRORS)
   add_compile_options(-Werror)
@@ -102,6 +104,7 @@ target_include_directories(myx_2d SYSTEM PRIVATE third_party/stb)
 # ---------------------------------------------------------------- renderer wrapper (C++)
 add_library(myx_renderer STATIC
   renderer/myx_renderer.cpp
+  renderer/gles/m3_gles_backend.c
 )
 target_include_directories(myx_renderer PUBLIC
   ${CMAKE_SOURCE_DIR}/renderer

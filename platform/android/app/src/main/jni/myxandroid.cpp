@@ -2,15 +2,14 @@
 /* myxandroid.cpp - JNI bridge for the Myoxmyox Android launcher.
  *
  * Reuses the same native core as the host build: package/ (parser),
- * character/, runtime/ and the mini3 software backend. Validation and the
- * game loop therefore behave identically to the host harness, minus the
- * fork(): the GameActivity already runs in its own Android process
- * (android:process=":game", ADR 0003).
+ * character/, runtime/ and Mini3. Validation and the game loop therefore
+ * behave identically to the host harness, minus the fork(): the GameActivity
+ * already runs in its own Android process (android:process=":game", ADR 0003).
  *
  * This bridge exposes a session-oriented API: load a .myxm, tick the game at a
- * caller-controlled cadence, read the rendered framebuffer (RGBA8) into an
- * Android Bitmap for presentation, and forward touch/input state. The software
- * renderer runs entirely on CPU, so no Vulkan/GLES/EGL is required.
+ * caller-controlled cadence, present through EGL/GLES3 when available, or read
+ * the portable RGBA framebuffer into an Android Bitmap after a CPU fallback,
+ * and forward touch/input state.
  */
 #include <jni.h>
 #include <android/log.h>
@@ -21,6 +20,7 @@
 #include "myx_game_api.h"
 #include "myx_character.h"
 #include "myx_character_store.h"
+#include "android_gles.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -28,6 +28,7 @@
 #include <string>
 #include <vector>
 #include <mutex>
+#include <thread>
 #include <dlfcn.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -109,8 +110,35 @@ struct MyxSession {
 
 static MyxSession g_session;
 static std::mutex g_session_mu;
+static MyxAndroidGles *g_graphics = nullptr;
+static std::thread::id g_graphics_thread;
 
-static void shutdown_session_locked() {
+/* EGL can be current on only one thread. All GPU initialization, presentation
+ * and teardown therefore happens on the render thread which owns g_graphics. */
+static int shutdown_graphics_locked() {
+    if (g_graphics && myx_android_gles_active(g_graphics) &&
+        g_graphics_thread != std::this_thread::get_id()) {
+        LOGE("Refusing to destroy EGL from a non-render thread");
+        return -1;
+    }
+    if (g_session.rt && myx_runtime_backend_is_gpu(g_session.rt) &&
+        myx_runtime_set_software_backend(g_session.rt) != 0) {
+        LOGE("Could not select software before EGL teardown");
+        return -1;
+    }
+    if (g_graphics) {
+        /* destroy() also performs the EGL shutdown. The runtime has already
+         * released GPU resources and selected software, so this is deterministic
+         * and does not leave a graphics object or context alive afterward. */
+        myx_android_gles_destroy(g_graphics);
+        g_graphics = nullptr;
+    }
+    g_graphics_thread = {};
+    return 0;
+}
+
+static int shutdown_session_locked() {
+    if (shutdown_graphics_locked() != 0) return -1;
     if (g_session.entry && g_session.rt) {
         const myx_game_api *api = myx_runtime_api(g_session.rt);
         if (api && g_session.entry->on_shutdown) {
@@ -131,11 +159,12 @@ static void shutdown_session_locked() {
     g_session.width = 0;
     g_session.height = 0;
     g_session.paused = false;
+    return 0;
 }
 
 static std::string load_game_locked(const char *myxm_path, const char *lib_dir,
                                     const char *save_root, const char *char_dir) {
-    shutdown_session_locked();
+    if (shutdown_session_locked() != 0) return "ERROR: graphics context is busy";
 
     if (!myxm_path || !lib_dir || !save_root || !char_dir) {
         return "ERROR: invalid arguments";
@@ -246,11 +275,72 @@ Java_org_myoxmyox_launcher_MyxNative_nativeLoadGame(JNIEnv *env, jobject,
     return env->NewStringUTF(rep.c_str());
 }
 
+JNIEXPORT jboolean JNICALL
+Java_org_myoxmyox_launcher_MyxNative_nativeGraphicsInitialize(JNIEnv *env, jobject,
+                                                               jobject surface) {
+    std::lock_guard<std::mutex> lock(g_session_mu);
+    if (!g_session.rt) return JNI_FALSE;
+    if (g_graphics && myx_android_gles_active(g_graphics)) {
+        return g_graphics_thread == std::this_thread::get_id() &&
+               myx_runtime_backend_is_gpu(g_session.rt) ? JNI_TRUE : JNI_FALSE;
+    }
+    if (!g_graphics) g_graphics = myx_android_gles_create();
+    if (!g_graphics) return JNI_FALSE;
+    if (!myx_android_gles_initialize(g_graphics, env, surface,
+                                     g_session.width, g_session.height)) {
+        myx_android_gles_destroy(g_graphics);
+        g_graphics = nullptr;
+        return JNI_FALSE;
+    }
+    MyxRendererBackend description = myx_android_gles_backend(g_graphics);
+    if (myx_runtime_set_backend(g_session.rt, &description) != 0) {
+        LOGE("Could not install GLES backend; selecting software renderer");
+        /* set_backend leaves the previous device active on failure. That may
+         * be an earlier GPU device, so explicitly select software before any
+         * EGL/GLES object is destroyed. If that transition fails, keep the
+         * context alive rather than invalidating a live GPU resource cache. */
+        if (myx_runtime_set_software_backend(g_session.rt) != 0) {
+            LOGE("Could not select software; retaining the EGL context");
+            return JNI_FALSE;
+        }
+        myx_android_gles_destroy(g_graphics);
+        g_graphics = nullptr;
+        g_graphics_thread = {};
+        return JNI_FALSE;
+    }
+    g_graphics_thread = std::this_thread::get_id();
+    LOGI("Using %s", myx_runtime_backend_name(g_session.rt));
+    return JNI_TRUE;
+}
+
+JNIEXPORT void JNICALL
+Java_org_myoxmyox_launcher_MyxNative_nativeGraphicsShutdown(JNIEnv *, jobject) {
+    std::lock_guard<std::mutex> lock(g_session_mu);
+    if (shutdown_graphics_locked() != 0)
+        LOGE("EGL shutdown deferred because it is owned by another thread");
+}
+
+JNIEXPORT jboolean JNICALL
+Java_org_myoxmyox_launcher_MyxNative_nativeUsesGpu(JNIEnv *, jobject) {
+    std::lock_guard<std::mutex> lock(g_session_mu);
+    return g_graphics && myx_android_gles_active(g_graphics) &&
+           myx_runtime_backend_is_gpu(g_session.rt) ? JNI_TRUE : JNI_FALSE;
+}
+
 JNIEXPORT jint JNICALL
 Java_org_myoxmyox_launcher_MyxNative_nativeTick(JNIEnv *, jobject, jdouble dtSeconds) {
     std::lock_guard<std::mutex> lock(g_session_mu);
     if (!g_session.rt || !g_session.entry || g_session.paused) return -1;
-    return (jint)myx_runtime_tick(g_session.rt, g_session.entry, nullptr, (double)dtSeconds);
+    int result = (jint)myx_runtime_tick(g_session.rt, g_session.entry, nullptr,
+                                        (double)dtSeconds);
+    if (result < 0 && g_graphics && myx_android_gles_active(g_graphics) &&
+        myx_runtime_backend_is_gpu(g_session.rt)) {
+        /* Do not repeat on_update/on_render. Present the already-built scene
+         * through software after the GPU failure, then let Kotlin use Canvas. */
+        if (shutdown_graphics_locked() == 0)
+            result = (jint)myx_runtime_present(g_session.rt);
+    }
+    return result;
 }
 
 JNIEXPORT jboolean JNICALL
@@ -403,9 +493,10 @@ Java_org_myoxmyox_launcher_MyxNative_nativeResumeGame(JNIEnv *, jobject) {
 JNIEXPORT void JNICALL
 Java_org_myoxmyox_launcher_MyxNative_nativeShutdown(JNIEnv *, jobject) {
     std::lock_guard<std::mutex> lock(g_session_mu);
-    if (!g_session.rt && !g_session.game_handle) return;
+    if (!g_session.rt && !g_session.game_handle && !g_graphics) return;
     LOGI("Shutting down game session");
-    shutdown_session_locked();
+    if (shutdown_session_locked() != 0)
+        LOGE("Session shutdown deferred until the render thread releases EGL");
 }
 
 } /* extern "C" */

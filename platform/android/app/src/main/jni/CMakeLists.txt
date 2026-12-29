@@ -2,7 +2,8 @@
 # NDK build for the Myoxmyox launcher JNI bridge (V0.1 skeleton).
 #
 # Compiles the SAME core sources as the host build (package, character,
-# runtime, renderer, vendored mini3 software backend) into libmyxandroid.so.
+# runtime, renderer, vendored mini3 software backend and optional GLES3
+# adapter) into libmyxandroid.so.
 # The host ABI check is set from the target Android ABI.
 
 cmake_minimum_required(VERSION 3.22.1)
@@ -25,6 +26,7 @@ endif()
 
 add_library(myxandroid SHARED
   myxandroid.cpp
+  android_gles.cpp
   ${MYX_ROOT}/package/myx_package.c
   ${MYX_ROOT}/package/myx_package_write.c
   ${MYX_ROOT}/package/sha256.c
@@ -33,6 +35,7 @@ add_library(myxandroid SHARED
   ${MYX_ROOT}/runtime/myx_runtime.cpp
   ${MYX_ROOT}/runtime/myx_input.cpp
   ${MYX_ROOT}/renderer/myx_renderer.cpp
+  ${MYX_ROOT}/renderer/gles/m3_gles_backend.c
   ${MYX_ROOT}/renderer/myx_2d.cpp
   ${MYX_ROOT}/renderer/myx_2d_cpu.cpp
   ${MYX_ROOT}/renderer/myx_png.c
@@ -68,4 +71,13 @@ target_compile_definitions(myxandroid PRIVATE MYX_HOST_ABI=${MYX_HOST_ABI})
 
 find_library(log-lib log)
 find_library(jnigraphics-lib jnigraphics)
-target_link_libraries(myxandroid PRIVATE ${log-lib} ${jnigraphics-lib} ${CMAKE_DL_LIBS})
+# ANativeWindow_fromSurface and ANativeWindow_release are exported by
+# libandroid; the native window JNI header does not provide another library.
+find_library(android-lib android)
+find_library(egl-lib EGL)
+# GLES3 core entry points (VAOs, framebuffers, shader objects) are exported by
+# libGLESv3 on the NDK; GLESv2 alone is not sufficient for this adapter.
+find_library(gles-lib GLESv3)
+target_link_libraries(myxandroid PRIVATE
+  ${log-lib} ${jnigraphics-lib} ${android-lib} ${egl-lib} ${gles-lib}
+  ${CMAKE_DL_LIBS})
