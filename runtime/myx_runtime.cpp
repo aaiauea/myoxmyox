@@ -26,34 +26,23 @@ extern "C" {
 #include "myx_physics_scene.h"
 #include "myx_raycast.h"
 
+#include "myx_platform_services.h"
+
+/* The POSIX adapter exposes the crash reporter symbol; declare it so
+ * the portable core can delegate without depending on the adapter header. */
+extern "C" myx::PlatformCrashReporter *myx_posix_crash_reporter(void);
+
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <cerrno>
 #include <cstdint>
 #include <cmath>
 #include <cstdarg>
-#include <ctime>
 #include <vector>
 #include <string>
 #include <algorithm>
 #include <new>
 #include <memory>
-#include <csignal>
-#include <dirent.h>
-#include <signal.h>
-#include <fcntl.h>
-#include <unistd.h>
-#include <time.h>
-
-#ifdef _WIN32
-#include <direct.h>
-#define MYX_MKDIR(p) _mkdir(p)
-#else
-#include <sys/stat.h>
-#include <sys/types.h>
-#define MYX_MKDIR(p) mkdir(p, 0755)
-#endif
 
 /* --------------------------- helpers ----------------------------- */
 
@@ -71,28 +60,6 @@ static bool save_name_ok(const char *s, size_t max_len) {
         if (c == '/' || c == '\\' || c < 0x20 || c == 0x7F) return false;
     }
     return true;
-}
-
-static double monotonic_seconds(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
-}
-
-/* Async-signal-safe write-all for the crash handler: loops over partial
- * writes and retries on EINTR. Only uses write() and errno so it is safe to
- * call from a signal handler. */
-static void crash_write_all(int fd, const char *buf, size_t len) {
-    while (len > 0) {
-        ssize_t n = write(fd, buf, len);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (n == 0) break;
-        buf += n;
-        len -= (size_t)n;
-    }
 }
 
 /* ----------------------------- world ----------------------------- */
@@ -194,6 +161,11 @@ struct myx_runtime {
     std::string char_dir;
     std::string game_id;
 
+    /* Platform services captured at construction (see myx_platform_services.h).
+     * The core never calls a host OS API directly. */
+    myx::PlatformClock *clock = nullptr;
+    myx::PlatformStorage *storage = nullptr;
+
     double start_time = 0.0;
     uint64_t frame_number = 0;
     /* clamped delta of the current frame (seconds), exposed via
@@ -202,6 +174,11 @@ struct myx_runtime {
      * caller's dt whenever it is inside the accepted range. */
     double frame_delta = 0.0;
 };
+
+/* Monotonic time from the installed platform clock. */
+static double runtime_monotonic(const myx_runtime *rt) {
+    return (rt && rt->clock) ? rt->clock->monotonic_seconds() : 0.0;
+}
 
 static myx_runtime *g_rt = nullptr;
 
@@ -667,12 +644,16 @@ static int api_input_method_emit(const char *id,const char *player,const myx_inp
 
 static myx_save *api_save_open(const char *name) {
     if (!g_rt || !save_name_ok(name, 63)) return nullptr;
+    myx::PlatformStorage *storage = g_rt->storage;
+    if (!storage) return nullptr;
     /* directory: <save_root>/<game_id>/<name> */
     std::string gid = g_rt->game_id.empty() ? "game" : g_rt->game_id;
-    std::string dir = g_rt->save_root + "/" + gid + "/" + name;
-    MYX_MKDIR(g_rt->save_root.c_str());
-    MYX_MKDIR((g_rt->save_root + "/" + gid).c_str());
-    MYX_MKDIR(dir.c_str());
+    const std::string root = g_rt->save_root;
+    const std::string game_dir = storage->join_path(root.c_str(), gid.c_str());
+    const std::string dir = storage->join_path(game_dir.c_str(), name);
+    storage->create_directory(root.c_str());
+    storage->create_directory(game_dir.c_str());
+    storage->create_directory(dir.c_str());
     myx_save *h = new (std::nothrow) myx_save();
     if (!h) return nullptr;
     h->dir = dir;
@@ -680,50 +661,44 @@ static myx_save *api_save_open(const char *name) {
 }
 static size_t api_save_read(myx_save *s, const char *key, void *buf, size_t cap) {
     if (!s || !save_name_ok(key, 255) || !buf || cap == 0) return 0;
-    std::string path = ((myx_save*)s)->dir + "/" + key;
-    FILE *f = fopen(path.c_str(), "rb");
-    if (!f) return 0;
-    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
-    if (sz <= 0) { fclose(f); return 0; }
-    size_t toread = (size_t)sz; if (toread > cap) toread = cap;
-    size_t rd = fread(buf, 1, toread, f);
-    fclose(f);
-    return rd;
+    if (!g_rt || !g_rt->storage) return 0;
+    myx::PlatformStorage *storage = g_rt->storage;
+    const std::string path = storage->join_path(((myx_save*)s)->dir.c_str(), key);
+    std::vector<unsigned char> data;
+    if (!storage->read_file(path.c_str(), data)) return 0;
+    size_t toread = data.size();
+    if (toread > cap) toread = cap;
+    if (toread) memcpy(buf, data.data(), toread);
+    return toread;
 }
 static int api_save_write(myx_save *s, const char *key, const void *buf, size_t len) {
     if (!s || !save_name_ok(key, 255) || !buf) return -1;
-    std::string path = ((myx_save*)s)->dir + "/" + key;
-    FILE *f = fopen(path.c_str(), "wb");
-    if (!f) return -1;
-    size_t w = fwrite(buf, 1, len, f);
-    fclose(f);
-    return (w == len) ? 0 : -1;
+    if (!g_rt || !g_rt->storage) return -1;
+    myx::PlatformStorage *storage = g_rt->storage;
+    const std::string path = storage->join_path(((myx_save*)s)->dir.c_str(), key);
+    return storage->write_file(path.c_str(), buf, len) ? 0 : -1;
 }
 static int api_save_list(myx_save *s, char keys[][64], int max_keys) {
-    if (!s) return 0;
-    /* minimal: list files in dir */
-    std::string dir = ((myx_save*)s)->dir;
+    if (!s || max_keys <= 0) return 0;
+    if (!g_rt || !g_rt->storage) return 0;
+    myx::PlatformStorage *storage = g_rt->storage;
+    std::vector<std::string> names;
+    if (!storage->list_directory(((myx_save*)s)->dir.c_str(), names)) return 0;
     int n = 0;
-#ifdef _WIN32
-    /* skip dir listing on windows for brevity; return 0 */
-#else
-    DIR *d = opendir(dir.c_str());
-    if (d) {
-        struct dirent *e;
-        while ((e = readdir(d)) && n < max_keys) {
-            if (e->d_name[0] == '.') continue;
-            snprintf(keys[n], 64, "%.63s", e->d_name); /* bounded copy */
-            n++;
-        }
-        closedir(d);
+    for (const std::string &name : names) {
+        if (name.empty() || name[0] == '.') continue;
+        if (n >= max_keys) break;
+        snprintf(keys[n], 64, "%.63s", name.c_str()); /* bounded copy */
+        n++;
     }
-#endif
     return n;
 }
 static int api_save_delete(myx_save *s, const char *key) {
     if (!s || !save_name_ok(key, 255)) return -1;
-    std::string path = ((myx_save*)s)->dir + "/" + key;
-    return remove(path.c_str()) == 0 ? 0 : -1;
+    if (!g_rt || !g_rt->storage) return -1;
+    myx::PlatformStorage *storage = g_rt->storage;
+    const std::string path = storage->join_path(((myx_save*)s)->dir.c_str(), key);
+    return storage->delete_file(path.c_str()) ? 0 : -1;
 }
 static void api_save_close(myx_save *s) { delete s; }
 
@@ -1108,7 +1083,7 @@ static int api_present(void) {
 }
 static double api_get_time(void) {
     if (!g_rt) return 0.0;
-    return monotonic_seconds() - g_rt->start_time;
+    return runtime_monotonic(g_rt) - g_rt->start_time;
 }
 static int api_audio_play_sfx(const char *name) { (void)name; return 0; }
 static int api_audio_play_music(const char *name, int loop) { (void)name;(void)loop; return 0; }
@@ -1223,7 +1198,10 @@ myx_runtime *myx_runtime_create(const char *save_root, const char *active_char_d
 
     g_rt = rt;
     rt->state = MYX_RT_INITIALIZED;
-    rt->start_time = monotonic_seconds();
+    const myx::PlatformServices services = myx::platform_services();
+    rt->clock = const_cast<myx::PlatformClock*>(services.clock);
+    rt->storage = const_cast<myx::PlatformStorage*>(services.storage);
+    rt->start_time = runtime_monotonic(rt);
     auto stick = std::make_unique<myx::VirtualJoystick>(); rt->joystick = stick.get();
     auto dpad = std::make_unique<myx::DPad>(); rt->dpad = dpad.get();
     rt->input.register_method("myoxmyox.virtual_joystick",std::move(stick),true,true,"primary");
@@ -1335,7 +1313,7 @@ int myx_runtime_tick(myx_runtime *rt, myx_game_entry_info *entry, void *user, do
     /* One delta per frame drives everything: on_update(dt), automatic physics
      * stepping and get_delta_time() all see the same clamped value. */
     rt->frame_delta = clamp_frame_delta(dt);
-    rt->input.set_update_context(++rt->frame_number,monotonic_seconds()-rt->start_time);
+    rt->input.set_update_context(++rt->frame_number,runtime_monotonic(rt)-rt->start_time);
     if (rt->world.camera) {
         m3_vec3 p=m3_camera_position(rt->world.camera); m3_quat q=m3_camera_rotation(rt->world.camera);
         myx::CameraState c; c.position={p.x,p.y,p.z}; c.rotation_xyzw[0]=q.x;c.rotation_xyzw[1]=q.y;c.rotation_xyzw[2]=q.z;c.rotation_xyzw[3]=q.w;c.valid=true; rt->input.set_camera(c);
@@ -1414,41 +1392,17 @@ char *myx_runtime_diagnostics(myx_runtime *rt) {
 }
 
 void myx_runtime_install_crash_handler(const char *game_id, const char *report_path) {
-    /* Write a minimal crash report via the write() syscall (async-signal-safe).
-     * Used on the host where the game shares the launcher process; on Android the
-     * game runs in its own process and the launcher supervises it (ADR 0003). */
-    static char report_path_buf[1024];
-    static char game_id_buf[256];
-    if (game_id) { strncpy(game_id_buf, game_id, sizeof(game_id_buf) - 1); game_id_buf[sizeof(game_id_buf)-1] = 0; }
-    if (report_path) { strncpy(report_path_buf, report_path, sizeof(report_path_buf) - 1); report_path_buf[sizeof(report_path_buf)-1] = 0; }
-    else { strncpy(report_path_buf, "/tmp/myox_crash.log", sizeof(report_path_buf) - 1); report_path_buf[sizeof(report_path_buf)-1] = 0; }
-
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = [](int sig) {
-        int fd = open(report_path_buf, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd >= 0) {
-            const char *hdr = "Myoxmyox crash report\n";
-            crash_write_all(fd, hdr, strlen(hdr));
-            const char *g = "game_id: ";
-            crash_write_all(fd, g, strlen(g));
-            crash_write_all(fd, game_id_buf, strlen(game_id_buf));
-            crash_write_all(fd, "\n", 1);
-            char sigbuf[32]; int n = snprintf(sigbuf, sizeof(sigbuf), "signal: %d\n", sig);
-            if (n > 0 && (size_t)n < sizeof(sigbuf)) crash_write_all(fd, sigbuf, (size_t)n);
-            close(fd);
-        }
-        /* Re-raise with default disposition so the process truly dies from
-         * the signal: the supervising launcher then sees WIFSIGNALED() and can
-         * report "GAME CRASHED (signal N)" (ADR 0003). */
-        signal(sig, SIG_DFL);
-        raise(sig);
-    };
-    sigaction(SIGSEGV, &sa, nullptr);
-    sigaction(SIGABRT, &sa, nullptr);
-    sigaction(SIGBUS,  &sa, nullptr);
-    sigaction(SIGILL,  &sa, nullptr);
-    sigaction(SIGFPE,  &sa, nullptr);
+    /* Delegate to the installed platform crash reporter. The POSIX adapter
+     * (platform/host/posix/myx_platform_posix_crash.cpp) handles the
+     * async-signal-safe write/re-raise; the portable std adapter is a no-op.
+     * The core never touches sigaction/open/close/raise directly. */
+    myx::PlatformCrashReporter *cr = nullptr;
+    const myx::PlatformServices svcs = myx::platform_services();
+    if (svcs.crash) cr = const_cast<myx::PlatformCrashReporter*>(svcs.crash);
+    else {
+        cr = myx_posix_crash_reporter();
+    }
+    if (cr) cr->install(game_id ? game_id : "", report_path ? report_path : "/tmp/myox_crash.log");
 }
 
 } /* extern "C" */

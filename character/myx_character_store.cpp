@@ -6,14 +6,12 @@
 #include <cstdio>
 #include <cstdlib>
 
-#ifdef _WIN32
-#include <direct.h>
-#define MYX_MKDIR(p) _mkdir(p)
-#else
-#include <sys/stat.h>
-#include <sys/types.h>
-#define MYX_MKDIR(p) mkdir(p, 0755)
-#endif
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+#include "myx_platform_storage.h"
+#include "myx_platform_services.h"
 
 namespace {
 
@@ -29,6 +27,7 @@ void active_path(char *out, size_t cap, const char *dir) {
 
 struct myx_character_store {
     char dir[1024];
+    myx::PlatformStorage *storage = nullptr;
 };
 
 extern "C" {
@@ -38,70 +37,62 @@ myx_character_store *myx_character_store_open(const char *dir) {
     myx_character_store *s = (myx_character_store *)std::malloc(sizeof(*s));
     if (!s) return nullptr;
     std::snprintf(s->dir, sizeof(s->dir), "%s", dir);
-    MYX_MKDIR(s->dir); /* best-effort; ignore failure if it exists */
-    /* ensure an active file exists; default to slot 0 */
-    char ap[1100];
-    active_path(ap, sizeof(ap), s->dir);
-    FILE *f = std::fopen(ap, "rb");
-    if (!f) {
-        f = std::fopen(ap, "wb");
-        if (f) { std::fprintf(f, "0\n"); std::fclose(f); }
-    } else {
-        std::fclose(f);
-    }
+    s->storage = const_cast<myx::PlatformStorage*>(myx::platform_services().storage);
+    if (s->storage) s->storage->create_directory(s->dir);
+    char ap[1100]; active_path(ap, sizeof(ap), s->dir);
+    if (s->storage && s->storage->write_file(ap, "0\n", 2)) { /* default active */ }
+    else { std::ofstream f(ap); if (f) f << "0\n"; }
     return s;
 }
 
 void myx_character_store_close(myx_character_store *s) { std::free(s); }
 
 int myx_character_store_count(const myx_character_store *s) {
+    if (!s) return 0;
     int n = 0;
-    for (int i = 0; i < MYX_CHARACTER_SLOTS; i++) {
-        char p[1100];
-        slot_path(p, sizeof(p), s->dir, i);
-        FILE *f = std::fopen(p, "rb");
-        if (f) { std::fclose(f); n++; }
+    std::vector<std::string> names;
+    if (s->storage && s->storage->list_directory(s->dir, names)) {
+        for (const std::string &name : names) {
+            if (name.empty() || name[0]=='.') continue;
+            if (name.rfind("slot_",0)==0 && name.find(".myxc")!=std::string::npos) n++;
+        }
+        return n;
     }
+    for (int i=0;i<MYX_CHARACTER_SLOTS;i++){ char p[1100]; slot_path(p,sizeof(p),s->dir,i); std::ifstream f(p); if(f) n++; }
     return n;
 }
 
 int myx_character_store_active(const myx_character_store *s) {
-    char ap[1100];
-    active_path(ap, sizeof(ap), s->dir);
-    FILE *f = std::fopen(ap, "rb");
-    if (!f) return -1;
-    int a = -1;
-    if (std::fscanf(f, "%d", &a) != 1) a = -1;
-    std::fclose(f);
-    if (a < 0 || a >= MYX_CHARACTER_SLOTS) return -1;
+    if(!s) return -1;
+    char ap[1100]; active_path(ap,sizeof(ap),s->dir); int a=-1;
+    if(s->storage){ std::vector<uint8_t> d; if(s->storage->read_file(ap,d)&&!d.empty()){ char b[64]; std::snprintf(b,sizeof(b),"%.*s",(int)std::min(d.size(),(size_t)63),(char*)d.data()); std::sscanf(b,"%d",&a); } }
+    else { std::ifstream f(ap); if(f) f>>a; }
+    if(a<0||a>=MYX_CHARACTER_SLOTS) return -1;
     return a;
 }
 
 int myx_character_store_set_active(myx_character_store *s, int slot) {
-    if (slot < 0 || slot >= MYX_CHARACTER_SLOTS) return -1;
-    char ap[1100];
-    active_path(ap, sizeof(ap), s->dir);
-    FILE *f = std::fopen(ap, "wb");
-    if (!f) return -1;
-    std::fprintf(f, "%d\n", slot);
-    std::fclose(f);
-    return 0;
+    if (slot < 0 || slot >= MYX_CHARACTER_SLOTS || !s) return -1;
+    char ap[1100]; active_path(ap,sizeof(ap),s->dir);
+    std::string c = std::to_string(slot)+"\n";
+    if(s->storage) return s->storage->write_file(ap,c.c_str(),c.size())?0:-1;
+    std::ofstream f(ap); if(!f) return -1; f<<c; return 0;
 }
 
 myx_character *myx_character_store_get(myx_character_store *s, int slot) {
-    if (slot < 0 || slot >= MYX_CHARACTER_SLOTS) return nullptr;
-    char p[1100];
-    slot_path(p, sizeof(p), s->dir, slot);
-    FILE *f = std::fopen(p, "rb");
-    if (!f) return myx_character_create_default();
-    std::fseek(f, 0, SEEK_END);
-    long sz = std::ftell(f);
-    std::fseek(f, 0, SEEK_SET);
-    if (sz <= 0) { std::fclose(f); return myx_character_create_default(); }
-    uint8_t *buf = (uint8_t *)std::malloc((size_t)sz);
-    if (!buf) { std::fclose(f); return nullptr; }
-    size_t rd = std::fread(buf, 1, (size_t)sz, f);
-    std::fclose(f);
+    if (slot<0||slot>=MYX_CHARACTER_SLOTS||!s) return nullptr;
+    char p[1100]; slot_path(p,sizeof(p),s->dir,slot); std::vector<uint8_t> d;
+    if(s->storage && s->storage->read_file(p,d) && !d.empty()){
+        myx_character* c=nullptr; int r=myx_character_load(d.data(),d.size(),&c);
+        if(!c) return myx_character_create_default();
+        if(r!=0) std::fprintf(stderr,"store: slot %d corrupt (code %d)\n",slot,r);
+        return c;
+    }
+    std::ifstream f(p,std::ios::binary); if(!f) return myx_character_create_default();
+    f.seekg(0,std::ios::end); long sz=f.tellg(); f.seekg(0,std::ios::beg);
+    if(sz<=0) return myx_character_create_default();
+    uint8_t* buf=(uint8_t*)std::malloc((size_t)sz); if(!buf) return nullptr;
+    f.read((char*)buf,sz); size_t rd=(size_t)f.gcount(); f.close();
     myx_character *c = nullptr;
     int r = myx_character_load(buf, rd, &c);
     std::free(buf);

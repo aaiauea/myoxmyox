@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <climits>
 #include <vector>
+#include "myx_platform_posix.h"
 
 static int failures = 0;
 

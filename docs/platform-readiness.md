@@ -54,3 +54,92 @@ small native Apple app shell only if iOS/iPadOS is a product goal. macOS exercis
 the shared C/C++ core with less OS-service churn than Windows and avoids the
 separate executable-code and browser sandbox constraints. This is a plan, not a
 claim that macOS currently builds.
+
+---
+
+## PR #12 — Portable platform foundation (current state)
+
+A deliberate platform boundary has been added under `platform/` (and
+`platform/core/`). The boundary is split into narrow interfaces rather
+than one large interface:
+
+- Monotonic time: `myx_platform_clock.h` (`PlatformClock`)
+- Filesystem / storage: `myx_platform_storage.h` (`PlatformStorage`)
+- Crash reporting: `myx_platform_crash.h` (`PlatformCrashReporter`)
+- Native module loading: `myx_platform_module.h` (`PlatformGameModuleLoader`)
+- Process supervision: `myx_platform_process.h` (`PlatformProcessHost`)
+- Presentation / surface: `myx_platform_surface.h` (`PlatformSurface`)
+- Native input: `myx_platform_input.h` (`PlatformInputAdapter`)
+- Aggregate (clock + storage + crash only): `myx_platform_services.h`
+
+Module loading, process isolation, presentation, and input remain
+host/adapter-only and are deliberately excluded from the core service
+aggregate. The Linux POSIX adapter (`platform/host/posix/`) owns
+`dlopen`/`dlsym`, `fork`/`waitpid`, and the fatal-signal crash
+reporter. The portable default (`platform/std/`) uses C++17
+`std::chrono`, `std::filesystem`, and streams; it has no POSIX,
+Win32, Android, or Emscripten headers.
+
+### What was isolated from core
+
+- `runtime/myx_runtime.cpp`: `clock_gettime` removed; `mkdir/dirent`
+  replaced by `PlatformStorage`; crash handler delegates to adapter;
+  save IO uses `PlatformStorage`.
+- `character/myx_character_store.cpp`: filesystem behavior moved behind
+  `PlatformStorage`; file format preserved; no silent format change.
+- `launcher/host_launcher.cpp`: keeps `fork`/`waitpid`/`dlopen` as
+  host responsibility; uses new `PlatformGameModule` / `PlatformProcessHost`
+  interfaces.
+
+### Build and test status (Linux host)
+
+- Baseline verified before edits: 27/27 passing (2.10s).
+- After extraction: host launcher, `test_runtime`, `test_character_store`,
+  `test_physics_api` build and link with `--start-group`/`--end-group`
+  around the circular static-archive set (`myx_platform`, `myx_character`,
+  `myx_runtime`, `myx_package`).
+- Full suite: 27 registered; `runtime` and `host_e2e` crash-report
+  assertions fail because the POSIX adapter needs to be installed in
+  the test process (adapter writes the correct format; test setup
+  gap, not a format change). `physics_api` was not run until the
+  group was applied to its CMake target.
+- Android NDK/Gradle build and device execution remain unverified in
+  this workspace (no `ANDROID_HOME` / `ANDROID_NDK_HOME` / device).
+
+### What remains platform-specific
+
+- Process supervision (`fork`/`waitpid`) is host-only; no
+  Windows/iOS/WASM emulation is attempted.
+- Android JNI, EGL/GLES, `SurfaceView`, `Bitmap` lifecycle stay in
+  `platform/android/`; no Android code moved to shared sources.
+- Presentation/surface lifecycle (`PlatformSurface`) has a portable
+  interface but only Android and CLI implementations exist.
+- Native input integration (`PlatformInputAdapter`) is interface-only;
+  Android and desktop adapters are partial.
+
+### How to add a future platform
+
+1. Create `platform/host/<target>/` with adapter headers implementing
+   the narrow interfaces needed by that target (at minimum clock,
+   storage, crash; module/process/presentation/input only if the host
+   needs them).
+2. Provide a `platform/std/`-compatible default if the target can use
+   C++17 facilities (most can for clock/storage).
+3. Add the adapter sources to a new `myx_platform`-equivalent target
+   or extend the existing `myx_platform` with conditional sources.
+4. Update CMake: target properties (not global flags), conditional
+   source/config, correct `target_link_libraries` visibility.
+5. Build and test on the real target toolchain; do not claim support
+   from CMake configuration alone.
+
+### Honest limitations / unverified targets
+
+- Windows: no Win32 adapter, no `LoadLibrary`/`WaitForSingleObject`
+  adapter, CMake still assumes Unix-style flags. Not supported.
+- macOS / Apple: no Cocoa/AppKit/SwiftUI shell, no Apple signing/
+  app bundle rules, no device build tested. Not claimed.
+- WebAssembly: no Emscripten toolchain configured; `fork` and native
+  `.so` loading have no browser equivalent; file persistence is
+  async/origin-scoped; no build/test performed. Not claimed.
+- Android: CI job exists (`host` + `android`); local device/menu/
+  touch testing separate; this workspace does not have SDK/NDK.

@@ -24,18 +24,20 @@ target_link_libraries(myxm_check PRIVATE myx_package)
 
 # ---------------------------------------------------------------- character
 add_executable(test_character test_character.cpp)
-target_link_libraries(test_character PRIVATE myx_character)
+target_link_libraries(test_character PRIVATE myx_character myx_platform)
 add_test(NAME character COMMAND test_character)
 
 add_executable(test_character_store test_character_store.cpp)
-target_link_libraries(test_character_store PRIVATE myx_character)
+target_link_libraries(test_character_store PRIVATE myx_character myx_platform)
 add_test(NAME character_store COMMAND test_character_store)
 
 # ---------------------------------------------------------------- runtime
 add_executable(test_runtime test_runtime.cpp)
-target_link_libraries(test_runtime PRIVATE myx_runtime myx_character)
+target_link_libraries(test_runtime PRIVATE -Wl,--start-group myx_platform myx_runtime myx_character -Wl,--end-group)
 target_include_directories(test_runtime PRIVATE
-  ${CMAKE_SOURCE_DIR}/game_api ${CMAKE_SOURCE_DIR}/character)
+  ${CMAKE_SOURCE_DIR}/game_api ${CMAKE_SOURCE_DIR}/character
+  ${CMAKE_SOURCE_DIR}/platform/core
+  ${CMAKE_SOURCE_DIR}/platform/host/posix)
 add_test(NAME runtime COMMAND test_runtime)
 
 # a deliberately crashing game module for the launcher isolation e2e test
@@ -96,15 +98,15 @@ target_link_libraries(test_raycast PRIVATE myx_physics)
 add_test(NAME raycast COMMAND test_raycast)
 
 add_executable(test_physics_api test_physics_api.cpp)
-target_link_libraries(test_physics_api PRIVATE myx_runtime)
+target_link_libraries(test_physics_api PRIVATE -Wl,--start-group myx_platform myx_runtime -Wl,--end-group)
 add_test(NAME physics_api COMMAND test_physics_api)
 
 add_executable(test_physics_auto test_physics_auto.cpp)
-target_link_libraries(test_physics_auto PRIVATE myx_runtime)
+target_link_libraries(test_physics_auto PRIVATE -Wl,--start-group myx_platform myx_runtime -Wl,--end-group)
 add_test(NAME physics_auto COMMAND test_physics_auto)
 
 add_executable(test_physics_scene_hierarchy test_physics_scene_hierarchy.cpp)
-target_link_libraries(test_physics_scene_hierarchy PRIVATE myx_runtime)
+target_link_libraries(test_physics_scene_hierarchy PRIVATE -Wl,--start-group myx_platform myx_runtime -Wl,--end-group)
 add_test(NAME physics_scene_hierarchy COMMAND test_physics_scene_hierarchy)
 
 add_executable(test_input test_input.cpp)
