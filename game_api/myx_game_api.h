@@ -45,6 +45,8 @@ typedef struct myx_texture_impl *myx_texture;
 typedef struct myx_skybox_impl *myx_skybox;
 typedef struct myx_body_impl *myx_body;
 typedef struct myx_rope_impl *myx_rope;
+typedef struct myx_particle_emitter_impl *myx_particle_emitter;
+typedef struct myx_decal_impl *myx_decal;
 typedef struct myx_save      myx_save;
 
 /* Forward decl of the character (defined in character/myx_character.h). */
@@ -118,6 +120,53 @@ typedef struct {
     float distance;         /* world-space distance along the direction */
     int32_t triangle_index; /* mesh triangle index, -1 for primitive hits */
 } myx_raycast_hit;
+
+/* ---- particles / decals (used by the effects tail) ----
+ * Initialize struct_size to sizeof the desc. Ranges are min/max pairs;
+ * colors are RGBA component ranges (clamped to [0,1] by the runtime).
+ * `anchor_node` (may be NULL) attaches the emitter/decal to a scene node:
+ * emitter pose follows the node's world pose; a decal re-projects when the
+ * anchor moves. `texture` is an opaque myx_texture handle (may be NULL for
+ * untextured vertex-colored particles/decals). */
+enum { MYX_PARTICLE_SPACE_WORLD = 0, MYX_PARTICLE_SPACE_LOCAL = 1 };
+enum { MYX_PARTICLE_SIM_AUTO = 0, MYX_PARTICLE_SIM_CPU = 1, MYX_PARTICLE_SIM_GPU = 2 };
+
+typedef struct {
+    uint32_t struct_size;       /* sizeof(myx_particle_emitter_desc) */
+    int32_t space;              /* MYX_PARTICLE_SPACE_* */
+    int32_t simulation;         /* MYX_PARTICLE_SIM_* */
+    myx_node anchor_node;
+    myx_texture texture;
+    float position[3];
+    float rotation_xyzw[4];
+    float emission_rate;        /* particles/second; 0 = burst only */
+    int32_t emitting;
+    float lifetime_min, lifetime_max;
+    float velocity[3], velocity_spread[3], position_spread[3];
+    float acceleration[3], gravity_scale, damping;
+    float size_begin_min, size_begin_max, size_end_min, size_end_max;
+    float color_begin_min[4], color_begin_max[4];
+    float color_end_min[4], color_end_max[4];
+    float rotation_min, rotation_max, angular_velocity_min, angular_velocity_max;
+    uint32_t capacity;
+    uint64_t seed;              /* deterministic RNG seed */
+} myx_particle_emitter_desc;
+
+typedef struct {
+    uint32_t struct_size;       /* sizeof(myx_decal_desc) */
+    myx_node anchor_node;       /* NULL = snapshot projection */
+    myx_texture texture;
+    float position[3];
+    float normal[3];
+    float rotation;             /* radians around the normal */
+    float width, height;
+    float tint_rgba[4];
+    float opacity;
+    float lifetime;             /* seconds; <= 0 = persistent */
+    float fade_duration;        /* fade-out ramp at end of life */
+    float depth_bias;           /* world units along the surface normal */
+    float max_angle_degrees;    /* 0 = accept all intersecting triangles */
+} myx_decal_desc;
 
 /* ---- the function table (see top comment for ownership rules) ---- */
 typedef struct myx_game_api myx_game_api;
@@ -338,6 +387,43 @@ struct myx_game_api {
      * to on_update() and used for automatic physics stepping, after clamping.
      * Returns 0 while paused. */
     float (*get_delta_time)(void);
+
+    /* ---- particles / decals tail (check struct_size) ----
+     * Emitters and decals are owned by the world (destroyed with their
+     * destroy calls or when the world is recreated/destroyed). Simulation
+     * is automatic per tick (like physics): the runtime advances effects
+     * after on_update() and before rendering; particle_system_update()
+     * advances manually and suppresses the automatic advance for that
+     * frame. GPU simulation is used only when the active backend reports
+     * it (particle_emitter_is_gpu_simulated tells the truth); otherwise
+     * the CPU simulation runs, including on the software renderer. */
+    myx_particle_emitter (*particle_emitter_create)(myx_world *w,
+                                                    const myx_particle_emitter_desc *desc);
+    void (*particle_emitter_destroy)(myx_particle_emitter emitter);
+    /* Spawn now. CPU: returns particles spawned. GPU: returns count queued. */
+    int (*particle_emitter_burst)(myx_particle_emitter emitter, int count);
+    void (*particle_emitter_pause)(myx_particle_emitter emitter);
+    void (*particle_emitter_resume)(myx_particle_emitter emitter);
+    void (*particle_emitter_clear)(myx_particle_emitter emitter);
+    void (*particle_emitter_reset)(myx_particle_emitter emitter, uint64_t seed);
+    void (*particle_emitter_set_emitting)(myx_particle_emitter emitter, int emitting);
+    void (*particle_emitter_set_position)(myx_particle_emitter emitter,
+                                          float x, float y, float z);
+    int  (*particle_emitter_count)(myx_particle_emitter emitter);
+    int  (*particle_emitter_capacity)(myx_particle_emitter emitter);
+    int  (*particle_emitter_is_gpu_simulated)(myx_particle_emitter emitter);
+    void (*particle_system_update)(myx_world *w, float dt);
+    void (*particle_system_set_gravity)(myx_world *w, float x, float y, float z);
+    void (*particle_system_set_paused)(myx_world *w, int paused);
+    /* Project a decal onto current scene geometry. NULL when the desc is
+     * invalid or the rectangle touches no triangle. */
+    myx_decal (*decal_create)(myx_world *w, const myx_decal_desc *desc);
+    /* Raycast (world_raycast semantics), then project at the hit. */
+    myx_decal (*decal_create_raycast)(myx_world *w, const myx_ray *ray,
+                                     const myx_decal_desc *desc);
+    void (*decal_destroy)(myx_decal decal);
+    void (*decal_set_opacity)(myx_decal decal, float opacity);
+    int  (*decal_count)(myx_world *w);
 };
 
 /* ---- game entry point ----

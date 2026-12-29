@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #include "myx_renderer.h"
+#include "myx_particles.h"
+#include "myx_decals.h"
 
 /* Mini3's public headers are plain C. */
 #ifdef __cplusplus
@@ -23,6 +25,7 @@ extern "C" {
 #include "stb_image_write.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <new>
@@ -34,6 +37,7 @@ struct MyxRenderer::BackendState {
     void *instance = nullptr;
     void *shader_flat = nullptr;
     void *shader_gouraud = nullptr;
+    void *shader_unlit = nullptr; /* optional; unlit draws fall back to flat */
 
     struct GeometryEntry {
         const m3_mesh *mesh;
@@ -89,6 +93,14 @@ MyxRenderer::MyxRenderer(int width, int height)
 MyxRenderer::~MyxRenderer() {
     myx_2d_get_api()->destroy(canvas_);
     free(composite_);
+    /* GPU handles belong to the backend instance: destroy them (and the
+     * emitter/decal meshes that reference cached geometry) before the
+     * device states are released. */
+    teardown_gpu_bindings();
+    particles_.reset();
+    decals_.reset();
+    gpu_bindings_.clear();
+    effect_mesh_versions_.clear();
     release_resources();
 }
 
@@ -116,6 +128,7 @@ MyxRenderer::BackendState *MyxRenderer::create_state(const MyxRendererBackend &d
 
     state->shader_flat = ri->create_shader(state->instance, M3_SHADING_FLAT);
     state->shader_gouraud = ri->create_shader(state->instance, M3_SHADING_GOURAUD);
+    state->shader_unlit = ri->create_shader(state->instance, M3_SHADING_UNLIT);
     if (!state->shader_flat && !state->shader_gouraud) {
         destroy_state(state);
         return nullptr;
@@ -136,6 +149,7 @@ void MyxRenderer::destroy_state(BackendState *state) {
         if (state->shader_flat) state->ri->destroy_shader(state->instance, state->shader_flat);
         if (state->shader_gouraud)
             state->ri->destroy_shader(state->instance, state->shader_gouraud);
+        if (state->shader_unlit) state->ri->destroy_shader(state->instance, state->shader_unlit);
         state->ri->destroy(state->instance);
     }
     delete state;
@@ -147,6 +161,8 @@ void MyxRenderer::release_resources() {
     fallback_ = nullptr;
     primary_ = nullptr;
     active_ = nullptr;
+    gpu_bindings_.clear();
+    effect_mesh_versions_.clear();
 }
 
 bool MyxRenderer::set_backend(const MyxRendererBackend &description) {
@@ -173,6 +189,11 @@ bool MyxRenderer::set_backend(const MyxRendererBackend &description) {
         }
     }
 
+    /* GPU particle handles are owned by the outgoing device instance and
+     * must be destroyed before it (new_primary already exists, but the old
+     * primary_ is still the installed one here). */
+    teardown_gpu_bindings();
+    ++backend_generation_;
     release_resources();
     primary_ = new_primary;
     fallback_ = new_fallback;
@@ -267,6 +288,186 @@ void *MyxRenderer::texture_for(BackendState *state, const m3_texture *texture) {
     return handle;
 }
 
+
+// ---------------------------------------------------------------- effects
+
+myx::ParticleSystem &MyxRenderer::particles() {
+    if (!particles_) {
+        particles_.reset(new (std::nothrow) myx::ParticleSystem());
+        if (particles_)
+            particles_->set_mesh_callback(
+                [this](const m3_mesh *m) { drop_geometry_cache(m); });
+    }
+    static myx::ParticleSystem empty_fallback;
+    return particles_ ? *particles_ : empty_fallback;
+}
+
+myx::DecalSystem &MyxRenderer::decals() {
+    if (!decals_) {
+        decals_.reset(new (std::nothrow) myx::DecalSystem());
+        if (decals_)
+            decals_->set_mesh_callback(
+                [this](const m3_mesh *m) { drop_geometry_cache(m); });
+    }
+    static myx::DecalSystem empty_fallback;
+    return decals_ ? *decals_ : empty_fallback;
+}
+
+void MyxRenderer::drop_geometry_cache(const m3_mesh *mesh) {
+    if (!mesh) return;
+    for (BackendState *state : {primary_, fallback_}) {
+        if (!state || !state->ri || !state->instance) continue;
+        auto &entries = state->geometries;
+        for (size_t i = 0; i < entries.size();) {
+            if (entries[i].mesh == mesh) {
+                state->ri->destroy_geometry(state->instance, entries[i].geometry);
+                entries.erase(entries.begin() + (std::ptrdiff_t)i);
+            } else {
+                ++i;
+            }
+        }
+    }
+    effect_mesh_versions_.erase(mesh);
+}
+
+void MyxRenderer::ensure_effect_geometry_fresh(const m3_mesh *mesh, uint64_t version) {
+    if (!mesh) return;
+    auto it = effect_mesh_versions_.find(mesh);
+    if (it != effect_mesh_versions_.end() && it->second != version)
+        drop_geometry_cache(mesh);
+    effect_mesh_versions_[mesh] = version;
+}
+
+namespace {
+void fill_gpu_desc(const myx::ParticleEmitterDesc &d, m3_vec3 gravity,
+                   MyxGpuParticleDesc *out) {
+    *out = {};
+    out->capacity = d.capacity;
+    out->lifetime_min = d.lifetime_min;
+    out->lifetime_max = d.lifetime_max;
+    out->velocity[0] = d.velocity.x; out->velocity[1] = d.velocity.y; out->velocity[2] = d.velocity.z;
+    out->velocity_spread[0] = d.velocity_spread.x; out->velocity_spread[1] = d.velocity_spread.y; out->velocity_spread[2] = d.velocity_spread.z;
+    out->position_spread[0] = d.position_spread.x; out->position_spread[1] = d.position_spread.y; out->position_spread[2] = d.position_spread.z;
+    out->acceleration[0] = d.acceleration.x; out->acceleration[1] = d.acceleration.y; out->acceleration[2] = d.acceleration.z;
+    out->gravity[0] = gravity.x; out->gravity[1] = gravity.y; out->gravity[2] = gravity.z;
+    out->gravity_scale = d.gravity_scale;
+    out->damping = d.damping;
+    out->size_begin_min = d.size_begin_min; out->size_begin_max = d.size_begin_max;
+    out->size_end_min = d.size_end_min; out->size_end_max = d.size_end_max;
+    auto put = [](float dst[4], const myx::ParticleColor &c) {
+        dst[0] = c.r; dst[1] = c.g; dst[2] = c.b; dst[3] = c.a;
+    };
+    put(out->color_begin_min, d.color_begin_min);
+    put(out->color_begin_max, d.color_begin_max);
+    put(out->color_end_min, d.color_end_min);
+    put(out->color_end_max, d.color_end_max);
+    out->rotation_min = d.rotation_min; out->rotation_max = d.rotation_max;
+    out->angular_velocity_min = d.angular_velocity_min;
+    out->angular_velocity_max = d.angular_velocity_max;
+    out->seed = (uint32_t)(d.seed ^ (d.seed >> 32));
+    out->space = d.space == myx::ParticleSpace::Local ? 1 : 0;
+    out->texture = d.texture;
+}
+} // namespace
+
+void MyxRenderer::teardown_gpu_bindings() {
+    if (gpu_bindings_.empty()) return;
+    /* Liveness is by pointer identity against the live emitter list; dead
+     * emitters' handles are still destroyed (ops use only the handle), but
+     * dead objects are never dereferenced. */
+    std::vector<myx::ParticleEmitter*> live;
+    if (particles_) live = particles_->emitters();
+    const MyxRendererParticleOps *ops =
+        primary_ ? primary_->description.particle_ops : nullptr;
+    for (auto &entry : gpu_bindings_) {
+        GpuBinding &b = entry.second;
+        const bool alive = std::find(live.begin(), live.end(), entry.first) != live.end();
+        if (b.handle && b.ops && primary_ && primary_->instance &&
+            b.ops == ops && b.generation == backend_generation_) {
+            b.ops->destroy_emitter(primary_->instance, primary_->description.user,
+                                   b.handle);
+        }
+        if (alive) {
+            entry.first->set_gpu_simulated(false);
+            /* Leave the CPU pool clean for the fallback path. */
+            entry.first->clear();
+        }
+    }
+    gpu_bindings_.clear();
+}
+
+bool MyxRenderer::ensure_gpu_binding(myx::ParticleEmitter *emitter) {
+    if (!emitter || !primary_ || !particles_) return false;
+    const MyxRendererParticleOps *ops = primary_->description.particle_ops;
+    if (!ops || !(primary_->description.flags & MYX_RENDERER_BACKEND_GPU_PARTICLES) ||
+        !ops->create_emitter)
+        return false;
+    auto it = gpu_bindings_.find(emitter);
+    if (it != gpu_bindings_.end() && it->second.handle &&
+        it->second.ops == ops && it->second.generation == backend_generation_)
+        return true;
+    if (it != gpu_bindings_.end() && it->second.handle && it->second.ops)
+        it->second.ops->destroy_emitter(primary_->instance,
+                                        primary_->description.user, it->second.handle);
+    MyxGpuParticleDesc gd;
+    fill_gpu_desc(emitter->desc(), particles_->gravity(), &gd);
+    void *handle = ops->create_emitter(primary_->instance,
+                                       primary_->description.user, &gd);
+    if (!handle) {
+        gpu_bindings_.erase(emitter);
+        return false;
+    }
+    GpuBinding b;
+    b.handle = handle;
+    b.ops = ops;
+    b.generation = backend_generation_;
+    gpu_bindings_[emitter] = b;
+    emitter->set_gpu_simulated(true);
+    emitter->clear(); /* CPU pool is not authoritative while GPU-simulated */
+    return true;
+}
+
+bool MyxRenderer::gpu_particles_active() const {
+    for (const auto &entry : gpu_bindings_)
+        if (entry.second.handle) return true;
+    return false;
+}
+
+void MyxRenderer::update_effects(float dt) {
+    if (!std::isfinite(dt) || dt < 0.0f) return;
+    /* Lazily create systems only when a caller actually drives effects, so
+     * plain scene rendering pays nothing. */
+    if (particles_ || decals_) {
+        if (decals_) decals_->update(dt);
+    }
+    if (!particles_) return;
+    /* Prune bindings of destroyed emitters (handles destroyed here while
+     * the creating backend instance is still installed). */
+    {
+        auto &live = particles_->emitters();
+        for (auto it = gpu_bindings_.begin(); it != gpu_bindings_.end();) {
+            if (std::find(live.begin(), live.end(), it->first) == live.end()) {
+                if (it->second.handle && it->second.ops && primary_ &&
+                    it->second.ops == primary_->description.particle_ops)
+                    it->second.ops->destroy_emitter(primary_->instance,
+                                                    primary_->description.user,
+                                                    it->second.handle);
+                it = gpu_bindings_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (myx::ParticleEmitter *e : particles_->emitters()) {
+        const bool want_gpu = e->desc().simulation != myx::ParticleSimulationMode::Cpu;
+        const bool gpu = want_gpu && ensure_gpu_binding(e);
+        e->set_gpu_simulated(gpu);
+        if (!gpu) (void)e->take_gpu_burst(); /* drained: CPU path already spawned */
+    }
+    particles_->update(dt); /* skips GPU-simulated emitters */
+    gpu_dt_accumulator_ = std::min(gpu_dt_accumulator_ + dt, 1.0f);
+}
+
 int MyxRenderer::render_state(BackendState *state, const m3_frame *frame) {
     if (!state || !state->ri || !state->instance || !frame) return -1;
     const m3_renderer_interface *ri = state->ri;
@@ -284,7 +485,9 @@ int MyxRenderer::render_state(BackendState *state, const m3_frame *frame) {
         }
 
         m3_shading_mode mode = m3_material_shading(draw->material);
-        void *shader = mode == M3_SHADING_GOURAUD ? state->shader_gouraud : state->shader_flat;
+        void *shader = mode == M3_SHADING_GOURAUD ? state->shader_gouraud
+                     : mode == M3_SHADING_UNLIT ? (state->shader_unlit ? state->shader_unlit : state->shader_flat)
+                     : state->shader_flat;
         if (!shader) shader = state->shader_flat ? state->shader_flat : state->shader_gouraud;
         if (!shader) {
             failed = true;
@@ -303,6 +506,47 @@ int MyxRenderer::render_state(BackendState *state, const m3_frame *frame) {
         }
         ri->submit(state->instance, frame, draw, geometry, shader);
         ++submitted;
+    }
+
+    /* GPU particles render inside the backend frame (after opaque and
+     * alpha-blended mesh draws). Only on the primary device: a frame that
+     * fell back to the software state renders CPU particles instead. */
+    if (state == primary_ && state->description.particle_ops && particles_ &&
+        !gpu_bindings_.empty()) {
+        const MyxRendererParticleOps *ops = state->description.particle_ops;
+        const m3_mat4 view_proj = m3_mat4_multiply(frame->proj, frame->view);
+        const float dt = gpu_dt_accumulator_;
+        for (auto &entry : gpu_bindings_) {
+            myx::ParticleEmitter *emitter = entry.first;
+            GpuBinding &binding = entry.second;
+            if (!binding.handle || !emitter->gpu_simulated() || emitter->paused())
+                continue;
+            if (std::find(particles_->emitters().begin(), particles_->emitters().end(),
+                          emitter) == particles_->emitters().end())
+                continue;
+            const m3_mat4 pose = emitter->pose();
+            const m3_mat4 model = emitter->desc().space == myx::ParticleSpace::Local
+                                      ? pose
+                                      : m3_mat4_identity();
+            uint32_t spawn = emitter->take_emission_budget(dt) + emitter->take_gpu_burst();
+            if (spawn > emitter->desc().capacity) spawn = emitter->desc().capacity;
+            const uint32_t seed = (uint32_t)(emitter->desc().seed ^
+                                             (gpu_frame_counter_ * 2654435761u));
+            ++gpu_frame_counter_;
+            float origin[3] = {pose.m[12], pose.m[13], pose.m[14]};
+            float right[3] = {cam_right_.x, cam_right_.y, cam_right_.z};
+            float up[3] = {cam_up_.x, cam_up_.y, cam_up_.z};
+            int ok = 1;
+            if (ops->update)
+                ok = ops->update(state->instance, state->description.user,
+                                 binding.handle, dt, spawn, seed, origin, pose.m);
+            if (ok && ops->render)
+                ok = ops->render(state->instance, state->description.user,
+                                 binding.handle, view_proj.m, model.m, right, up);
+            if (!ok) failed = true;
+            ++submitted;
+        }
+        gpu_dt_accumulator_ = 0.0f;
     }
     ri->end_frame(state->instance, frame);
 
@@ -344,6 +588,33 @@ int MyxRenderer::render() {
     m3_frame frame;
     if (m3_frame_build(&frame, scene_, camera_, lighting_) != 1) return -1;
     m3_frame_set_skybox(&frame, skybox_);
+
+    /* Camera basis for particle billboards (world space). */
+    {
+        const m3_quat q = m3_camera_rotation(camera_);
+        cam_right_ = m3_quat_rotate_vec3(q, M3_VEC3(1.0f, 0.0f, 0.0f));
+        cam_up_ = m3_quat_rotate_vec3(q, M3_VEC3(0.0f, 1.0f, 0.0f));
+    }
+
+    /* Decals first (creation order), then CPU particles: transparent draws
+     * composite in submission order on both backends. */
+    if (decals_) {
+        for (myx::Decal *d : decals_->decals()) {
+            const m3_mesh *mesh = d->mesh();
+            if (!mesh || !d->material()) continue;
+            ensure_effect_geometry_fresh(mesh, d->mesh_version());
+            (void)m3_frame_append(&frame, mesh, d->material(), m3_mat4_identity());
+        }
+    }
+    if (particles_) {
+        for (myx::ParticleEmitter *e : particles_->emitters()) {
+            if (e->gpu_simulated()) continue; /* drawn by the GPU pass */
+            const m3_mesh *mesh = e->render_mesh(cam_right_, cam_up_);
+            if (!mesh || !e->material()) continue;
+            ensure_effect_geometry_fresh(mesh, e->mesh_version());
+            (void)m3_frame_append(&frame, mesh, e->material(), m3_mat4_identity());
+        }
+    }
 
     BackendState *state = primary_;
     if ((primary_->description.flags & MYX_RENDERER_BACKEND_GPU) && skybox_ &&

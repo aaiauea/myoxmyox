@@ -60,8 +60,52 @@ enum {
     MYX_RENDERER_BACKEND_READBACK = 1u << 2,
     MYX_RENDERER_BACKEND_PRESENT_RGBA = 1u << 3,
     MYX_RENDERER_BACKEND_VISIBLE_PIXELS = 1u << 4,
-    MYX_RENDERER_BACKEND_SKYBOX = 1u << 5
+    MYX_RENDERER_BACKEND_SKYBOX = 1u << 5,
+    /* Backend can simulate+render particles on the GPU (transform feedback
+     * on GLES3). Only set when the implementation really does so; CPU-only
+     * backends must leave it clear. */
+    MYX_RENDERER_BACKEND_GPU_PARTICLES = 1u << 6
 };
+
+/* Plain-data GPU particle emitter description (mirrors the CPU emitter
+ * config; the GLES backend copies what it needs at creation). Arrays are
+ * RGBA / XYZ triples as noted. `space` is 0=world, 1=local (the render call
+ * supplies the model matrix for local-space emitters). */
+typedef struct MyxGpuParticleDesc {
+    uint32_t capacity;
+    float lifetime_min, lifetime_max;
+    float velocity[3], velocity_spread[3], position_spread[3];
+    float acceleration[3], gravity[3];
+    float gravity_scale, damping;
+    float size_begin_min, size_begin_max, size_end_min, size_end_max;
+    float color_begin_min[4], color_begin_max[4];
+    float color_end_min[4], color_end_max[4];
+    float rotation_min, rotation_max;
+    float angular_velocity_min, angular_velocity_max;
+    uint32_t seed;
+    int32_t space;
+    const struct m3_texture *texture; /* borrowed; may be NULL */
+} MyxGpuParticleDesc;
+
+/* Optional GPU particle hooks. Handles are owned by the backend and must be
+ * destroyed (destroy_emitter) before the backend instance is destroyed;
+ * MyxRenderer does this on backend switches. All functions return 1 on
+ * success, 0 on failure (the renderer then falls back to CPU particles).
+ * `update` advances simulation by dt seconds and spawns up to
+ * `spawn_count` particles (emission budget + bursts, computed CPU-side).
+ * `render` draws the current state as camera-facing billboards inside the
+ * current frame (between begin/end frame). */
+typedef struct MyxRendererParticleOps {
+    void *(*create_emitter)(void *backend, void *user, const MyxGpuParticleDesc *desc);
+    void (*destroy_emitter)(void *backend, void *user, void *handle);
+    int (*update)(void *backend, void *user, void *handle, float dt,
+                  uint32_t spawn_count, uint32_t frame_seed,
+                  const float origin[3], const float basis[16]);
+    int (*render)(void *backend, void *user, void *handle,
+                  const float view_proj[16], const float model[16],
+                  const float cam_right[3], const float cam_up[3]);
+    uint32_t flags; /* bit 0: transform-feedback simulation */
+} MyxRendererParticleOps;
 
 typedef struct MyxRendererBackend {
     /* const m3_renderer_interface * (Mini3 uses an anonymous C typedef). */
@@ -77,6 +121,7 @@ typedef struct MyxRendererBackend {
     const char *name;                        /* diagnostic name, may be NULL */
     uint32_t flags;                          /* MYX_RENDERER_BACKEND_* */
     MyxRendererPresentFrameFn present_frame; /* optional; window/surface swap */
+    const MyxRendererParticleOps *particle_ops; /* optional; GPU particles */
 } MyxRendererBackend;
 
 #ifdef __cplusplus

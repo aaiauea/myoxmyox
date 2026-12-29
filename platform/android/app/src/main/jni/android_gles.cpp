@@ -84,6 +84,18 @@ static void load_gl_functions(MyxGLFunctions *f) {
     f->active_texture = glActiveTexture;
     f->tex_image_2d = glTexImage2D;
     f->tex_parameteri = glTexParameteri;
+    f->blend_func = glBlendFunc;
+    f->uniform1f = glUniform1f;
+    f->buffer_sub_data = glBufferSubData;
+    f->vertex_attrib_divisor = glVertexAttribDivisor;
+    f->draw_arrays_instanced = glDrawArraysInstanced;
+    f->gen_transform_feedbacks = glGenTransformFeedbacks;
+    f->delete_transform_feedbacks = glDeleteTransformFeedbacks;
+    f->bind_transform_feedback = glBindTransformFeedback;
+    f->transform_feedback_varyings = glTransformFeedbackVaryings;
+    f->begin_transform_feedback = glBeginTransformFeedback;
+    f->end_transform_feedback = glEndTransformFeedback;
+    f->bind_buffer_base = glBindBufferBase;
 }
 
 static void log_gl(void *user, int, const char *message) {

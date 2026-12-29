@@ -13,6 +13,8 @@
 #include "myx_render_backend.h"
 #include <cstdint>
 #include <cstddef>
+#include <memory>
+#include <unordered_map>
 
 /* mini3 headers are plain C without __cplusplus guards. */
 #ifdef __cplusplus
@@ -29,6 +31,11 @@ struct m3_mesh;
 struct m3_skybox;
 struct m3_texture;
 struct m3_frame;
+namespace myx {
+class ParticleSystem;
+class DecalSystem;
+class ParticleEmitter;
+} /* namespace myx */
 
 #ifdef __cplusplus
 
@@ -83,6 +90,24 @@ public:
     int width() const { return width_; }
     int height() const { return height_; }
 
+    /* ---- particles & decals (owned by the renderer) ----
+     * Systems are created lazily; the renderer drops stale backend geometry
+     * automatically via each emitter/decal mesh callback. */
+    myx::ParticleSystem &particles();
+    myx::DecalSystem &decals();
+
+    /* Advance particle/decal simulation by dt seconds and (re)bind GPU
+     * emitters to the active backend. The runtime calls this once per tick;
+     * direct MyxRenderer users call it before render(). GPU emitters are
+     * updated+rendered inside render(); their spawn budgets accumulate
+     * here. Switching backends destroys GPU emitter handles before the old
+     * device, and falling back to CPU clears the CPU pool (documented in
+     * docs/particles.md). */
+    void update_effects(float dt);
+
+    /* True when at least one emitter is currently GPU-simulated. */
+    bool gpu_particles_active() const;
+
 private:
     struct BackendState;
 
@@ -95,6 +120,17 @@ private:
     bool present_composite(BackendState *state);
 
     void release_resources();
+
+    /* GPU particle binding bookkeeping (handles owned by the backend). */
+    struct GpuBinding {
+        void *handle = nullptr;
+        const MyxRendererParticleOps *ops = nullptr;
+        uint32_t generation = 0;
+    };
+    void teardown_gpu_bindings();
+    bool ensure_gpu_binding(myx::ParticleEmitter *emitter);
+    void drop_geometry_cache(const m3_mesh *mesh);
+    void ensure_effect_geometry_fresh(const m3_mesh *mesh, uint64_t version);
 
     myx_overlay_fn overlay_ = nullptr;
     void *overlay_user_ = nullptr;
@@ -113,6 +149,15 @@ private:
     BackendState *primary_ = nullptr;
     BackendState *fallback_ = nullptr;
     BackendState *active_ = nullptr;
+
+    std::unique_ptr<myx::ParticleSystem> particles_;
+    std::unique_ptr<myx::DecalSystem> decals_;
+    std::unordered_map<myx::ParticleEmitter *, GpuBinding> gpu_bindings_;
+    std::unordered_map<const m3_mesh *, uint64_t> effect_mesh_versions_;
+    uint32_t backend_generation_ = 0;
+    float gpu_dt_accumulator_ = 0.0f;
+    m3_vec3 cam_right_ = {1.0f, 0.0f, 0.0f}, cam_up_ = {0.0f, 1.0f, 0.0f};
+    uint32_t gpu_frame_counter_ = 1;
 };
 
 #endif /* __cplusplus */

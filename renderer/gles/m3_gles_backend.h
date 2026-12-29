@@ -79,7 +79,16 @@ enum {
     MYX_GL_VERTEX_SHADER = 0x8B31,
     MYX_GL_COMPILE_STATUS = 0x8B81,
     MYX_GL_LINK_STATUS = 0x8B82,
-    MYX_GL_MAX_FRAGMENT_UNIFORM_VECTORS = 0x8DFD
+    MYX_GL_MAX_FRAGMENT_UNIFORM_VECTORS = 0x8DFD,
+    /* ---- particles/decals extension (standard GLES3 values) ---- */
+    MYX_GL_POINTS = 0x0000,
+    MYX_GL_SRC_ALPHA = 0x0302,
+    MYX_GL_ONE_MINUS_SRC_ALPHA = 0x0303,
+    MYX_GL_TRANSFORM_FEEDBACK_BUFFER = 0x8C8E,
+    MYX_GL_INTERLEAVED_ATTRIBS = 0x8C8C,
+    MYX_GL_TRANSFORM_FEEDBACK = 0x8E22,
+    MYX_GL_STREAM_DRAW = 0x88E0,
+    MYX_GL_DYNAMIC_DRAW = 0x88E8
 };
 
 typedef struct MyxGLFunctions {
@@ -147,7 +156,30 @@ typedef struct MyxGLFunctions {
                          MyxGLsizei width, MyxGLsizei height, MyxGLint border,
                          MyxGLenum format, MyxGLenum type, const void *pixels);
     void (*tex_parameteri)(MyxGLenum target, MyxGLenum name, MyxGLint value);
+
+    /* ---- extension (appended after tex_parameteri so existing adapters
+     * that zero-fill the struct stay valid; blend_func/uniform1f are
+     * required, the transform-feedback/instancing entries are optional and
+     * gate GPU particle simulation) ---- */
+    void (*blend_func)(MyxGLenum sfactor, MyxGLenum dfactor);
+    void (*uniform1f)(MyxGLint location, MyxGLfloat value);
+    void (*buffer_sub_data)(MyxGLenum target, MyxGLintptr offset, MyxGLsizeiptr size,
+                            const void *data);
+    void (*vertex_attrib_divisor)(MyxGLuint index, MyxGLuint divisor);
+    void (*draw_arrays_instanced)(MyxGLenum mode, MyxGLint first, MyxGLsizei count,
+                                  MyxGLsizei instance_count);
+    void (*gen_transform_feedbacks)(MyxGLsizei count, MyxGLuint *arrays);
+    void (*delete_transform_feedbacks)(MyxGLsizei count, const MyxGLuint *arrays);
+    void (*bind_transform_feedback)(MyxGLenum target, MyxGLuint array);
+    void (*transform_feedback_varyings)(MyxGLuint program, MyxGLsizei count,
+                                        const MyxGLchar *const *varyings, MyxGLenum buffer_mode);
+    void (*begin_transform_feedback)(MyxGLenum primitive_mode);
+    void (*end_transform_feedback)(void);
+    void (*bind_buffer_base)(MyxGLenum target, MyxGLuint index, MyxGLuint buffer);
 } MyxGLFunctions;
+
+/* 1 when the table carries the full transform-feedback particle set. */
+int m3_gles_functions_support_transform_feedback(const MyxGLFunctions *functions);
 
 typedef void (*MyxGLLogFn)(void *user, int level, const char *message);
 
@@ -166,6 +198,9 @@ typedef struct m3_gles m3_gles;
  * the backend copies the function table and log callback at creation. */
 const m3_renderer_interface *m3_gles_renderer_get_interface(void);
 const MyxRendererTextureOps *m3_gles_texture_ops(void);
+/* GPU particle ops (transform feedback). The descriptor only advertises
+ * them when the function table carries the full TF set. */
+const MyxRendererParticleOps *m3_gles_particle_ops(void);
 MyxRendererBackend m3_gles_renderer_backend(const MyxGLConfig *config);
 
 /* Public for platform readback/presentation adapters and conformance tests. */
