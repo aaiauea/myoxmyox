@@ -30,7 +30,7 @@
  *   - The Game API (game_api/myx_game_api.h) and the .myxm format are
  *     unchanged by this boundary.
  *
- * See docs/platform-abstraction.md for the architecture and the procedure for
+ * See docs/platform-architecture.md for the architecture and the procedure for
  * adding a new platform.
  */
 #ifndef MYX_PLATFORM_H
