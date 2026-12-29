@@ -119,3 +119,15 @@ Run `make texture-demo` (or CMake's `texture_native`) to write a textured quad t
 for mesh UVs, raw RGBA creation, assignment, rendering, and explicit cleanup.
 See [architecture and ownership](docs/ARCHITECTURE.md#uvs-and-textures) and
 [WebGL2 setup/testing](docs/WEBGL2_DEMO.md#texture-support).
+
+### Smoothed normals and custom camera matrices
+
+Call `m3_mesh_compute_smooth_normals(mesh)` to generate smooth per-vertex
+normals (averaged adjacent face normals, normalized) for Gouraud shading;
+flat shading is unchanged, and vertices that only share a position — not an
+index — are not welded, so split-vertex meshes like the cube stay faceted.
+Cameras can override their view and/or projection matrices independently
+with `m3_camera_set_view_matrix()` / `m3_camera_set_projection_matrix()` and
+restore the automatic matrices with the matching `m3_camera_reset_*_matrix()`;
+parameter changes never discard an active override. See
+[Smoothed normals and custom camera matrices](docs/ARCHITECTURE.md#smoothed-normals-and-custom-camera-matrices).

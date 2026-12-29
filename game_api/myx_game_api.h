@@ -43,6 +43,8 @@ typedef struct myx_mesh_impl *myx_mesh;
 typedef struct myx_material_impl *myx_material;
 typedef struct myx_texture_impl *myx_texture;
 typedef struct myx_skybox_impl *myx_skybox;
+typedef struct myx_body_impl *myx_body;
+typedef struct myx_rope_impl *myx_rope;
 typedef struct myx_save      myx_save;
 
 /* Forward decl of the character (defined in character/myx_character.h). */
@@ -96,6 +98,26 @@ typedef void (*myx_input_subscriber_fn)(const myx_input_event *event,
                                         const myx_input_context *context, void *user);
 typedef int (*myx_input_interceptor_fn)(myx_input_event *event,
                                         const myx_input_context *context, void *user);
+
+/* ---- physics query types (used by the physics/raycast tail) ----
+ * Initialize struct_size. `direction` is normalized by the runtime, so
+ * `myx_raycast_hit.distance` is a world-space distance. `max_distance <= 0`
+ * means unlimited. */
+typedef struct {
+    uint32_t struct_size;   /* sizeof(myx_ray) */
+    float origin[3];
+    float direction[3];
+    float max_distance;
+} myx_ray;
+
+typedef struct {
+    uint32_t struct_size;   /* sizeof(myx_raycast_hit) */
+    myx_node object;        /* hit scene node; NULL when nothing was hit */
+    float point[3];         /* world-space hit position */
+    float normal[3];        /* world-space unit normal, facing the ray */
+    float distance;         /* world-space distance along the direction */
+    int32_t triangle_index; /* mesh triangle index, -1 for primitive hits */
+} myx_raycast_hit;
 
 /* ---- the function table (see top comment for ownership rules) ---- */
 typedef struct myx_game_api myx_game_api;
@@ -202,6 +224,120 @@ struct myx_game_api {
     int (*input_method_remove)(const char *id);
     int (*input_method_emit)(const char *id, const char *player_id,
                              const myx_input_event *event);
+
+    /* ---- physics / raycasting tail (check struct_size before use) ----
+     * Bodies and ropes are owned by the world. They are destroyed with
+     * body_destroy / rope_destroy or when the world is recreated/destroyed.
+     *
+     * Units: metres, kilograms, seconds; world gravity defaults to
+     * (0, -9.81, 0). A body created with mass <= 0 is static. Bodies may be
+     * attached to a scene node (node may be NULL for a headless body). Bodies
+     * are world-space while node transforms are local to their parent, so the
+     * runtime converts in both directions: a body starts at the node's WORLD
+     * transform, and after every simulation advance the body's world pose is
+     * written back as the node's local transform (parent translation, rotation
+     * and scale are accounted for; the node's authored local scale is left
+     * untouched). Two ancestor cases cannot be represented by a T*R*S node
+     * transform, and both are reported:
+     *   - non-uniform or mirrored scale: position stays exact, the rotation is
+     *     the composed ancestor rotation (approximate), runtime warning;
+     *   - zero (collapsed) scale on an axis: the world orientation is
+     *     degenerate and a world position needing that axis cannot be written at
+     *     all, so such a node keeps its previous transform instead of being
+     *     placed somewhere that does not match its body (distinct warning).
+     * Exactness never claims more than the hierarchy can produce.
+     *
+     * Simulation is fixed-timestep and automatic: the runtime accumulates the
+     * frame delta on every tick and runs whole 1/60 s (configurable) substeps,
+     * so behaviour does not depend on the rendering frame rate and games do not
+     * need to call physics_step() at all. The frame delta comes from
+     * myx_runtime_tick()'s `dt` (see get_delta_time) and is clamped to
+     * [0, 0.25] s; pauses do not accumulate simulation debt.
+     *
+     * physics_step(frame_dt) stays available for manual or specialized use. A
+     * manual call made during the current frame suppresses the runtime's
+     * automatic advance for that frame, so a game that keeps calling it is
+     * never advanced twice. physics_set_auto_step(w, 0) disables automatic
+     * stepping for a world entirely. */
+    void (*physics_set_gravity)(myx_world *w, float x, float y, float z);
+    /* Fixed step (clamped to [1/240, 1/10] s) and substep cap (default 8). */
+    void (*physics_set_fixed_timestep)(myx_world *w, float dt, int max_substeps);
+    void (*physics_set_solver_iterations)(myx_world *w, int iterations);
+    /* Box (half extents) / sphere rigidbodies. Anchored at the node's current
+     * WORLD transform when `node` is non-NULL. Returns NULL on failure. */
+    myx_body (*body_create_box)(myx_world *w, myx_node node,
+                                float hx, float hy, float hz, float mass);
+    myx_body (*body_create_sphere)(myx_world *w, myx_node node,
+                                   float radius, float mass);
+    void (*body_destroy)(myx_body b);
+    void (*body_set_mass)(myx_body b, float mass);
+    void (*body_set_static)(myx_body b, int is_static);
+    void (*body_set_kinematic)(myx_body b, int is_kinematic);
+    void (*body_set_position)(myx_body b, float x, float y, float z);
+    void (*body_set_rotation)(myx_body b, float qx, float qy, float qz, float qw);
+    /* out_xyz / out_xyzw must hold 3 / 4 floats. */
+    void (*body_get_position)(myx_body b, float out_xyz[3]);
+    void (*body_get_rotation)(myx_body b, float out_xyzw[4]);
+    void (*body_set_linear_velocity)(myx_body b, float x, float y, float z);
+    void (*body_set_angular_velocity)(myx_body b, float x, float y, float z);
+    void (*body_get_linear_velocity)(myx_body b, float out_xyz[3]);
+    void (*body_set_damping)(myx_body b, float linear, float angular);
+    void (*body_set_gravity_scale)(myx_body b, float scale);
+    void (*body_set_restitution)(myx_body b, float restitution);
+    void (*body_set_friction)(myx_body b, float friction);
+    /* Forces/torques accumulate until the next physics step; impulses act
+     * immediately. All are ignored by static and kinematic bodies. */
+    void (*body_apply_force)(myx_body b, float x, float y, float z);
+    void (*body_apply_impulse)(myx_body b, float x, float y, float z);
+    void (*body_apply_torque)(myx_body b, float x, float y, float z);
+    void (*body_apply_impulse_at)(myx_body b, float ix, float iy, float iz,
+                                  float px, float py, float pz);
+    /* Manual stepping (optional): advance the simulation now and synchronize
+     * attached nodes. Returns the number of fixed substeps that ran (0 if the
+     * world has no physics or frame_dt <= 0). Calling this inside on_update()
+     * marks the frame as manually stepped and suppresses the runtime's
+     * automatic advance for that frame. */
+    int (*physics_step)(myx_world *w, float frame_dt);
+    /* Rope: a maximum-distance constraint, never a rigid rod. Slack while the
+     * anchors are closer than `length`. A NULL body means a fixed world anchor
+     * and the matching anchor array is world-space; otherwise the anchor is
+     * body-local. `segments` > 1 adds free intermediate points.
+     * `anchor_a`/`anchor_b` may be NULL for the origin. */
+    myx_rope (*physics_create_rope)(myx_world *w, myx_body a, myx_body b,
+                                    const float anchor_a[3], const float anchor_b[3],
+                                    float length, int iterations, int segments);
+    void (*rope_set_length)(myx_rope r, float length);
+    void (*rope_set_iterations)(myx_rope r, int iterations);
+    void (*rope_set_damping)(myx_rope r, float damping);
+    void (*rope_set_stiffness)(myx_rope r, float stiffness);
+    /* 1 while the rope is at/beyond its maximum length. */
+    int  (*rope_is_taut)(myx_rope r);
+    void (*rope_destroy)(myx_rope r);
+    /* Nearest ray hit against scene geometry (with or without rigidbodies).
+     * Fills `out` (struct_size must be set) and returns 1 on a hit, 0 when the
+     * ray misses (out->object is set to NULL), -1 on invalid arguments. */
+    int (*world_raycast)(myx_world *w, const myx_ray *ray, myx_raycast_hit *out);
+    /* Every object hit along the ray (nearest triangle of each mesh), nearest
+     * first. Writes at most max_hits entries and returns the number written;
+     * 0 when the ray misses. */
+    int (*world_raycast_all)(myx_world *w, const myx_ray *ray,
+                             myx_raycast_hit *out, int max_hits);
+
+    /* ---- automatic stepping / frame timing tail (check struct_size) ----
+     * Automatic stepping is on by default for the active world. The fixed
+     * timestep, substep cap and damping/length configuration above still
+     * apply; automatic stepping only decides *who* calls the advance. */
+    /* Enable (1, default) or disable (0) automatic stepping. Disabling it
+     * hands full control to physics_step(). */
+    void (*physics_set_auto_step)(myx_world *w, int enabled);
+    int  (*physics_auto_step_enabled)(myx_world *w);
+    /* Simulated physics time in seconds (sum of executed fixed steps). Useful
+     * to verify that automatic and manual stepping do not double advance. */
+    float (*physics_simulated_time)(myx_world *w);
+    /* Delta time of the current frame in seconds: the value the runtime passed
+     * to on_update() and used for automatic physics stepping, after clamping.
+     * Returns 0 while paused. */
+    float (*get_delta_time)(void);
 };
 
 /* ---- game entry point ----

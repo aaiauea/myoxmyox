@@ -58,6 +58,8 @@ This builds:
 - `libmyx_package` — `.myxm` parser/validator + builder (C).
 - `libmyx_character` — character model, skin editor logic, hats, persistence (C++).
 - `libmyx_runtime` — lifecycle, fixed-timestep loop, save storage, crash handler, and the controller-independent typed input system (C++); see [input-system.md](input-system.md).
+- `libmyx_physics` — rigidbodies (box/sphere), fixed-timestep solver, rope
+  constraints and scene raycasting; see [physics.md](physics.md).
 - `libmyx_2d` — [native 2D renderer and game overlay API](renderer-2d.md), independent of mini3.
 - `libmyx_renderer` + `libmyxmini3` — mini3 wrapper (software backend), compiled
   from the vendored mini3 sources (its own CMakeLists/Makefile reference

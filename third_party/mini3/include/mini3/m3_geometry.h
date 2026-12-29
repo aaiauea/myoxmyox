@@ -11,6 +11,12 @@
  * Faceted ("flat") shading in a backend typically re-derives the face normal
  * from positions and ignores per-vertex normals; Gouraud uses normals and
  * colors for per-vertex lighting.
+ *
+ * Smoothed normals: m3_mesh_compute_smooth_normals() derives per-vertex
+ * normals from the geometry so adjacent faces shade smoothly under
+ * per-vertex (Gouraud) shading. It only smooths across vertices that share
+ * an index -- split vertices (e.g. the cube's 24 per-face vertices) keep
+ * their per-face normals. See the function documentation below.
  */
 #ifndef M3_GEOMETRY_H
 #define M3_GEOMETRY_H
@@ -56,6 +62,38 @@ const m3_vec3*      m3_mesh_normals(const m3_mesh* mesh); /* NULL if none */
 const float*        m3_mesh_colors(const m3_mesh* mesh);  /* NULL if none */
 const float*       m3_mesh_uvs(const m3_mesh* mesh); /* NULL if none */
 const uint32_t*     m3_mesh_indices(const m3_mesh* mesh);
+
+/* ---- smoothed normals ---- */
+
+/* (Re)generate per-vertex normals from positions and indices, replacing any
+ * normals the mesh already had. For each triangle the (unit) face normal is
+ * cross(b - a, c - a); every vertex accumulates the unit face normals of its
+ * adjacent triangles (each adjacent face contributes equally, regardless of
+ * its area), and the accumulated average is normalized.
+ *
+ * Returns 1 on success, 0 if `mesh` is NULL or allocation fails (in which
+ * case any existing normals are left untouched).
+ *
+ * This is opt-in: meshes created without normals keep `m3_mesh_normals()`
+ * returning NULL and faceted shading is unchanged. Smoothing only affects
+ * shading that consumes per-vertex normals (e.g. Gouraud); flat shading
+ * re-derives per-face normals and ignores this array.
+ *
+ * Limitations:
+ *   - Smoothing follows index sharing only. Geometrically coincident but
+ *     distinct vertices (split vertices, UV seams, pole rows) are NOT
+ *     welded, so a hard edge can be kept by duplicating vertices, and the
+ *     built-in cube stays faceted. Weld or share indices to smooth.
+ *   - Degenerate (zero-area) triangles contribute nothing, and a vertex
+ *     touched by no non-degenerate triangle (unreferenced, or only touched
+ *     by faces whose normals cancel exactly) gets the zero normal (0,0,0).
+ *
+ * Example:
+ *   m3_mesh_desc desc = { .positions = ..., .indices = ..., .normals = NULL, ... };
+ *   m3_mesh* mesh = m3_mesh_create(&desc);
+ *   m3_mesh_compute_smooth_normals(mesh);   // now smooth-shaded under Gouraud
+ */
+int m3_mesh_compute_smooth_normals(m3_mesh* mesh);
 
 /* ---- built-in primitives ----
  * These build the mesh via the same m3_mesh machinery so backends treat

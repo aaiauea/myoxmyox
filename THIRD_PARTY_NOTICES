@@ -11,12 +11,14 @@ mini3
 Component : mini3 (renderer-agnostic 3D engine core + backends)
 Upstream  : https://github.com/aaiauea/mini3
 Version   : 0.1.0
-Revision  : d051bfb0ac26fde2714e91165975857dbb7dfa2d
+Revision  : 45e4569653ac35c8ee864de38dbd7ba422d0a3da
 License   : MIT License
 Vendored  : third_party/mini3 (upstream sources; see docs/mini3-integration.md)
 Used for  : All 3D rendering (scene graph, geometry, materials, cameras,
             software lighting, skyboxes and frame building) via the mini3
             renderer contract. Host and Android use the software CPU backend.
+            Myoxmyox's physics/raycast modules also reuse mini3's math,
+            geometry accessors and scene-graph world transforms.
 
 MIT License text (from third_party/mini3/LICENSE):
   Copyright (c) 2026 aaiauea

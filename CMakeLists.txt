@@ -12,9 +12,10 @@
 # The Android app has its own Gradle/NDK build under platform/android (see
 # docs/building.md for its verification status).
 #
-# Note on mini3: third_party/mini3 is pinned and fully vendored (see
-# docs/mini3-integration.md). We build the engine's core/software sources into
-# myxmini3 and compile upstream regression tests selectively under tests/.
+# Note on mini3: third_party/mini3 is pinned and fully vendored at upstream
+# 45e4569653ac35c8ee864de38dbd7ba422d0a3da (see docs/mini3-integration.md). We
+# build the engine's core/software sources into myxmini3 and compile upstream
+# regression tests selectively under tests/.
 
 cmake_minimum_required(VERSION 3.20)
 project(myoxmyox VERSION 0.1.0 LANGUAGES C CXX
@@ -82,6 +83,17 @@ add_library(myx_character STATIC
 )
 target_include_directories(myx_character PUBLIC ${CMAKE_SOURCE_DIR}/character)
 
+# ---------------------------------------------------------------- physics (C++)
+# Rigidbodies, rope constraints and scene raycasting. Depends only on mini3's
+# math/geometry/scene modules, never on a rendering backend (see docs/physics.md).
+add_library(myx_physics STATIC
+  physics/myx_physics.cpp
+  physics/myx_physics_scene.cpp
+  physics/myx_raycast.cpp
+)
+target_include_directories(myx_physics PUBLIC ${CMAKE_SOURCE_DIR}/physics)
+target_link_libraries(myx_physics PUBLIC myxmini3)
+
 # ---------------------------------------------------------------- independent 2D renderer
 add_library(myx_2d STATIC renderer/myx_2d.cpp renderer/myx_2d_cpu.cpp renderer/myx_png.c)
 target_include_directories(myx_2d PUBLIC game_api)
@@ -106,8 +118,9 @@ add_library(myx_runtime STATIC
 target_include_directories(myx_runtime PUBLIC
   ${CMAKE_SOURCE_DIR}/runtime
   ${CMAKE_SOURCE_DIR}/game_api
+  ${CMAKE_SOURCE_DIR}/physics
 )
-target_link_libraries(myx_runtime PUBLIC myx_character myx_renderer myx_package)
+target_link_libraries(myx_runtime PUBLIC myx_character myx_renderer myx_package myx_physics)
 
 # ---------------------------------------------------------------- example game
 add_library(hello_character MODULE examples/hello_character/hello_character.c)

@@ -22,6 +22,9 @@ extern "C" {
 #endif
 
 #include "myx_renderer.h"
+#include "myx_physics.h"
+#include "myx_physics_scene.h"
+#include "myx_raycast.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -35,6 +38,7 @@ extern "C" {
 #include <string>
 #include <algorithm>
 #include <new>
+#include <memory>
 #include <csignal>
 #include <dirent.h>
 #include <signal.h>
@@ -101,6 +105,8 @@ struct TextureWrap {
 /* The opaque Game-API types get their real definitions here (the headers only
  * forward-declare them). */
 struct myx_skybox_impl { m3_skybox *value = nullptr; };
+struct myx_body_impl { myx::RigidBody *value = nullptr; };
+struct myx_rope_impl { myx::Rope *value = nullptr; };
 
 class RuntimeInputMethod final : public myx::InputMethod {
 public:
@@ -123,6 +129,19 @@ struct myx_world {
     std::vector<m3_material *> materials;
     std::vector<TextureWrap *> textures;
     std::vector<std::pair<m3_material *, TextureWrap *>> bindings;
+    /* physics is created lazily by the first body/rope/step request */
+    std::unique_ptr<myx::PhysicsWorld> physics;
+    std::vector<myx_body_impl *> bodies;
+    std::vector<myx_rope_impl *> ropes;
+    /* automatic stepping: the runtime advances this world once per tick after
+     * on_update() and before on_render() (see runtime_advance_physics). */
+    int physics_auto_step = 1;
+    /* frame number in which the game called physics_step() manually; used to
+     * suppress the automatic advance so nothing is stepped twice. */
+    uint64_t manual_step_frame = 0;
+    /* one-shot diagnostic: synchronization that could not write a body's world
+     * position onto its node (zero-scale ancestor). Logged once per world. */
+    bool reported_unrepresentable_sync = false;
 };
 
 struct myx_save {
@@ -133,6 +152,14 @@ struct myx_save {
  * textures). Used by world reset and runtime teardown. */
 static void world_reset(myx_world *w) {
     if (!w) return;
+    /* Physics handles wrap pointers into the world's physics world; delete them
+     * before the physics world itself. */
+    for (auto *b : w->bodies) delete b;
+    for (auto *r : w->ropes) delete r;
+    w->bodies.clear(); w->ropes.clear();
+    w->physics.reset();
+    w->physics_auto_step = 1;
+    w->manual_step_frame = 0;
     if (w->scene) m3_scene_destroy(w->scene);
     if (w->camera) m3_camera_destroy(w->camera);
     for (auto *m : w->meshes) m3_mesh_destroy(m);
@@ -166,6 +193,11 @@ struct myx_runtime {
 
     double start_time = 0.0;
     uint64_t frame_number = 0;
+    /* clamped delta of the current frame (seconds), exposed via
+     * get_delta_time() and consumed by automatic physics stepping. Kept as
+     * double so the value delivered to on_update(dt) is bit-identical to the
+     * caller's dt whenever it is inside the accepted range. */
+    double frame_delta = 0.0;
 };
 
 static myx_runtime *g_rt = nullptr;
@@ -202,6 +234,48 @@ static double api_get_time(void);
 static int api_audio_play_sfx(const char *name);
 static int api_audio_play_music(const char *name, int loop);
 static void api_audio_set_volume(float v);
+
+/* physics / raycasting (Game API tail) */
+static void api_physics_set_gravity(myx_world *w, float x, float y, float z);
+static void api_physics_set_fixed_timestep(myx_world *w, float dt, int max_substeps);
+static void api_physics_set_solver_iterations(myx_world *w, int iterations);
+static myx_body api_body_create_box(myx_world *w, myx_node node, float hx, float hy, float hz, float mass);
+static myx_body api_body_create_sphere(myx_world *w, myx_node node, float radius, float mass);
+static void api_body_destroy(myx_body b);
+static void api_body_set_mass(myx_body b, float mass);
+static void api_body_set_static(myx_body b, int is_static);
+static void api_body_set_kinematic(myx_body b, int is_kinematic);
+static void api_body_set_position(myx_body b, float x, float y, float z);
+static void api_body_set_rotation(myx_body b, float qx, float qy, float qz, float qw);
+static void api_body_get_position(myx_body b, float out[3]);
+static void api_body_get_rotation(myx_body b, float out[4]);
+static void api_body_set_linear_velocity(myx_body b, float x, float y, float z);
+static void api_body_set_angular_velocity(myx_body b, float x, float y, float z);
+static void api_body_get_linear_velocity(myx_body b, float out[3]);
+static void api_body_set_damping(myx_body b, float linear, float angular);
+static void api_body_set_gravity_scale(myx_body b, float scale);
+static void api_body_set_restitution(myx_body b, float restitution);
+static void api_body_set_friction(myx_body b, float friction);
+static void api_body_apply_force(myx_body b, float x, float y, float z);
+static void api_body_apply_impulse(myx_body b, float x, float y, float z);
+static void api_body_apply_torque(myx_body b, float x, float y, float z);
+static void api_body_apply_impulse_at(myx_body b, float ix, float iy, float iz, float px, float py, float pz);
+static int api_physics_step(myx_world *w, float frame_dt);
+static myx_rope api_physics_create_rope(myx_world *w, myx_body a, myx_body b,
+                                        const float anchor_a[3], const float anchor_b[3],
+                                        float length, int iterations, int segments);
+static void api_rope_set_length(myx_rope r, float length);
+static void api_rope_set_iterations(myx_rope r, int iterations);
+static void api_rope_set_damping(myx_rope r, float damping);
+static void api_rope_set_stiffness(myx_rope r, float stiffness);
+static int api_rope_is_taut(myx_rope r);
+static void api_rope_destroy(myx_rope r);
+static int api_world_raycast(myx_world *w, const myx_ray *ray, myx_raycast_hit *out);
+static int api_world_raycast_all(myx_world *w, const myx_ray *ray, myx_raycast_hit *out, int max_hits);
+static void api_physics_set_auto_step(myx_world *w, int enabled);
+static int api_physics_auto_step_enabled(myx_world *w);
+static float api_physics_simulated_time(myx_world *w);
+static float api_get_delta_time(void);
 
 /* ----------------------------- box mesh ----------------------------- */
 static m3_mesh *build_box_mesh(float w, float h, float d) {
@@ -652,6 +726,340 @@ static void api_skybox_destroy(myx_skybox sky) {
 }
 static void api_world_set_skybox(myx_world *w,myx_skybox sky) { if(w)w->skybox=sky?sky->value:nullptr; }
 
+/* ----------------------------- physics ----------------------------- */
+
+/* Lazily creates the world's physics world. */
+static myx::PhysicsWorld *world_physics(myx_world *w) {
+    if (!w) return nullptr;
+    if (!w->physics) w->physics.reset(new (std::nothrow) myx::PhysicsWorld());
+    return w->physics.get();
+}
+
+static bool physics_owns_rope(const myx::PhysicsWorld *pw, const myx::Rope *rope) {
+    if (!pw) return false;
+    for (const auto &entry : pw->ropes())
+        if (entry.get() == rope) return true;
+    return false;
+}
+
+/* A destroyed body removes its ropes from the physics world; drop the matching
+ * Game API handles so games cannot hold dangling rope handles. */
+static void prune_rope_handles(myx_world *w) {
+    if (!w) return;
+    for (size_t i = 0; i < w->ropes.size();) {
+        if (!w->physics || !physics_owns_rope(w->physics.get(), w->ropes[i]->value)) {
+            delete w->ropes[i];
+            w->ropes.erase(w->ropes.begin() + (long)i);
+        } else {
+            ++i;
+        }
+    }
+}
+
+/* Reads a node's current transform so a new body starts where it is drawn. */
+/* Bodies live in world space; Mini3 node transforms are local to their parent,
+ * so the initial body pose comes from the node's world transform. */
+static void body_transform_from_node(myx_node node, m3_vec3 *position, m3_quat *rotation) {
+    myx::node_world_pose((const m3_node *)node, position, rotation);
+}
+
+static myx_body create_body_handle(myx_world *w, myx_node node, const myx::Shape &shape, float mass) {
+    myx::PhysicsWorld *pw = world_physics(w);
+    if (!pw) return nullptr;
+    myx::BodyDesc desc;
+    desc.shape = shape;
+    desc.mass = mass;
+    if (node) body_transform_from_node(node, &desc.position, &desc.rotation);
+    myx::RigidBody *body = pw->create_body(desc);
+    if (!body) return nullptr;
+    myx_body_impl *handle = new (std::nothrow) myx_body_impl();
+    if (!handle) { pw->destroy_body(body); return nullptr; }
+    handle->value = body;
+    if (node) {
+        myx::bind_body_to_node(*body, (m3_node *)node);
+        /* Two different defects, reported separately. A singular (zero-scale)
+         * ancestor can make the body's world position unreachable; a merely
+         * non-uniform or mirrored ancestor keeps the position exact and only
+         * makes the rotation approximate. */
+        if (myx::node_has_singular_parent((const m3_node *)node)) {
+            api_log(2, "physics",
+                    "node has a zero-scale (singular) ancestor: its world "
+                    "orientation is degenerate, so rigidbody rotation sync is "
+                    "not exact, and a world position that needs the collapsed "
+                    "axis cannot be written -- the node is then left unchanged");
+        } else if (!myx::node_supports_exact_physics_sync((const m3_node *)node)) {
+            api_log(2, "physics",
+                    "node has a non-uniformly scaled or mirrored ancestor; "
+                    "rigidbody rotation sync is approximate (position is exact)");
+        }
+    }
+    w->bodies.push_back(handle);
+    return handle;
+}
+
+static void api_physics_set_gravity(myx_world *w, float x, float y, float z) {
+    if (myx::PhysicsWorld *pw = world_physics(w)) pw->set_gravity(M3_VEC3(x, y, z));
+}
+
+static void api_physics_set_fixed_timestep(myx_world *w, float dt, int max_substeps) {
+    if (myx::PhysicsWorld *pw = world_physics(w)) {
+        pw->set_fixed_timestep(dt);
+        pw->set_max_substeps(max_substeps);
+    }
+}
+
+static void api_physics_set_solver_iterations(myx_world *w, int iterations) {
+    if (myx::PhysicsWorld *pw = world_physics(w)) pw->set_solver_iterations(iterations);
+}
+
+static myx_body api_body_create_box(myx_world *w, myx_node node, float hx, float hy, float hz, float mass) {
+    return create_body_handle(w, node, myx::Shape::box(hx, hy, hz), mass);
+}
+
+static myx_body api_body_create_sphere(myx_world *w, myx_node node, float radius, float mass) {
+    return create_body_handle(w, node, myx::Shape::sphere(radius), mass);
+}
+
+static void api_body_destroy(myx_body b) {
+    if (!b) return;
+    myx_world *w = g_rt ? &g_rt->world : nullptr;
+    if (!w) return;
+    if (w->physics && b->value) w->physics->destroy_body(b->value);
+    for (size_t i = 0; i < w->bodies.size(); ++i) {
+        if (w->bodies[i] == b) { w->bodies.erase(w->bodies.begin() + (long)i); break; }
+    }
+    prune_rope_handles(w);
+    delete b;
+}
+
+static void api_body_set_mass(myx_body b, float mass) {
+    if (b && b->value) b->value->set_mass(mass);
+}
+static void api_body_set_static(myx_body b, int is_static) {
+    if (b && b->value) b->value->set_static(is_static != 0);
+}
+static void api_body_set_kinematic(myx_body b, int is_kinematic) {
+    if (b && b->value) b->value->set_kinematic(is_kinematic != 0);
+}
+static void api_body_set_position(myx_body b, float x, float y, float z) {
+    if (b && b->value) b->value->set_position(M3_VEC3(x, y, z));
+}
+static void api_body_set_rotation(myx_body b, float qx, float qy, float qz, float qw) {
+    if (b && b->value) b->value->set_rotation(M3_QUAT(qx, qy, qz, qw));
+}
+static void api_body_get_position(myx_body b, float out[3]) {
+    if (!out) return;
+    const m3_vec3 p = (b && b->value) ? b->value->position() : M3_VEC3(0, 0, 0);
+    out[0] = p.x; out[1] = p.y; out[2] = p.z;
+}
+static void api_body_get_rotation(myx_body b, float out[4]) {
+    if (!out) return;
+    const m3_quat q = (b && b->value) ? b->value->rotation() : M3_QUAT_IDENTITY;
+    out[0] = q.x; out[1] = q.y; out[2] = q.z; out[3] = q.w;
+}
+static void api_body_set_linear_velocity(myx_body b, float x, float y, float z) {
+    if (b && b->value) b->value->set_linear_velocity(M3_VEC3(x, y, z));
+}
+static void api_body_set_angular_velocity(myx_body b, float x, float y, float z) {
+    if (b && b->value) b->value->set_angular_velocity(M3_VEC3(x, y, z));
+}
+static void api_body_get_linear_velocity(myx_body b, float out[3]) {
+    if (!out) return;
+    const m3_vec3 v = (b && b->value) ? b->value->linear_velocity() : M3_VEC3(0, 0, 0);
+    out[0] = v.x; out[1] = v.y; out[2] = v.z;
+}
+static void api_body_set_damping(myx_body b, float linear, float angular) {
+    if (b && b->value) b->value->set_damping(linear, angular);
+}
+static void api_body_set_gravity_scale(myx_body b, float scale) {
+    if (b && b->value) b->value->set_gravity_scale(scale);
+}
+static void api_body_set_restitution(myx_body b, float restitution) {
+    if (b && b->value) b->value->set_restitution(restitution);
+}
+static void api_body_set_friction(myx_body b, float friction) {
+    if (b && b->value) b->value->set_friction(friction);
+}
+static void api_body_apply_force(myx_body b, float x, float y, float z) {
+    if (b && b->value) b->value->apply_force(M3_VEC3(x, y, z));
+}
+static void api_body_apply_impulse(myx_body b, float x, float y, float z) {
+    if (b && b->value) b->value->apply_impulse(M3_VEC3(x, y, z));
+}
+static void api_body_apply_torque(myx_body b, float x, float y, float z) {
+    if (b && b->value) b->value->apply_torque(M3_VEC3(x, y, z));
+}
+static void api_body_apply_impulse_at(myx_body b, float ix, float iy, float iz, float px, float py, float pz) {
+    if (b && b->value) b->value->apply_impulse_at(M3_VEC3(ix, iy, iz), M3_VEC3(px, py, pz));
+}
+
+/* Synchronizes bound nodes and reports (once per world) nodes that could not be
+ * synchronized because the hierarchy cannot produce the body's world position.
+ * A node is never written to a transform that does not match its body, so such a
+ * node simply keeps its previous transform until the body returns to a
+ * representable position. */
+static void runtime_sync_scene(myx_world *w) {
+    if (!w || !w->physics) return;
+    const myx::SceneSyncStats stats = myx::sync_scene_transforms_checked(*w->physics);
+    if (stats.unrepresentable_position > 0 && !w->reported_unrepresentable_sync) {
+        w->reported_unrepresentable_sync = true;
+        api_log(2, "physics",
+                "%zu bound node(s) could not be synchronized: a zero-scale "
+                "(singular) ancestor axis makes the body's world position "
+                "unreachable as a node-local transform. Those nodes keep their "
+                "previous transform.", stats.unrepresentable_position);
+    }
+}
+
+static int api_physics_step(myx_world *w, float frame_dt) {
+    if (!w || !w->physics) return 0;
+    /* Manual stepping claims the current frame: the runtime's automatic advance
+     * is skipped so the world is never stepped twice for the same delta. */
+    if (g_rt && w == &g_rt->world && frame_dt > 0.0f)
+        w->manual_step_frame = g_rt->frame_number;
+    const int steps = w->physics->advance(frame_dt);
+    runtime_sync_scene(w);
+    return steps;
+}
+
+static void api_physics_set_auto_step(myx_world *w, int enabled) {
+    if (w) w->physics_auto_step = enabled ? 1 : 0;
+}
+
+static int api_physics_auto_step_enabled(myx_world *w) {
+    return w ? w->physics_auto_step : 0;
+}
+
+static float api_physics_simulated_time(myx_world *w) {
+    return (w && w->physics) ? (float)w->physics->simulated_time() : 0.0f;
+}
+
+/* ----------------------------- frame timing ----------------------------- */
+
+/* Longest frame delta a single tick may consume, in seconds. Everything beyond
+ * this is dropped rather than accumulated, so a stalled or debugger-paused
+ * frame cannot create a burst of catch-up substeps. */
+static constexpr double kMaxFrameDelta = 0.25;
+
+/* Clamps a caller-supplied frame delta into [0, kMaxFrameDelta]. Values inside
+ * the range are preserved exactly (no float round-trip). */
+static double clamp_frame_delta(double dt) {
+    if (!(dt > 0.0)) return 0.0;                        /* also rejects NaN */
+    if (dt > kMaxFrameDelta) return kMaxFrameDelta;
+    return dt;
+}
+
+static float api_get_delta_time(void) {
+    return g_rt ? (float)g_rt->frame_delta : 0.0f;
+}
+
+/* Runtime-driven physics advance for the active world. Called once per frame,
+ * after the game's on_update() (so forces, impulses and spawned bodies are in)
+ * and before on_render() (so rendering sees the synchronized transforms). */
+static void runtime_advance_physics(myx_runtime *rt) {
+    if (!rt) return;
+    myx_world &w = rt->world;
+    if (!w.physics) return;              /* no bodies/ropes: nothing to simulate */
+    if (!w.physics_auto_step) {          /* the game drives the world itself */
+        w.manual_step_frame = 0;
+        return;
+    }
+    if (w.manual_step_frame == rt->frame_number) {
+        /* physics_step() already advanced this world for this frame. */
+        w.manual_step_frame = 0;
+        return;
+    }
+    const int steps = w.physics->advance((float)rt->frame_delta);
+    if (steps > 0) runtime_sync_scene(&w);
+}
+
+static myx_rope api_physics_create_rope(myx_world *w, myx_body a, myx_body b,
+                                        const float anchor_a[3], const float anchor_b[3],
+                                        float length, int iterations, int segments) {
+    myx::PhysicsWorld *pw = world_physics(w);
+    if (!pw) return nullptr;
+    myx::RopeDesc desc;
+    desc.body_a = a ? a->value : nullptr;
+    desc.body_b = b ? b->value : nullptr;
+    if (anchor_a) desc.anchor_a = M3_VEC3(anchor_a[0], anchor_a[1], anchor_a[2]);
+    if (anchor_b) desc.anchor_b = M3_VEC3(anchor_b[0], anchor_b[1], anchor_b[2]);
+    desc.length = length;
+    desc.iterations = iterations;
+    desc.segments = segments;
+    myx::Rope *rope = pw->create_rope(desc);
+    if (!rope) return nullptr;
+    myx_rope_impl *handle = new (std::nothrow) myx_rope_impl();
+    if (!handle) { pw->destroy_rope(rope); return nullptr; }
+    handle->value = rope;
+    w->ropes.push_back(handle);
+    return handle;
+}
+
+static void api_rope_set_length(myx_rope r, float length) { if (r && r->value) r->value->set_length(length); }
+static void api_rope_set_iterations(myx_rope r, int iterations) { if (r && r->value) r->value->set_iterations(iterations); }
+static void api_rope_set_damping(myx_rope r, float damping) { if (r && r->value) r->value->set_damping(damping); }
+static void api_rope_set_stiffness(myx_rope r, float stiffness) { if (r && r->value) r->value->set_stiffness(stiffness); }
+static int api_rope_is_taut(myx_rope r) { return (r && r->value && r->value->taut()) ? 1 : 0; }
+
+static void api_rope_destroy(myx_rope r) {
+    if (!r) return;
+    myx_world *w = g_rt ? &g_rt->world : nullptr;
+    if (!w) return;
+    if (w->physics && r->value) w->physics->destroy_rope(r->value);
+    for (size_t i = 0; i < w->ropes.size(); ++i) {
+        if (w->ropes[i] == r) { w->ropes.erase(w->ropes.begin() + (long)i); break; }
+    }
+    delete r;
+}
+
+/* Copies an engine raycast hit into the Game API result struct. */
+static void fill_raycast_hit(const myx::RaycastHit &src, myx_raycast_hit *dst) {
+    dst->object = (myx_node)src.object;
+    dst->point[0] = src.point.x; dst->point[1] = src.point.y; dst->point[2] = src.point.z;
+    dst->normal[0] = src.normal.x; dst->normal[1] = src.normal.y; dst->normal[2] = src.normal.z;
+    dst->distance = src.distance;
+    dst->triangle_index = src.triangle_index;
+}
+
+static void clear_raycast_hit(myx_raycast_hit *dst) {
+    if (!dst) return;
+    dst->object = nullptr;
+    dst->point[0] = dst->point[1] = dst->point[2] = 0.0f;
+    dst->normal[0] = 0.0f; dst->normal[1] = 1.0f; dst->normal[2] = 0.0f;
+    dst->distance = 0.0f;
+    dst->triangle_index = -1;
+}
+
+static myx::Ray to_engine_ray(const myx_ray *ray) {
+    myx::Ray r;
+    r.origin = M3_VEC3(ray->origin[0], ray->origin[1], ray->origin[2]);
+    r.direction = M3_VEC3(ray->direction[0], ray->direction[1], ray->direction[2]);
+    r.max_distance = ray->max_distance;
+    return r;
+}
+
+static int api_world_raycast(myx_world *w, const myx_ray *ray, myx_raycast_hit *out) {
+    if (!w || !w->scene || !ray || !out) return -1;
+    clear_raycast_hit(out);
+    myx::RaycastHit hit;
+    if (!myx::scene_raycast(w->scene, to_engine_ray(ray), &hit)) return 0;
+    fill_raycast_hit(hit, out);
+    return 1;
+}
+
+static int api_world_raycast_all(myx_world *w, const myx_ray *ray, myx_raycast_hit *out, int max_hits) {
+    if (!w || !w->scene || !ray || !out || max_hits <= 0) return -1;
+    std::vector<myx::RaycastHit> hits = myx::scene_raycast_all(w->scene, to_engine_ray(ray));
+    int written = 0;
+    for (const auto &hit : hits) {
+        if (written >= max_hits) break;
+        clear_raycast_hit(&out[written]);
+        fill_raycast_hit(hit, &out[written]);
+        ++written;
+    }
+    return written;
+}
+
 static int api_present(void) {
     if (!g_rt || !g_rt->renderer) return -1;
     g_rt->renderer->set_scene(g_rt->world.scene);
@@ -732,6 +1140,44 @@ myx_runtime *myx_runtime_create(const char *save_root, const char *active_char_d
     a.input_method_detach = api_input_method_detach;
     a.input_method_remove = api_input_method_remove;
     a.input_method_emit = api_input_method_emit;
+    a.physics_set_gravity = api_physics_set_gravity;
+    a.physics_set_fixed_timestep = api_physics_set_fixed_timestep;
+    a.physics_set_solver_iterations = api_physics_set_solver_iterations;
+    a.body_create_box = api_body_create_box;
+    a.body_create_sphere = api_body_create_sphere;
+    a.body_destroy = api_body_destroy;
+    a.body_set_mass = api_body_set_mass;
+    a.body_set_static = api_body_set_static;
+    a.body_set_kinematic = api_body_set_kinematic;
+    a.body_set_position = api_body_set_position;
+    a.body_set_rotation = api_body_set_rotation;
+    a.body_get_position = api_body_get_position;
+    a.body_get_rotation = api_body_get_rotation;
+    a.body_set_linear_velocity = api_body_set_linear_velocity;
+    a.body_set_angular_velocity = api_body_set_angular_velocity;
+    a.body_get_linear_velocity = api_body_get_linear_velocity;
+    a.body_set_damping = api_body_set_damping;
+    a.body_set_gravity_scale = api_body_set_gravity_scale;
+    a.body_set_restitution = api_body_set_restitution;
+    a.body_set_friction = api_body_set_friction;
+    a.body_apply_force = api_body_apply_force;
+    a.body_apply_impulse = api_body_apply_impulse;
+    a.body_apply_torque = api_body_apply_torque;
+    a.body_apply_impulse_at = api_body_apply_impulse_at;
+    a.physics_step = api_physics_step;
+    a.physics_create_rope = api_physics_create_rope;
+    a.rope_set_length = api_rope_set_length;
+    a.rope_set_iterations = api_rope_set_iterations;
+    a.rope_set_damping = api_rope_set_damping;
+    a.rope_set_stiffness = api_rope_set_stiffness;
+    a.rope_is_taut = api_rope_is_taut;
+    a.rope_destroy = api_rope_destroy;
+    a.world_raycast = api_world_raycast;
+    a.world_raycast_all = api_world_raycast_all;
+    a.physics_set_auto_step = api_physics_set_auto_step;
+    a.physics_auto_step_enabled = api_physics_auto_step_enabled;
+    a.physics_simulated_time = api_physics_simulated_time;
+    a.get_delta_time = api_get_delta_time;
     a.get_time = api_get_time;
     a.audio_play_sfx = api_audio_play_sfx;
     a.audio_play_music = api_audio_play_music;
@@ -824,14 +1270,25 @@ void myx_runtime_set_action(myx_runtime *rt, int action, int down) {
 
 int myx_runtime_tick(myx_runtime *rt, myx_game_entry_info *entry, void *user, double dt) {
     if (!rt || !entry) return -1;
-    if (rt->state == MYX_RT_PAUSED) return 0;
+    if (rt->state == MYX_RT_PAUSED) {
+        /* Paused: no game update, no physics. Report a zero delta so game code
+         * that queries it cannot integrate a paused interval. */
+        rt->frame_delta = 0.0;
+        return 0;
+    }
     if (rt->state == MYX_RT_INITIALIZED) rt->state = MYX_RT_RUNNING;
+    /* One delta per frame drives everything: on_update(dt), automatic physics
+     * stepping and get_delta_time() all see the same clamped value. */
+    rt->frame_delta = clamp_frame_delta(dt);
     rt->input.set_update_context(++rt->frame_number,monotonic_seconds()-rt->start_time);
     if (rt->world.camera) {
         m3_vec3 p=m3_camera_position(rt->world.camera); m3_quat q=m3_camera_rotation(rt->world.camera);
         myx::CameraState c; c.position={p.x,p.y,p.z}; c.rotation_xyzw[0]=q.x;c.rotation_xyzw[1]=q.y;c.rotation_xyzw[2]=q.z;c.rotation_xyzw[3]=q.w;c.valid=true; rt->input.set_camera(c);
     }
-    if (entry->on_update) entry->on_update(user, &rt->api, dt);
+    if (entry->on_update) entry->on_update(user, &rt->api, rt->frame_delta);
+    /* Automatic physics: after gameplay mutations, before anything renders, so
+     * the whole frame (rendering, raycasts in on_render) sees current transforms. */
+    runtime_advance_physics(rt);
     if (entry->on_render) entry->on_render(user, &rt->api);
     return api_present();
 }
@@ -858,24 +1315,39 @@ int myx_runtime_height(const myx_runtime *rt) {
 
 void myx_runtime_pause(myx_runtime *rt) {
     if (!rt) return;
-    if (rt->state == MYX_RT_RUNNING) rt->state = MYX_RT_PAUSED;
+    if (rt->state == MYX_RT_RUNNING) {
+        rt->state = MYX_RT_PAUSED;
+        /* Drop partial simulation time and the frame delta: a paused interval
+         * must not be converted into catch-up substeps on resume. */
+        rt->frame_delta = 0.0;
+        if (rt->world.physics) rt->world.physics->reset_accumulator();
+    }
 }
 
 void myx_runtime_resume(myx_runtime *rt) {
     if (!rt) return;
-    if (rt->state == MYX_RT_PAUSED) rt->state = MYX_RT_RUNNING;
+    if (rt->state == MYX_RT_PAUSED) {
+        rt->state = MYX_RT_RUNNING;
+        rt->frame_delta = 0.0;
+        rt->world.manual_step_frame = 0;
+        if (rt->world.physics) rt->world.physics->reset_accumulator();
+    }
 }
 
 char *myx_runtime_diagnostics(myx_runtime *rt) {
     (void)rt;
     const char *s = "Myoxmyox runtime diagnostics:\n"
-                    "  mini3 version: 0.1.0\n"
+                    "  mini3 version: 0.1.0 (upstream 45e4569)\n"
                     "  backends available: mock, software\n"
                     "  native GPU backend: absent (CPU software backend used)\n"
                     "  shading modes: flat, gouraud\n"
                     "  max directional lights: 4, max point lights: 8\n"
                     "  software skyboxes: solid, gradient, cubemap\n"
                     "  material emission: supported\n"
+                    "  smoothing: m3_mesh_compute_smooth_normals, custom camera matrices\n"
+                    "  physics: rigidbodies (box/sphere), ropes, scene raycasting\n"
+                    "  physics stepping: automatic per frame (fixed 1/60 s substeps, "
+                    "delta clamped to 0.25 s); manual physics_step() supported\n"
                     "  texture update: recreate-only (see ADR 0002)\n";
     char *out = (char *)malloc(strlen(s) + 1);
     if (out) strcpy(out, s);

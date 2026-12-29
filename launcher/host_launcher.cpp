@@ -102,6 +102,9 @@ static int run_game_child(const char *lib_path, int frames, const char *out_png,
         /* scripted "touch" input: walk forward first half, strafe second half */
         if (i < frames / 2) { myx_runtime_set_move(rt, 1.0f, 0.0f); }
         else                { myx_runtime_set_move(rt, 0.0f, 1.0f); }
+        /* Headless runs use a fixed delta so screenshots are reproducible; the
+         * runtime treats it exactly like a measured frame delta (game update,
+         * automatic physics stepping and get_delta_time all use it). */
         int vis = myx_runtime_tick(rt, entry, &user_state, 1.0 / 60.0);
         if (vis >= 0) last_vis = vis;
     }
