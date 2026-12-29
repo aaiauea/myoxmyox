@@ -78,8 +78,11 @@ consumers that rely on the current runtime initialization sequence.
 2. **Write adapter header and .cpp.** Put them in `platform/host/<target>/`.
 3. **Implement only the interfaces the target needs.** For a CLI host with
    static linking, only clock + storage + crash may be needed.
-4. **Use `platform/std/` as the base.** Derive from `StdPlatformClock` or
-   `StdPlatformStorage` only if the target can use C++17 standard facilities.
+4. **Use `platform/std/` as the portable reference implementation.** Its
+   concrete clock and storage classes are implementation details in the
+   `.cpp` file, not public base classes. Implement the relevant interfaces
+   (`PlatformClock`, `PlatformStorage`) in the target adapter, reusing the
+   standard-library approach where the target supports C++17 facilities.
 5. **Keep the adapter's crash reporter inside the adapter.** The core must not
    call `sigaction`/`open`/`raise` directly; it delegates to the adapter.
 6. **Update CMake correctly.** Use target properties (`target_link_libraries`,
