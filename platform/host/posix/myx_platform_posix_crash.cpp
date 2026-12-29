@@ -5,7 +5,12 @@
  * Behaviour is unchanged from the original in-process handler: write a minimal
  * report (game id + signal number) to the report path, then restore the default
  * disposition and re-raise so the supervising launcher observes
- * WIFSIGNALED() (ADR 0003). Only async-signal-safe calls are used in the handler.
+ * WIFSIGNALED() (ADR 0003).
+ *
+ * The handler is strictly async-signal-safe: it uses only open/write/close/
+ * signal/raise plus local arithmetic. No libc formatting or string functions
+ * (snprintf/strlen/strncpy) run inside the handler; the game id length is
+ * captured at install() time and the signal number is formatted by hand.
  */
 #include "myx_platform_posix.h"
 
@@ -22,6 +27,7 @@ namespace posix {
 namespace {
 
 char g_game_id[256] = {0};
+size_t g_game_id_len = 0;
 char g_report_path[1024] = "/tmp/myox_crash.log";
 
 void write_all(int fd, const char *buf, size_t len) {
@@ -37,19 +43,40 @@ void write_all(int fd, const char *buf, size_t len) {
     }
 }
 
+/* Format a non-negative integer into `buf` (no libc calls; async-signal-safe).
+ * Returns the number of digits written. */
+size_t format_uint(char *buf, size_t cap, unsigned int value) {
+    if (cap == 0) return 0;
+    size_t n = 0;
+    char tmp[24];
+    do {
+        if (n < sizeof(tmp)) tmp[n++] = static_cast<char>('0' + (value % 10));
+        value /= 10;
+    } while (value > 0 && n < sizeof(tmp));
+    size_t out = 0;
+    while (n > 0 && out + 1 < cap) {
+        buf[out++] = tmp[--n];
+    }
+    return out;
+}
+
 void on_fatal_signal(int sig) {
     const int fd = open(g_report_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd >= 0) {
-        const char *header = "Myoxmyox crash report\n";
-        write_all(fd, header, strlen(header));
-        const char *prefix = "game_id: ";
-        write_all(fd, prefix, strlen(prefix));
-        write_all(fd, g_game_id, strlen(g_game_id));
-        write_all(fd, "\n", 1);
-        char sigbuf[32];
-        const int n = snprintf(sigbuf, sizeof(sigbuf), "signal: %d\n", sig);
-        if (n > 0 && static_cast<size_t>(n) < sizeof(sigbuf))
-            write_all(fd, sigbuf, static_cast<size_t>(n));
+        static const char header[] = "Myoxmyox crash report\n";
+        write_all(fd, header, sizeof(header) - 1);
+        static const char prefix[] = "game_id: ";
+        write_all(fd, prefix, sizeof(prefix) - 1);
+        write_all(fd, g_game_id, g_game_id_len);
+        static const char nl[] = "\n";
+        write_all(fd, nl, sizeof(nl) - 1);
+        static const char sig_prefix[] = "signal: ";
+        write_all(fd, sig_prefix, sizeof(sig_prefix) - 1);
+        char digits[24];
+        const size_t dn = format_uint(digits, sizeof(digits),
+                                      static_cast<unsigned int>(sig));
+        write_all(fd, digits, dn);
+        write_all(fd, nl, sizeof(nl) - 1);
         close(fd);
     }
     signal(sig, SIG_DFL);
@@ -62,7 +89,10 @@ public:
         if (game_id) {
             strncpy(g_game_id, game_id, sizeof(g_game_id) - 1);
             g_game_id[sizeof(g_game_id) - 1] = '\0';
+        } else {
+            g_game_id[0] = '\0';
         }
+        g_game_id_len = std::strlen(g_game_id);
         if (report_path) {
             strncpy(g_report_path, report_path, sizeof(g_report_path) - 1);
             g_report_path[sizeof(g_report_path) - 1] = '\0';

@@ -467,6 +467,10 @@ static void test_crash_handler(const char *save_root) {
     fflush(nullptr);
     pid_t pid = fork();
     if (pid == 0) {
+        /* Install the POSIX host adapter so the crash reporter under test is
+         * the real sigaction-based one (the portable default is a deliberate
+         * no-op for supervised hosts). */
+        myx::posix::install_platform_services();
         myx_runtime_install_crash_handler("org.test.crash", logpath);
         /* indirect through a volatile address so the compiler cannot fold
          * the invalid access away or reject it at compile time */

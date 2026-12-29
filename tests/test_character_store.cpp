@@ -1,12 +1,22 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* test_character_store.cpp - slot persistence, active slot, corruption
- * recovery (a corrupt slot must still load as a usable default character). */
+ * recovery (a corrupt slot must still load as a usable default character),
+ * and storage-backend semantics (active-slot preservation, empty existing
+ * files, missing-file initialization, read/write failures, absent backend,
+ * persistence through an injected PlatformStorage). */
 #include "myx_character.h"
 #include "myx_character_store.h"
+
+#include "myx_platform_services.h"
+#include "myx_platform_storage.h"
 
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
 #include <unistd.h>
 
 static int failures = 0;
@@ -15,6 +25,80 @@ static int failures = 0;
     if (cond) { printf("ok   %s\n", name); } \
     else { printf("FAIL %s (%s:%d)\n", name, __FILE__, __LINE__); failures++; } \
 } while (0)
+
+/* ------------------------------------------------------------------ mock storage */
+/* In-memory PlatformStorage double with per-operation failure injection.
+ * Records every call so tests can assert that persistence went through the
+ * injected backend and never touched the host filesystem directly. */
+class MockStorage final : public myx::PlatformStorage {
+public:
+    bool fail_read = false;   /* read_file reports Error instead of Ok */
+    bool fail_write = false;  /* write_file reports failure */
+    bool fail_delete = false; /* delete_file reports failure */
+    bool fail_list = false;   /* list_directory reports failure */
+    bool fail_create = false; /* create_directory reports failure */
+
+    std::map<std::string, std::vector<unsigned char>> files;
+    int reads = 0, writes = 0, deletes = 0, lists = 0, creates = 0;
+    std::vector<std::string> read_paths;
+
+    bool create_directory(const char *path) override {
+        (void)path;
+        creates++;
+        return !fail_create;
+    }
+    myx::StorageStatus read_file(const char *path,
+                                 std::vector<unsigned char> &out) override {
+        reads++;
+        read_paths.push_back(path ? path : "");
+        out.clear();
+        if (fail_read) return myx::StorageStatus::Error;
+        auto it = files.find(path ? path : "");
+        if (it == files.end()) return myx::StorageStatus::NotFound;
+        out = it->second;
+        return myx::StorageStatus::Ok;
+    }
+    bool write_file(const char *path, const void *data, std::size_t size) override {
+        writes++;
+        if (fail_write) return false;
+        std::vector<unsigned char> v(size);
+        if (size) std::memcpy(v.data(), data, size);
+        files[path ? path : ""] = std::move(v);
+        return true;
+    }
+    bool delete_file(const char *path) override {
+        deletes++;
+        if (fail_delete) return false;
+        return files.erase(path ? path : "") > 0;
+    }
+    bool list_directory(const char *path,
+                        std::vector<std::string> &names) override {
+        lists++;
+        names.clear();
+        if (fail_list) return false;
+        /* Emulate a directory: collect the basenames of stored files. */
+        const std::string prefix = std::string(path ? path : "") + "/";
+        for (const auto &kv : files) {
+            if (kv.first.compare(0, prefix.size(), prefix) == 0) {
+                names.push_back(kv.first.substr(prefix.size()));
+            }
+        }
+        return true;
+    }
+    std::string join_path(const char *dir, const char *name) const override {
+        return std::string(dir ? dir : "") + "/" + (name ? name : "");
+    }
+};
+
+/* Install `storage` as the process-wide storage backend. Returns the previous
+ * aggregate so the caller can restore it. */
+static myx::PlatformServices install_storage(myx::PlatformStorage *storage) {
+    const myx::PlatformServices prev = myx::platform_services();
+    myx::PlatformServices next = prev;
+    next.storage = storage;
+    myx::set_platform_services(next);
+    return prev;
+}
 
 int main(void) {
     char dir[] = "/tmp/myx_store_test_XXXXXX";
@@ -119,6 +203,142 @@ int main(void) {
         CHECK(myx_character_store_active(st0) == 0, "first-time active is 0");
         myx_character_store_close(st0);
         char cmd2[1300]; snprintf(cmd2, sizeof(cmd2), "rm -rf '%s'", newdir); system(cmd2);
+    }
+
+    /* ------------------------------------------------------------------
+     * Regression: storage-backend semantics (injected PlatformStorage).
+     * ------------------------------------------------------------------ */
+
+    /* 1. Existing active-slot preservation through the injected backend. */
+    {
+        MockStorage mock;
+        mock.files[std::string(dir) + "/active.txt"] = {'3', '\n'};
+        const myx::PlatformServices prev = install_storage(&mock);
+        myx_character_store *st = myx_character_store_open(dir);
+        CHECK(st != nullptr, "preserve: open with existing active slot");
+        CHECK(myx_character_store_active(st) == 3, "preserve: active slot 3 read back");
+        /* Open must NOT rewrite the existing active file. */
+        CHECK(mock.writes == 0, "preserve: open did not rewrite active.txt");
+        myx_character_store_close(st);
+        myx::set_platform_services(prev);
+    }
+
+    /* 2. Empty existing active-slot file is preserved, not overwritten. */
+    {
+        MockStorage mock;
+        mock.files[std::string(dir) + "/active.txt"] = {}; /* exists, empty */
+        const myx::PlatformServices prev = install_storage(&mock);
+        myx_character_store *st = myx_character_store_open(dir);
+        CHECK(st != nullptr, "empty-file: open with empty active.txt");
+        /* An empty active file has no usable slot number. */
+        CHECK(myx_character_store_active(st) == -1, "empty-file: active is -1");
+        CHECK(mock.writes == 0, "empty-file: open did not overwrite empty active.txt");
+        /* The file still exists and is still empty afterwards. */
+        CHECK(mock.files.count(std::string(dir) + "/active.txt") == 1 &&
+              mock.files[std::string(dir) + "/active.txt"].empty(),
+              "empty-file: active.txt remains empty");
+        myx_character_store_close(st);
+        myx::set_platform_services(prev);
+    }
+
+    /* 3. Missing active-slot file is initialized exactly once. */
+    {
+        MockStorage mock;
+        const myx::PlatformServices prev = install_storage(&mock);
+        myx_character_store *st = myx_character_store_open(dir);
+        CHECK(st != nullptr, "missing-init: open with absent active.txt");
+        CHECK(mock.writes == 1, "missing-init: active.txt initialized once");
+        auto it = mock.files.find(std::string(dir) + "/active.txt");
+        CHECK(it != mock.files.end() && it->second == std::vector<unsigned char>({'0', '\n'}),
+              "missing-init: active.txt default content is \"0\\n\"");
+        CHECK(myx_character_store_active(st) == 0, "missing-init: active defaults to 0");
+        /* Reopening must not re-initialize (file now exists). */
+        myx_character_store_close(st);
+        mock.writes = 0;
+        st = myx_character_store_open(dir);
+        CHECK(mock.writes == 0, "missing-init: reopen does not re-initialize");
+        CHECK(myx_character_store_active(st) == 0, "missing-init: active still 0 after reopen");
+        myx_character_store_close(st);
+        myx::set_platform_services(prev);
+    }
+
+    /* 4. Read failures are reported and never trigger an overwrite. */
+    {
+        MockStorage mock;
+        mock.files[std::string(dir) + "/active.txt"] = {'2', '\n'};
+        mock.fail_read = true;
+        const myx::PlatformServices prev = install_storage(&mock);
+        myx_character_store *st = myx_character_store_open(dir);
+        CHECK(st != nullptr, "read-fail: open with failing reads");
+        /* A read error must not be treated as "missing": no overwrite. */
+        CHECK(mock.writes == 0, "read-fail: open did not overwrite on read error");
+        CHECK(myx_character_store_active(st) == -1, "read-fail: active reports -1");
+        myx_character_store_close(st);
+        myx::set_platform_services(prev);
+    }
+
+    /* 5. Write failures are reported and no slot data is claimed. */
+    {
+        MockStorage mock;
+        mock.fail_write = true;
+        const myx::PlatformServices prev = install_storage(&mock);
+        myx_character_store *st = myx_character_store_open(dir);
+        CHECK(st != nullptr, "write-fail: open with failing writes");
+        /* Initialization write fails: active falls back to "none", not a
+         * fabricated value. */
+        CHECK(myx_character_store_active(st) == -1, "write-fail: active is -1");
+        myx_character *c = myx_character_create("W");
+        CHECK(myx_character_store_save(st, 0, c) == -1, "write-fail: save reports failure");
+        CHECK(myx_character_store_set_active(st, 1) == -1, "write-fail: set_active reports failure");
+        myx_character_destroy(c);
+        myx_character_store_close(st);
+        myx::set_platform_services(prev);
+    }
+
+    /* 6. Missing storage backend: all operations fail explicitly. */
+    {
+        const myx::PlatformServices prev = install_storage(nullptr);
+        myx_character_store *st = myx_character_store_open(dir);
+        CHECK(st != nullptr, "no-backend: open still returns a store");
+        CHECK(myx_character_store_count(st) == 0, "no-backend: count is 0");
+        CHECK(myx_character_store_active(st) == -1, "no-backend: active is -1");
+        myx_character *c = myx_character_create("N");
+        CHECK(myx_character_store_save(st, 0, c) == -1, "no-backend: save fails");
+        CHECK(myx_character_store_set_active(st, 0) == -1, "no-backend: set_active fails");
+        CHECK(myx_character_store_delete(st, 0) == -1, "no-backend: delete fails");
+        /* get() still returns a usable default (no storage needed). */
+        myx_character *g = myx_character_store_get(st, 0);
+        CHECK(g != nullptr, "no-backend: get returns default character");
+        if (g) myx_character_destroy(g);
+        myx_character_destroy(c);
+        myx_character_store_close(st);
+        myx::set_platform_services(prev);
+    }
+
+    /* 7. Active-slot changes persist through the injected backend. */
+    {
+        MockStorage mock;
+        const myx::PlatformServices prev = install_storage(&mock);
+        myx_character_store *st = myx_character_store_open(dir);
+        CHECK(st != nullptr, "persist: open");
+        CHECK(myx_character_store_set_active(st, 4) == 0, "persist: set active 4");
+        auto it = mock.files.find(std::string(dir) + "/active.txt");
+        CHECK(it != mock.files.end() && it->second == std::vector<unsigned char>({'4', '\n'}),
+              "persist: active.txt holds \"4\\n\"");
+        CHECK(myx_character_store_active(st) == 4, "persist: active reads back 4");
+        /* Slot saves also route through the backend. */
+        myx_character *c = myx_character_create("P");
+        CHECK(myx_character_store_save(st, 2, c) == 0, "persist: save slot 2");
+        CHECK(mock.files.count(std::string(dir) + "/slot_2.myxc") == 1,
+              "persist: slot_2.myxc written via backend");
+        myx_character_destroy(c);
+        /* A fresh store over the same backend sees the persisted state. */
+        myx_character_store_close(st);
+        st = myx_character_store_open(dir);
+        CHECK(myx_character_store_active(st) == 4, "persist: active survives reopen");
+        CHECK(myx_character_store_count(st) == 1, "persist: count sees slot 2");
+        myx_character_store_close(st);
+        myx::set_platform_services(prev);
     }
 
     myx_character_destroy(a);

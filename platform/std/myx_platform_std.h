@@ -4,6 +4,7 @@
 #include "myx_platform_storage.h"
 #include <fstream>
 #include <filesystem>
+#include <system_error>
 #include <vector>
 #include <string>
 namespace myx {
@@ -11,23 +12,68 @@ class StdPlatformStorage final : public PlatformStorage {
 public:
     bool create_directory(const char *path) override {
         if (!path || !*path) return false;
-        std::error_code ec; std::filesystem::create_directories(path, ec);
+        std::error_code ec;
+        std::filesystem::create_directories(path, ec);
         return !ec && std::filesystem::is_directory(path, ec);
     }
-    bool read_file(const char *path, std::vector<unsigned char> &out) override {
-        out.clear(); std::ifstream f(path, std::ios::binary); if (!f) { return false; }
-        out.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-        return f.good() || f.eof();
+    StorageStatus read_file(const char *path, std::vector<unsigned char> &out) override {
+        out.clear();
+        if (!path || !*path) return StorageStatus::Error;
+        /* Distinguish a genuinely missing file from a file that exists but
+         * cannot be read: existence is checked first, then the read. */
+        std::error_code ec;
+        const auto status = std::filesystem::status(path, ec);
+        /* A missing file may set ec (ENOENT) while still reporting
+         * file_type::not_found; check the type first so NotFound is not
+         * misclassified as Error. */
+        if (status.type() == std::filesystem::file_type::not_found)
+            return StorageStatus::NotFound;
+        if (ec) return StorageStatus::Error;
+        std::ifstream f(path, std::ios::binary);
+        if (!f) return StorageStatus::Error;
+        out.assign(std::istreambuf_iterator<char>(f),
+                   std::istreambuf_iterator<char>());
+        /* A short read (I/O error mid-file) must not be reported as success
+         * with a truncated buffer. */
+        if (!f.good() && !f.eof()) {
+            out.clear();
+            return StorageStatus::Error;
+        }
+        return StorageStatus::Ok;
     }
     bool write_file(const char *path, const void *data, std::size_t size) override {
-        std::ofstream f(path, std::ios::binary); if (!f) return false;
-        f.write((const char*)data, (std::streamsize)size); return f.good();
+        if (!path || !*path) return false;
+        std::ofstream f(path, std::ios::binary | std::ios::trunc);
+        if (!f) return false;
+        if (size > 0) f.write((const char*)data, (std::streamsize)size);
+        return f.good();
     }
-    bool delete_file(const char *path) override { std::error_code ec; std::filesystem::remove(path, ec); return !ec; }
+    bool delete_file(const char *path) override {
+        if (!path || !*path) return false;
+        /* Deliberately idempotent: removing a nonexistent file is not an
+         * error, so it reports success (see myx_platform_storage.h). */
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+        return !ec;
+    }
     bool list_directory(const char *path, std::vector<std::string> &names) override {
-        names.clear(); std::error_code ec; auto it = std::filesystem::directory_iterator(path, ec); if (ec) return false; for (; it != std::filesystem::directory_iterator(); ++it) if (!ec) names.push_back(it->path().filename().string()); return true;
+        names.clear();
+        if (!path || !*path) return false;
+        std::error_code ec;
+        /* Enumerate with the error-code iterator: any failure (missing dir,
+         * permission, or a mid-iteration error) clears the output so a partial
+         * listing is never presented as a complete result. */
+        for (std::filesystem::directory_iterator it(path, ec);
+             it != std::filesystem::directory_iterator(); it.increment(ec)) {
+            if (ec) break;
+            names.push_back(it->path().filename().string());
+        }
+        if (ec) { names.clear(); return false; }
+        return true;
     }
-    std::string join_path(const char *a, const char *b) const override { return (std::filesystem::path(a) / b).string(); }
+    std::string join_path(const char *a, const char *b) const override {
+        return (std::filesystem::path(a) / b).string();
+    }
 };
 } /* namespace myx */
 #endif

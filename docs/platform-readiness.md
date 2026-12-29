@@ -93,18 +93,32 @@ Win32, Android, or Emscripten headers.
 
 ### Build and test status (Linux host)
 
-- Baseline verified before edits: 27/27 passing (2.10s).
-- After extraction: host launcher, `test_runtime`, `test_character_store`,
-  `test_physics_api` build and link with `--start-group`/`--end-group`
-  around the circular static-archive set (`myx_platform`, `myx_character`,
-  `myx_runtime`, `myx_package`).
-- Full suite: 27 registered; `runtime` and `host_e2e` crash-report
-  assertions fail because the POSIX adapter needs to be installed in
-  the test process (adapter writes the correct format; test setup
-  gap, not a format change). `physics_api` was not run until the
-  group was applied to its CMake target.
+- Baseline verified before the corrective pass: 26/27 (the `runtime`
+  crash-report assertion failed).
+- Corrective pass results: full suite **28/28 passing** (Release and
+  `-DMYX_WARNINGS_AS_ERRORS=ON`), including the new
+  `platform_storage` unit test for `StdPlatformStorage` semantics.
+- The crash-report test now installs the POSIX adapter
+  (`myx::posix::install_platform_services()`) in the forked child before
+  installing the handler, so the real sigaction-based reporter is exercised
+  (the portable std default is a deliberate no-op for supervised hosts).
+  The report format is unchanged.
+- Character-store persistence routes exclusively through the injected
+  `PlatformStorage`; the active-slot file is initialized only when genuinely
+  absent, empty existing files are preserved, and read/write failures never
+  trigger an overwrite. Regression tests cover preservation, empty files,
+  missing initialization, read/write failures, absent backend, and
+  persistence through an injected backend.
+- The static-archive link order is acyclic
+  (`myx_platform` <- `myx_character` <- `myx_runtime`), so the previous
+  `-Wl,--start-group`/`-Wl,--end-group` wrappers were unnecessary and have
+  been removed from the host launcher, `test_runtime`, and the physics test
+  targets.
 - Android NDK/Gradle build and device execution remain unverified in
-  this workspace (no `ANDROID_HOME` / `ANDROID_NDK_HOME` / device).
+  this workspace (no `ANDROID_HOME` / `ANDROID_NDK_HOME` / device). The
+  Android JNI CMakeLists compiles the portable platform boundary
+  (`platform/std/myx_platform_std.cpp` plus `platform/core` include paths)
+  so the shared core sources build there unchanged.
 
 ### What remains platform-specific
 

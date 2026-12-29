@@ -1,0 +1,188 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+/* test_platform_storage.cpp - StdPlatformStorage semantics:
+ *   - read_file distinguishes NotFound from other failures
+ *   - an existing empty file reads as Ok with empty data
+ *   - write_file / delete_file semantics (delete is idempotent)
+ *   - list_directory fails safely and never returns a partial listing
+ *   - errors are propagated consistently
+ */
+#include "myx_platform_std.h"
+#include "myx_platform_storage.h"
+
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <set>
+#include <string>
+#include <vector>
+#include <unistd.h>
+#include <sys/stat.h>
+
+static int failures = 0;
+
+#define CHECK(cond, name) do { \
+    if (cond) { printf("ok   %s\n", name); } \
+    else { printf("FAIL %s (%s:%d)\n", name, __FILE__, __LINE__); failures++; } \
+} while (0)
+
+static void write_raw(const char *path, const char *data, size_t len) {
+    FILE *f = fopen(path, "wb");
+    if (!f) { perror("fopen"); exit(2); }
+    if (len && fwrite(data, 1, len, f) != len) { perror("fwrite"); exit(2); }
+    fclose(f);
+}
+
+int main(void) {
+    char dir[] = "/tmp/myx_storage_test_XXXXXX";
+    if (!mkdtemp(dir)) { perror("mkdtemp"); return 2; }
+    printf("storage dir: %s\n", dir);
+
+    myx::StdPlatformStorage st;
+
+    /* ---------------- read_file ---------------- */
+
+    /* Missing file: NotFound, output cleared. */
+    {
+        char p[1200];
+        snprintf(p, sizeof(p), "%s/missing.bin", dir);
+        std::vector<unsigned char> out;
+        out.push_back(0xAA); /* must be cleared on failure */
+        const myx::StorageStatus r = st.read_file(p, out);
+        CHECK(r == myx::StorageStatus::NotFound, "read missing -> NotFound");
+        CHECK(out.empty(), "read missing clears output");
+    }
+
+    /* Existing empty file: Ok with empty data (not NotFound). */
+    {
+        char p[1200];
+        snprintf(p, sizeof(p), "%s/empty.bin", dir);
+        write_raw(p, "", 0);
+        std::vector<unsigned char> out;
+        const myx::StorageStatus r = st.read_file(p, out);
+        CHECK(r == myx::StorageStatus::Ok, "read empty file -> Ok");
+        CHECK(out.empty(), "read empty file -> empty data");
+    }
+
+    /* Existing file with content: Ok, full contents. */
+    {
+        char p[1200];
+        snprintf(p, sizeof(p), "%s/data.bin", dir);
+        const char payload[] = "hello storage";
+        write_raw(p, payload, sizeof(payload) - 1);
+        std::vector<unsigned char> out;
+        const myx::StorageStatus r = st.read_file(p, out);
+        CHECK(r == myx::StorageStatus::Ok, "read existing -> Ok");
+        CHECK(out.size() == sizeof(payload) - 1 &&
+              memcmp(out.data(), payload, out.size()) == 0,
+              "read existing -> exact contents");
+    }
+
+    /* Unreadable file: Error (distinguishable from NotFound). */
+    if (geteuid() != 0) {
+        char p[1200];
+        snprintf(p, sizeof(p), "%s/noperm.bin", dir);
+        write_raw(p, "secret", 6);
+        if (chmod(p, 0000) != 0) { perror("chmod"); }
+        else {
+            std::vector<unsigned char> out;
+            const myx::StorageStatus r = st.read_file(p, out);
+            CHECK(r == myx::StorageStatus::Error, "read unreadable -> Error");
+            CHECK(out.empty(), "read unreadable clears output");
+            chmod(p, 0644);
+        }
+    } else {
+        printf("skip read unreadable -> Error (running as root)\n");
+    }
+
+    /* ---------------- write_file ---------------- */
+
+    {
+        char p[1200];
+        snprintf(p, sizeof(p), "%s/written.bin", dir);
+        const char payload[] = "written data";
+        CHECK(st.write_file(p, payload, sizeof(payload) - 1), "write creates file");
+        std::vector<unsigned char> out;
+        CHECK(st.read_file(p, out) == myx::StorageStatus::Ok &&
+              out.size() == sizeof(payload) - 1 &&
+              memcmp(out.data(), payload, out.size()) == 0,
+              "write then read round-trip");
+        /* Overwrite replaces exactly. */
+        const char alt[] = "alt";
+        CHECK(st.write_file(p, alt, sizeof(alt) - 1), "write overwrites");
+        out.clear();
+        CHECK(st.read_file(p, out) == myx::StorageStatus::Ok &&
+              out.size() == sizeof(alt) - 1,
+              "overwrite replaces contents exactly");
+    }
+
+    /* ---------------- delete_file ---------------- */
+
+    {
+        char p[1200];
+        snprintf(p, sizeof(p), "%s/del.bin", dir);
+        write_raw(p, "x", 1);
+        CHECK(st.delete_file(p), "delete existing -> true");
+        std::vector<unsigned char> out;
+        CHECK(st.read_file(p, out) == myx::StorageStatus::NotFound,
+              "deleted file reads as NotFound");
+        /* Deliberate, documented idempotent semantics: deleting a
+         * nonexistent file is not an error. */
+        CHECK(st.delete_file(p), "delete nonexistent -> true (idempotent)");
+    }
+
+    /* ---------------- list_directory ---------------- */
+
+    {
+        char p[1200];
+        snprintf(p, sizeof(p), "%s/sub", dir);
+        if (mkdir(p, 0755) != 0 && errno != EEXIST) { perror("mkdir"); }
+        write_raw((std::string(p) + "/a.bin").c_str(), "a", 1);
+        write_raw((std::string(p) + "/b.bin").c_str(), "b", 1);
+        std::vector<std::string> names;
+        CHECK(st.list_directory(p, names), "list existing dir -> true");
+        CHECK(names.size() == 2, "list existing dir -> 2 entries");
+        std::set<std::string> got(names.begin(), names.end());
+        CHECK(got.count("a.bin") == 1 && got.count("b.bin") == 1,
+              "list existing dir -> expected names");
+    }
+
+    /* Missing directory: false, output cleared (not a partial listing). */
+    {
+        char p[1200];
+        snprintf(p, sizeof(p), "%s/no_such_dir", dir);
+        std::vector<std::string> names;
+        names.push_back("stale"); /* must be cleared on failure */
+        CHECK(!st.list_directory(p, names), "list missing dir -> false");
+        CHECK(names.empty(), "list missing dir clears output");
+    }
+
+    /* A path that is a file, not a directory: false, output cleared. */
+    {
+        char p[1200];
+        snprintf(p, sizeof(p), "%s/data.bin", dir);
+        std::vector<std::string> names;
+        CHECK(!st.list_directory(p, names), "list a file -> false");
+        CHECK(names.empty(), "list a file clears output");
+    }
+
+    /* ---------------- create_directory ---------------- */
+
+    {
+        char p[1200];
+        snprintf(p, sizeof(p), "%s/newdir/nested", dir);
+        CHECK(st.create_directory(p), "create_directory makes nested dirs");
+        std::vector<std::string> names;
+        CHECK(st.list_directory(p, names), "created dir is listable");
+        /* Creating an existing directory is not an error. */
+        CHECK(st.create_directory(p), "create_directory existing -> true");
+    }
+
+    char cmd[1300];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+    if (system(cmd) != 0) printf("warning: temp dir cleanup failed\n");
+
+    if (failures) { printf("%d FAILURES\n", failures); return 1; }
+    printf("platform_storage: all tests passed\n");
+    return 0;
+}

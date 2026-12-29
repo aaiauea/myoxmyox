@@ -77,10 +77,12 @@ consumers that rely on the current runtime initialization sequence.
    call `sigaction`/`open`/`raise` directly; it delegates to the adapter.
 6. **Update CMake correctly.** Use target properties (`target_link_libraries`,
    `target_include_directories`, `target_compile_features`) rather than
-   global `add_compile_options` or hardcoded library lists. Apply
-   `-Wl,--start-group` / `-Wl,--end-group` only where circular static
-   archive references actually exist (verified for `myx_platform` /
-   `myx_character` / `myx_runtime`).
+   global `add_compile_options` or hardcoded library lists. The static
+   archives form an acyclic dependency chain
+   (`myx_platform` <- `myx_character` <- `myx_runtime`), so
+   `-Wl,--start-group` / `-Wl,--end-group` are unnecessary; link
+   dependencies in reverse order (dependents first) instead. Do not add
+   GNU-linker flags based on compiler identity alone.
 7. **Build and test on the real target.** Do not claim support from CMake
    configure alone.
 
@@ -89,9 +91,10 @@ consumers that rely on the current runtime initialization sequence.
 - Only Linux host is fully built and tested; Android CI job exists but
   device-level verification is separate; Windows/Apple/WASM have no
   adapter, no build, and no test.
-- The crash-report test requires adapter installation; the portable std
-  adapter is a deliberate no-op (no in-process signal handler), which is
-  correct for supervised hosts.
+- The crash-report test installs the POSIX adapter in its forked child
+  before installing the handler; the portable std adapter is a deliberate
+  no-op (no in-process signal handler), which is correct for supervised
+  hosts.
 - `PlatformSurface` and `PlatformInputAdapter` are interface-only; only
   partial Android and CLI implementations exist.
 - The `.myxm` package format carries native libraries keyed to host ABIs;

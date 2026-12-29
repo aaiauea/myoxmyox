@@ -77,14 +77,19 @@ set_target_properties(myxmini3 PROPERTIES COMPILE_OPTIONS "")
 add_library(myx_platform STATIC
   platform/std/myx_platform_std.cpp
 )
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_SYSTEM_NAME STREQUAL "Android" OR UNIX)
+# The POSIX host adapter (sigaction/dlopen/fork) is only built for the
+# explicitly supported POSIX targets: Linux and Android. Other targets (macOS,
+# Windows, WebAssembly, ...) must supply their own adapter before building;
+# selecting POSIX sources for them would pretend they work (see
+# docs/platform-readiness.md).
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_SYSTEM_NAME STREQUAL "Android")
   target_sources(myx_platform PRIVATE
     platform/host/posix/myx_platform_posix_crash.cpp
     platform/host/posix/myx_platform_posix_module.cpp
     platform/host/posix/myx_platform_posix_process.cpp
   )
 else()
-  message(FATAL_ERROR "myx_platform: POSIX adapter required for Linux/Unix hosts; other targets need an adapter before building")
+  message(FATAL_ERROR "myx_platform: the POSIX host adapter is only supported on Linux and Android; other targets must provide their own platform adapter before building")
 endif()
 target_include_directories(myx_platform PUBLIC
   ${CMAKE_SOURCE_DIR}/platform/core
@@ -93,13 +98,6 @@ target_include_directories(myx_platform PUBLIC
 # Portable std adapter is pure C++17 (no POSIX/Android/Emscripten headers).
 # POSIX adapter owns dlopen/fork/crash-reporter only; never leaks into core.
 target_compile_features(myx_platform PUBLIC cxx_std_17)
-# CMake conditionals instead of hardcoded Unix flags: only apply POSIX adapter
-# sources when the POSIX adapter is actually selected (here always on Linux host).
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_SYSTEM_NAME STREQUAL "Android")
-  # POSIX adapter is already in source list above; kept conditional for clarity.
-endif()
-# Replace global hardcoded math-link with target property; keep only where used.
-target_link_libraries(myxmini3 PUBLIC m)
 
 # ---------------------------------------------------------------- .myxm package (C)
 add_library(myx_package STATIC
@@ -176,10 +174,8 @@ target_include_directories(host_launcher PRIVATE
   ${CMAKE_SOURCE_DIR}/platform/host/posix
 )
 target_link_libraries(host_launcher PRIVATE
-  $<$<CXX_COMPILER_ID:GNU,Clang>:-Wl,--start-group>
   myx_platform myx_runtime myx_character myx_package
   $<$<PLATFORM_ID:Linux>:${CMAKE_DL_LIBS}>
-  $<$<CXX_COMPILER_ID:GNU,Clang>:-Wl,--end-group>
 )
 
 # ---------------------------------------------------------------- tests

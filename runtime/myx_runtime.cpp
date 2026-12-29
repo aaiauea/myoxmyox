@@ -28,10 +28,6 @@ extern "C" {
 
 #include "myx_platform_services.h"
 
-/* The POSIX adapter exposes the crash reporter symbol; declare it so
- * the portable core can delegate without depending on the adapter header. */
-extern "C" myx::PlatformCrashReporter *myx_posix_crash_reporter(void);
-
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -665,7 +661,7 @@ static size_t api_save_read(myx_save *s, const char *key, void *buf, size_t cap)
     myx::PlatformStorage *storage = g_rt->storage;
     const std::string path = storage->join_path(((myx_save*)s)->dir.c_str(), key);
     std::vector<unsigned char> data;
-    if (!storage->read_file(path.c_str(), data)) return 0;
+    if (storage->read_file(path.c_str(), data) != myx::StorageStatus::Ok) return 0;
     size_t toread = data.size();
     if (toread > cap) toread = cap;
     if (toread) memcpy(buf, data.data(), toread);
@@ -1395,14 +1391,13 @@ void myx_runtime_install_crash_handler(const char *game_id, const char *report_p
     /* Delegate to the installed platform crash reporter. The POSIX adapter
      * (platform/host/posix/myx_platform_posix_crash.cpp) handles the
      * async-signal-safe write/re-raise; the portable std adapter is a no-op.
-     * The core never touches sigaction/open/close/raise directly. */
-    myx::PlatformCrashReporter *cr = nullptr;
+     * The core never touches sigaction/open/close/raise directly, and never
+     * references a host adapter symbol: if no reporter is installed the
+     * call is a deliberate no-op (correct for supervised hosts, ADR 0003). */
     const myx::PlatformServices svcs = myx::platform_services();
-    if (svcs.crash) cr = const_cast<myx::PlatformCrashReporter*>(svcs.crash);
-    else {
-        cr = myx_posix_crash_reporter();
-    }
-    if (cr) cr->install(game_id ? game_id : "", report_path ? report_path : "/tmp/myox_crash.log");
+    if (!svcs.crash) return;
+    const_cast<myx::PlatformCrashReporter*>(svcs.crash)
+        ->install(game_id ? game_id : "", report_path ? report_path : "/tmp/myox_crash.log");
 }
 
 } /* extern "C" */
