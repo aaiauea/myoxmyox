@@ -169,13 +169,19 @@ present. It guarantees that what the package *declares* is present and consisten
 The desktop host (`host_launcher`) handles schema-2 dependencies as follows:
 
 1. Validates the package (the rules above).
-2. Clears regular files left in `<save-root>/deps/` by earlier runs, then writes
-   each bundled dependency to `<save-root>/deps/<soname>`. Stale files are never
-   loaded, and a file of the same name is replaced.
-3. In the supervised child, loads the dependencies **in the order listed in
+2. Removes the regular files and symbolic links directly inside
+   `<save-root>/deps/` left by earlier runs. Symlinks are unlinked, never followed,
+   so nothing outside that directory is touched. Subdirectories are left in place,
+   and a directory on a dependency's path makes its extraction fail. It then writes
+   each bundled dependency to `<save-root>/deps/<soname>`.
+   Stale files are never loaded.
+3. Re-reads each extracted file and requires it to match the package payload
+   byte for byte. The sha256 it reports is that of the extracted file. A mismatch
+   stops the launch.
+4. In the supervised child, loads the dependencies **in the order listed in
    `deps`**, each with `dlopen(RTLD_NOW | RTLD_GLOBAL)`. The game's `DT_NEEDED`
    entries then match the preloaded libraries by soname.
-4. Stops at the first dependency that fails to load. It reports the dependency
+5. Stops at the first dependency that fails to load. It reports the dependency
    name, soname and the dynamic linker's message, and exits non-zero. The game is
    not loaded and no screenshot is written.
 

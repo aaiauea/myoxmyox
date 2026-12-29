@@ -80,9 +80,12 @@ static void print_declarations(const myx_package *pkg) {
     }
 }
 
-/* Remove every regular file directly inside `dir`. The directory is owned by
- * the launcher: anything left by an earlier run (a previous package's
- * dependency, or a file that was replaced on disk) must never be loaded. */
+/* Remove the regular files and symbolic links directly inside `dir`. Earlier
+ * runs may have left them (a previous package's dependency, or a file replaced
+ * on disk), and none of them may be loaded. Symlinks are unlinked, never
+ * followed, so nothing outside `dir` is touched. Subdirectories are left alone:
+ * the launcher never loads from them, and a directory sitting on a dependency's
+ * path makes that extraction fail. */
 static void clear_dir_files(const std::string &dir) {
     DIR *d = opendir(dir.c_str());
     if (!d) return;
@@ -90,9 +93,23 @@ static void clear_dir_files(const std::string &dir) {
         if (e->d_name[0] == '.') continue;
         std::string p = dir + "/" + e->d_name;
         struct stat st;
-        if (lstat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode)) unlink(p.c_str());
+        if (lstat(p.c_str(), &st) != 0) continue;
+        if (S_ISREG(st.st_mode) || S_ISLNK(st.st_mode)) unlink(p.c_str());
     }
     closedir(d);
+}
+
+/* Read a whole file back from disk (used to verify an extracted dependency). */
+static bool read_back(const std::string &path, std::vector<uint8_t> &out) {
+    FILE *f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    out.clear();
+    uint8_t buf[65536];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) out.insert(out.end(), buf, buf + n);
+    bool ok = !ferror(f);
+    fclose(f);
+    return ok;
 }
 
 static std::string hex_digest(const uint8_t *data, size_t len) {
@@ -135,9 +152,19 @@ static bool extract_dependencies(const myx_package *pkg, const char *save_root,
             fprintf(stderr, "short write for dependency %s\n", d.path.c_str());
             return false;
         }
-        d.digest = hex_digest(data, len);
-        printf("Extracted dependency '%s' (%zu bytes, sha256 %s)\n",
-               name, len, d.digest.c_str());
+        /* Verify what is on disk before anything loads it: re-read the extracted
+         * file and require it to match the package payload byte for byte. The
+         * digest reported is that of the extracted file. */
+        std::vector<uint8_t> back;
+        if (!read_back(d.path, back) || back.size() != len ||
+            (len && memcmp(back.data(), data, len) != 0)) {
+            fprintf(stderr, "dependency '%s': extracted file %s does not match the package\n",
+                    name, d.path.c_str());
+            return false;
+        }
+        d.digest = hex_digest(back.data(), back.size());
+        printf("Extracted dependency '%s' (%zu bytes, sha256 of extracted file %s)\n",
+               name, back.size(), d.digest.c_str());
         out.push_back(d);
     }
     return true;

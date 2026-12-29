@@ -67,11 +67,13 @@ dropped, so the order tests are meaningful. The Linux `-Wl,-soname` link flag is
 used to give fixtures explicit sonames.
 
 Launcher dependency behaviour: bundled dependencies are extracted to
-`<save-root>/deps/`, where earlier files are cleared first, then loaded in the
-order listed in the package metadata, before the game. The metadata has no
-dependency graph, so the launcher does not reorder or resolve transitive
-dependencies. A failed load stops the launch before the game is loaded.
-The launcher does **not** audit ELF `DT_NEEDED` entries. A dependency that is
+`<save-root>/deps/`. Regular files and symlinks left there by earlier runs are
+removed first (symlinks are unlinked, never followed; subdirectories are left
+alone). Each extracted file is re-read and checked against its payload. The
+files are then loaded in the order listed in the package metadata, before the
+game. The metadata has no dependency graph, so the launcher does not reorder or
+resolve transitive dependencies. A failed load stops the launch before the game
+is loaded. The launcher does **not** audit ELF `DT_NEEDED` entries. A dependency that is
 missing from the package fails at launch with the dynamic linker's message.
 
 This builds:

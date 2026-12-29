@@ -461,6 +461,30 @@ def main():
         check(not os.path.exists(os.path.join(deps_dir, "libmyx_test_stale.so")),
               "stale file from a removed package deleted before extraction")
 
+        # Symlinks in deps/ are removed, never followed: a link at a declared
+        # dependency path must not let the launcher write outside deps/.
+        link_save = os.path.join(td, "save_link")
+        r = launch(args.launcher, multi_out, link_save, chars)
+        check(r.returncode == 0, "baseline run for symlink test succeeds")
+        link_deps = os.path.join(link_save, "deps")
+        sentinel = write(os.path.join(td, "sentinel.txt"), "must not change")
+        os.remove(os.path.join(link_deps, soname["testdep"]))
+        os.symlink(sentinel, os.path.join(link_deps, soname["testdep"]))
+        os.symlink(sentinel, os.path.join(link_deps, "libmyx_test_stale_link.so"))
+        os.mkdir(os.path.join(link_deps, "leftover_dir"))
+        r = launch(args.launcher, multi_out, link_save, chars)
+        loaded = re.findall(r"Loaded dependency '(\w+)' .*sha256 ([0-9a-f]{64})", r.stdout)
+        check(r.returncode == 0 and len(loaded) == 3 and loaded[2][1] == sha256_of(libs["testdep"]),
+              "symlink at a declared dependency path: launch succeeds with the bundled bytes")
+        with open(sentinel, "r") as f:
+            check(f.read() == "must not change",
+                  "symlink target outside deps/ is not written through")
+        check(not os.path.islink(os.path.join(link_deps, soname["testdep"])) and
+              not os.path.islink(os.path.join(link_deps, "libmyx_test_stale_link.so")),
+              "symlinks in deps/ are removed")
+        check(os.path.isdir(os.path.join(link_deps, "leftover_dir")),
+              "subdirectories in deps/ are left alone (documented)")
+
         # A package without dependencies clears everything left in deps/.
         plain = os.path.join(td, "plain.myxm")
         raw_package(pack_mod, args.game_so, v2_meta(min_api="1", deps="", **{
