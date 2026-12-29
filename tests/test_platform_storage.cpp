@@ -116,6 +116,47 @@ int main(void) {
               "overwrite replaces contents exactly");
     }
 
+    /* write_file: invalid arguments are rejected before any file is touched. */
+    {
+        char p[1200];
+        snprintf(p, sizeof(p), "%s/invalid.bin", dir);
+        /* Nonzero size with null data pointer: must be rejected, not a crash. */
+        const char payload[] = "data";
+        CHECK(!st.write_file(p, nullptr, sizeof(payload) - 1),
+              "write null data + nonzero size -> false");
+        /* A rejected write must not create the file. */
+        std::vector<unsigned char> out;
+        CHECK(st.read_file(p, out) == myx::StorageStatus::NotFound,
+              "write rejected -> file not created");
+        /* Null path: rejected. */
+        CHECK(!st.write_file(nullptr, payload, sizeof(payload) - 1),
+              "write null path -> false");
+        /* Empty path: rejected. */
+        CHECK(!st.write_file("", payload, sizeof(payload) - 1),
+              "write empty path -> false");
+    }
+
+    /* write_file: zero-length write creates/truncates an empty file. */
+    {
+        char p[1200];
+        snprintf(p, sizeof(p), "%s/zero.bin", dir);
+        /* A zero-length write is legal (even with a null data pointer): it
+         * creates or truncates the file to empty. */
+        CHECK(st.write_file(p, nullptr, 0), "write zero-length -> true");
+        std::vector<unsigned char> out;
+        CHECK(st.read_file(p, out) == myx::StorageStatus::Ok,
+              "zero-length write -> Ok on read");
+        CHECK(out.empty(), "zero-length write -> empty file");
+        /* Overwriting an existing file with zero length truncates it. */
+        const char payload[] = "original";
+        CHECK(st.write_file(p, payload, sizeof(payload) - 1),
+              "write content before truncate");
+        CHECK(st.write_file(p, nullptr, 0), "write zero-length truncates");
+        out.clear();
+        CHECK(st.read_file(p, out) == myx::StorageStatus::Ok && out.empty(),
+              "zero-length write truncates existing to empty");
+    }
+
     /* ---------------- delete_file ---------------- */
 
     {

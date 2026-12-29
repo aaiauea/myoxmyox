@@ -39,6 +39,10 @@ public:
     bool fail_create = false; /* create_directory reports failure */
 
     std::map<std::string, std::vector<unsigned char>> files;
+    /* Directory entries (basenames) that list_directory reports but that are
+     * not readable regular files. Used to test that count() excludes
+     * directories masquerading as slot files. */
+    std::set<std::string> dirs;
     int reads = 0, writes = 0, deletes = 0, lists = 0, creates = 0;
     std::vector<std::string> read_paths;
 
@@ -53,6 +57,15 @@ public:
         read_paths.push_back(path ? path : "");
         out.clear();
         if (fail_read) return myx::StorageStatus::Error;
+        /* A directory entry is not a readable regular file: report Error so
+         * callers that require Ok exclude it. */
+        {
+            const std::string p = path ? path : "";
+            const size_t slash = p.find_last_of('/');
+            const std::string base = (slash == std::string::npos)
+                                         ? p : p.substr(slash + 1);
+            if (dirs.count(base)) return myx::StorageStatus::Error;
+        }
         auto it = files.find(path ? path : "");
         if (it == files.end()) return myx::StorageStatus::NotFound;
         out = it->second;
@@ -76,13 +89,15 @@ public:
         lists++;
         names.clear();
         if (fail_list) return false;
-        /* Emulate a directory: collect the basenames of stored files. */
+        /* Emulate a directory: collect the basenames of stored files and
+         * directory entries. */
         const std::string prefix = std::string(path ? path : "") + "/";
         for (const auto &kv : files) {
             if (kv.first.compare(0, prefix.size(), prefix) == 0) {
                 names.push_back(kv.first.substr(prefix.size()));
             }
         }
+        names.insert(names.end(), dirs.begin(), dirs.end());
         return true;
     }
     std::string join_path(const char *dir, const char *name) const override {
@@ -337,6 +352,68 @@ int main(void) {
         st = myx_character_store_open(dir);
         CHECK(myx_character_store_active(st) == 4, "persist: active survives reopen");
         CHECK(myx_character_store_count(st) == 1, "persist: count sees slot 2");
+        myx_character_store_close(st);
+        myx::set_platform_services(prev);
+    }
+
+    /* ------------------------------------------------------------------
+     * Regression: myx_character_store_count() filename validation.
+     * Only exact slot_<valid integer>.myxc entries in [0, SLOTS) that are
+     * actual regular files are counted.
+     * ------------------------------------------------------------------ */
+
+    /* 8. Malformed names are rejected. */
+    {
+        MockStorage mock;
+        const std::string d = dir;
+        mock.files[d + "/slot_0.myxc"] = {'x'};          /* valid */
+        mock.files[d + "/slot_backup.myxc"] = {'x'};     /* bad: 'backup' */
+        mock.files[d + "/slot_0.myxc.bak"] = {'x'};      /* bad: suffix */
+        mock.files[d + "/slot_999.myxc"] = {'x'};        /* bad: out of range */
+        mock.files[d + "/slot_-1.myxc"] = {'x'};         /* bad: negative */
+        mock.files[d + "/slot_00.myxc"] = {'x'};         /* bad: leading zero */
+        mock.files[d + "/nota slot.myxc"] = {'x'};       /* bad: prefix */
+        mock.files[d + "/active.txt"] = {'0', '\n'};     /* not a slot */
+        const myx::PlatformServices prev = install_storage(&mock);
+        myx_character_store *st = myx_character_store_open(dir);
+        CHECK(st != nullptr, "count-format: open");
+        CHECK(myx_character_store_count(st) == 1,
+              "count-format: only slot_0.myxc counted (1)");
+        myx_character_store_close(st);
+        myx::set_platform_services(prev);
+    }
+
+    /* 9. Out-of-range indices are rejected, in-range accepted. */
+    {
+        MockStorage mock;
+        const std::string d = dir;
+        for (int i = 0; i < MYX_CHARACTER_SLOTS; i++) {
+            char p[1200]; snprintf(p, sizeof(p), "%s/slot_%d.myxc", d.c_str(), i);
+            mock.files[p] = {'x'};
+        }
+        mock.files[d + "/slot_8.myxc"] = {'x'};   /* == SLOTS, out of range */
+        mock.files[d + "/slot_100.myxc"] = {'x'}; /* out of range */
+        const myx::PlatformServices prev = install_storage(&mock);
+        myx_character_store *st = myx_character_store_open(dir);
+        CHECK(st != nullptr, "count-range: open");
+        CHECK(myx_character_store_count(st) == MYX_CHARACTER_SLOTS,
+              "count-range: all in-range slots counted");
+        myx_character_store_close(st);
+        myx::set_platform_services(prev);
+    }
+
+    /* 10. Directories masquerading as slot files are excluded. */
+    {
+        MockStorage mock;
+        const std::string d = dir;
+        mock.files[d + "/slot_0.myxc"] = {'x'};   /* valid regular file */
+        mock.dirs.insert("slot_1.myxc");          /* directory, not a file */
+        mock.dirs.insert("slot_backup.myxc");    /* directory, bad name */
+        const myx::PlatformServices prev = install_storage(&mock);
+        myx_character_store *st = myx_character_store_open(dir);
+        CHECK(st != nullptr, "count-dirs: open");
+        CHECK(myx_character_store_count(st) == 1,
+              "count-dirs: only the regular slot_0.myxc counted (1)");
         myx_character_store_close(st);
         myx::set_platform_services(prev);
     }

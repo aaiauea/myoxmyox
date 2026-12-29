@@ -8,9 +8,11 @@
  * WIFSIGNALED() (ADR 0003).
  *
  * The handler is strictly async-signal-safe: it uses only open/write/close/
- * signal/raise plus local arithmetic. No libc formatting or string functions
+ * raise plus local arithmetic. No libc formatting or string functions
  * (snprintf/strlen/strncpy) run inside the handler; the game id length is
- * captured at install() time and the signal number is formatted by hand.
+ * captured at install() time and the signal number is formatted by hand. The
+ * signal disposition is reset via SA_RESETHAND at install() time (not via
+ * signal(), which POSIX does not list as async-signal-safe).
  */
 #include "myx_platform_posix.h"
 
@@ -79,7 +81,12 @@ void on_fatal_signal(int sig) {
         write_all(fd, nl, sizeof(nl) - 1);
         close(fd);
     }
-    signal(sig, SIG_DFL);
+    /* The handler was installed with SA_RESETHAND, so the signal disposition
+     * is already reset to SIG_DFL by the kernel on this invocation. Re-raising
+     * the fatal signal therefore terminates the process with the default
+     * disposition (observed by the supervising launcher as WIFSIGNALED).
+     * Only async-signal-safe calls run here: raise() is listed as safe by
+     * POSIX; signal() is not, so it is deliberately not used. */
     raise(sig);
 }
 
@@ -104,6 +111,11 @@ public:
         struct sigaction sa;
         memset(&sa, 0, sizeof(sa));
         sa.sa_handler = &on_fatal_signal;
+        /* SA_RESETHAND: the kernel resets the disposition to SIG_DFL after
+         * the handler runs, so the handler never needs to call signal() (not
+         * async-signal-safe). This preserves the same observable behavior:
+         * default termination and re-raise for the launcher (ADR 0003). */
+        sa.sa_flags = SA_RESETHAND;
         sigaction(SIGSEGV, &sa, nullptr);
         sigaction(SIGABRT, &sa, nullptr);
         sigaction(SIGBUS, &sa, nullptr);

@@ -34,6 +34,36 @@ int parse_active(const std::vector<uint8_t> &data) {
     return a;
 }
 
+/* Parse a directory entry name as a slot filename. Returns the slot index in
+ * [0, MYX_CHARACTER_SLOTS) when `name` is exactly "slot_<valid integer>.myxc",
+ * and -1 otherwise. This rejects names such as "slot_backup.myxc",
+ * "slot_0.myxc.bak" and "slot_999.myxc" that the previous loose prefix/suffix
+ * check accepted. */
+int parse_slot_name(const std::string &name) {
+    static const char prefix[] = "slot_";
+    static const char suffix[] = ".myxc";
+    const size_t plen = sizeof(prefix) - 1;
+    const size_t slen = sizeof(suffix) - 1;
+    if (name.size() <= plen + slen) return -1;
+    if (name.compare(0, plen, prefix) != 0) return -1;
+    if (name.compare(name.size() - slen, slen, suffix) != 0) return -1;
+    const std::string digits = name.substr(plen, name.size() - plen - slen);
+    if (digits.empty()) return -1;
+    /* The writer emits slot_%d.myxc, which never has leading zeros. Accepting
+     * "slot_00.myxc" alongside "slot_0.myxc" would double-count slot 0. */
+    if (digits.size() > 1 && digits[0] == '0') return -1;
+    for (char c : digits) {
+        if (c < '0' || c > '9') return -1;
+    }
+    long v = 0;
+    for (char c : digits) {
+        v = v * 10 + (c - '0');
+        if (v > MYX_CHARACTER_SLOTS) return -1; /* reject early to avoid overflow */
+    }
+    if (v < 0 || v >= MYX_CHARACTER_SLOTS) return -1;
+    return static_cast<int>(v);
+}
+
 } /* namespace */
 
 struct myx_character_store {
@@ -81,8 +111,15 @@ int myx_character_store_count(const myx_character_store *s) {
         int n = 0;
         for (const std::string &name : names) {
             if (name.empty() || name[0] == '.') continue;
-            if (name.rfind("slot_", 0) == 0 &&
-                name.find(".myxc") != std::string::npos) {
+            const int slot = parse_slot_name(name);
+            if (slot < 0) continue; /* not the exact slot_<int>.myxc format */
+            /* Verify the entry is an actual regular file (not a directory or
+             * other non-readable entry): a directory fails the read with
+             * StorageStatus::Error, so requiring Ok excludes it. */
+            char p[1100];
+            slot_path(p, sizeof(p), s->dir, slot);
+            std::vector<uint8_t> d;
+            if (s->storage->read_file(p, d) == myx::StorageStatus::Ok) {
                 n++;
             }
         }
@@ -95,7 +132,7 @@ int myx_character_store_count(const myx_character_store *s) {
         char p[1100];
         slot_path(p, sizeof(p), s->dir, i);
         std::vector<uint8_t> d;
-        if (s->storage->read_file(p, d) == myx::StorageStatus::Ok && !d.empty()) {
+        if (s->storage->read_file(p, d) == myx::StorageStatus::Ok) {
             n++;
         }
     }

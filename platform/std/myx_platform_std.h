@@ -43,9 +43,25 @@ public:
     }
     bool write_file(const char *path, const void *data, std::size_t size) override {
         if (!path || !*path) return false;
+        /* A nonzero write with a null data pointer is a caller bug: reject it
+         * rather than dereferencing null (which would be undefined behavior or
+         * a silent no-op depending on the stream implementation). */
+        if (size > 0 && !data) return false;
         std::ofstream f(path, std::ios::binary | std::ios::trunc);
         if (!f) return false;
-        if (size > 0) f.write((const char*)data, (std::streamsize)size);
+        if (size > 0) {
+            f.write(static_cast<const char*>(data),
+                    static_cast<std::streamsize>(size));
+            if (!f) return false; /* write error */
+        }
+        /* Explicitly flush and close so buffered data reaches the filesystem
+         * and so close-time errors (e.g. full disk, ENOSPC) are detected
+         * before we report success. */
+        f.flush();
+        if (!f) return false;
+        f.close();
+        /* A failed close (e.g. write error surfacing at close) must not be
+         * reported as success. */
         return f.good();
     }
     bool delete_file(const char *path) override {
