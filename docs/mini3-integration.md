@@ -1,11 +1,13 @@
 # Mini3 integration and upstream pin
 
-Myoxmyox vendors Mini3 at upstream commit
+Myoxmyox vendors Mini3 with the upstream base revision
 `45e4569653ac35c8ee864de38dbd7ba422d0a3da` (`45e4569`, December 28 2026;
 "Add smoothed normals and custom camera matrix overrides"). The vendored source,
 public headers, upstream build files, docs and regression tests are migrated
-from that commit; no local patch to the migrated Mini3 production sources is
-carried.
+from that commit. A small, explicitly enumerated set of Myoxmyox-local
+production patches is also carried; see **Local Mini3 patches** below. The
+patched tree is therefore not an unmodified upstream checkout, and the pin
+identifies the base rather than claiming that upstream HEAD is identical.
 
 This revision supersedes the previously pinned `d051bfb` and adds two upstream
 features Myoxmyox now builds and tests against:
@@ -101,11 +103,12 @@ parent/child conversions).
 Myoxmyox's top-level CMake target compiles the required core/software sources
 directly, including `src/m3_skybox.c`.
 
-The software rasterizer now evaluates ambient and directional diffuse light,
+The software rasterizer evaluates ambient and directional diffuse light,
 attenuated point lights, and material emissive color. A frame can borrow a
 skybox; solid, vertical-gradient and cubemap skyboxes are supported by the
 software backend. The upstream frame, light, and material structures/APIs are
-used as shipped. Their implementation remains in `third_party/mini3`.
+used as shipped. Their implementation remains in `third_party/mini3`; the
+local skybox introspection patch is listed below.
 
 ## Myoxmyox use of migrated capabilities
 
@@ -119,17 +122,39 @@ used as shipped. Their implementation remains in `third_party/mini3`.
   preserving authored node scale.
 
 - `renderer/myx_renderer.cpp` attaches a skybox to each built Mini3 frame with
-  `m3_frame_set_skybox`, and renders it through the migrated software backend.
+  `m3_frame_set_skybox`, and renders it through the software backend or the
+  optional GLES3 backend.
 - The append-only tail of `myx_game_api` exposes world ambient/directional/
   point-light configuration, emissive material color, solid/gradient skybox
   creation and world assignment. Skyboxes are world-owned; the game may destroy
-  them early, in which case the world background is cleared.
+  them early, in which case the world background is cleared. Cubemap textures
+  are borrowed by Mini3 and must remain alive while a skybox/frame uses them.
 - Lighting and skybox functionality are covered both by upstream's
   `mini3_lighting_skybox` regression test and by Myoxmyox's
   `renderer_features` test, which exercises the Game API through the renderer
   and checks the rendered framebuffer pixels.
-- Software rendering remains the host and Android implementation. Mini3 does
-  not provide an Android GLES backend; this migration does not claim otherwise.
+- Software rendering remains the host default and the Android fallback. The
+  Myoxmyox-owned GLES3 backend implements Mini3's renderer vtable; it does not
+  claim that upstream Mini3 gained a native Android backend.
+
+## Local Mini3 patches
+
+The following are the complete local production-source patch set as of ADR
+0006. They are intentionally small and are not represented as upstream fixes:
+
+- `backends/software/m3_software.c` and `.h`: reusable clip storage, incremental
+  edge rasterization, a solid-sky fast path, deterministic viewport clearing,
+  and bulk top-down RGBA8 readback.
+- `include/mini3/m3_skybox.h` and `src/m3_skybox.c`: a read-only description
+  containing the sky kind, a lifetime identity, colors, and borrowed cubemap
+  face pointers for rendering backends. It does not make the skybox or its
+  textures owning references.
+
+No local change is made to Mini3's quaternion implementation; the known
+`m3_quat_mul` defect and Myoxmyox's physics-side workaround are described above.
+The upstream regression tests are still built against this tree, and the
+Myoxmyox CPU/GLES tests cover the local integration behavior. When updating
+Mini3, rebase and review these patches instead of discarding them silently.
 
 ## Build and regression coverage
 
@@ -145,15 +170,17 @@ normal and custom camera matrix cases) and lighting/skybox tests, plus the
 Myoxmyox renderer integration test. The updated pin is also reported by
 `myx_runtime_diagnostics()` (`mini3 version: 0.1.0 (upstream 45e4569)`), so a
 downstream consumer can verify which revision it is running against. The previous private clip-boundary fixture depended
-on implementation details removed by the pinned upstream clipping rewrite; the
-upstream software regression suite now covers homogeneous side/near/far plane
+on implementation details removed by the pinned upstream clipping rewrite. The
+`45e4569` diagnostics label identifies this upstream base, not the complete
+patched tree. The upstream software regression suite now covers homogeneous
+side/near/far plane
 clipping, multi-plane polygons, depth, Gouraud color, UV interpolation and
-invalid geometry. No local patch to the migrated Mini3 production sources is
-carried.
+invalid geometry. The local patch inventory above is separate from those
+upstream tests.
 
 ## Renderer constraints
 
 Mini3 remains a renderer core, not a platform UI or input package. Myoxmyox
 owns presentation, input, overlays, audio and runtime texture replacement. The
-native backend is still the CPU software rasterizer; performance/GPU backend
-work is separate (see `docs/adr/0005-mini3-no-gpu-backend.md`).
+host uses the CPU software rasterizer by default; Android can install the
+optional GLES3 backend with software fallback (see ADR 0006).

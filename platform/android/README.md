@@ -3,19 +3,21 @@
 
 Gradle + NDK project for the Android launcher. It reuses the repository's
 native core (`package/`, `character/`, `runtime/`, `renderer/`, vendored
-mini3 software backend) through the JNI bridge in `app/src/main/jni`.
+mini3 software backend and Myoxmyox's optional GLES3 adapter) through the JNI
+bridge in `app/src/main/jni`.
 
 ## Status — read this first
 
-- **Not compiled in the development sandbox** (no Android SDK/NDK there).
-  The CI `android` job compiles it on GitHub-hosted runners.
-- **Device execution not confirmed in this sandbox** (no emulator/physical
-  device available here). The implementation is wired for real on-device play:
-  `GameActivity` renders the software framebuffer to a `SurfaceView` on a
-  continuous render thread, provides the policy-aware in-game input menu, and
-  forwards joystick/D-pad events to the engine input system. Rendering uses the
-  mini3 software (CPU) backend — correct and GPU-free (ADR 0005). A GLES backend is a possible future optimization,
-  not a requirement.
+- **Android SDK/NDK compilation is not verified in this development sandbox**.
+  The host C/C++ syntax checks and fake-GL tests do not replace an Android
+  Gradle/NDK build or Kotlin compilation; run `./gradlew assembleDebug` on a
+  machine with the pinned SDK/NDK.
+- **Device execution is not confirmed here** (no emulator/physical device).
+  `GameActivity` tries EGL/GLES3 on its continuous render thread and presents
+  the fixed offscreen target with nearest-neighbor letterboxing. If context,
+  shader, or frame setup fails, it selects the mini3 software backend before
+  destroying EGL and presents through a `Bitmap`/`Canvas`. The policy-aware
+  input menu and joystick/D-pad forwarding are shared with that fallback.
 - Each game runs in its own process (`GameActivity`, `android:process=":game"`)
   and its library is extracted to the app-private code cache before `dlopen`
   (ADR 0001 / ADR 0003). There is no sandbox beyond the Android app sandbox
@@ -73,12 +75,16 @@ directly (corrupt / incompatible API / missing ABI), matching the host
 `GameActivity` loads the package via the JNI session API, then runs a
 continuous ~60 fps loop on a dedicated render thread:
 
-1. `nativeTick(dt)` advances the game (fixed-ish cadence, dt clamped) and
-   renders into the mini3 software framebuffer.
-2. `nativeReadFrame(bitmap)` copies the RGBA8 framebuffer into a reused
-   `Bitmap`.
-3. The bitmap is drawn to a `SurfaceView` canvas, scaled to fit with
-   aspect-preserving letterboxing (no GPU/Vulkan required).
+1. `nativeGraphicsInitialize(surface)` tries an EGL/GLES3 context on the render
+   thread. The manifest declares ES 3 as optional so ES 2-only devices can still
+   install and use the CPU path.
+2. `nativeTick(dt)` advances the game and renders into the fixed 320×320
+   offscreen target. The GPU path blits it with nearest filtering, centers it
+   with black letterbox bars, and calls `eglSwapBuffers`.
+3. If GPU initialization or presentation fails, the native bridge selects
+   software before EGL teardown. `nativeReadFrame(bitmap)` then copies the RGBA8
+   framebuffer into a reused `Bitmap`, which `GameActivity` scales to fit with
+   aspect-preserving letterboxing.
 
 The Menu button lists methods exposed by the engine's input policy, distinguishes
 an empty method list from no selection, and offers joystick sensitivity. A
@@ -102,6 +108,7 @@ build.gradle.kts           AGP + Kotlin Android plugin pins
 app/build.gradle.kts       app module (NDK + CMake + Kotlin config)
 app/src/main/AndroidManifest.xml   activities; :game process split
 app/src/main/java/...      MainActivity, GameActivity, MyxNative (JNI bridge)
-app/src/main/jni/          myxandroid.cpp + CMakeLists.txt (native core)
+app/src/main/jni/          myxandroid.cpp, android_gles.*, CMakeLists.txt
+                           (JNI session and EGL/GLES3 adapter)
 tools/verify-apk-classes.sh  CI assertion: application classes in APK DEX
 ```

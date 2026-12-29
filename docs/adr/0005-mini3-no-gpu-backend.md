@@ -1,7 +1,14 @@
 # ADR 0005: mini3 lacks a native GPU backend — host uses the CPU backend
 
-- Status: Accepted
+- Status: Superseded by ADR 0006 (2026-12-29)
 - Date: 2026-12-06
+
+> This is the historical decision record. The optional GLES3 implementation
+> and the explicitly enumerated local Mini3 patches are governed by
+> [ADR 0006](0006-gles3-backend-and-mini3-local-patches.md). In particular,
+> the read-only consequence below is not a description of the current vendored
+> tree; see `docs/mini3-integration.md` for the patch inventory.
+
 - Context
 
   mini3 (`aaiauea/mini3`) is the mandated rendering backend. Inspection of its

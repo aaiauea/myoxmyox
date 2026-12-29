@@ -150,8 +150,11 @@ struct myx_save {
 
 /* destroy the world's GPU-side resources (scene, camera, meshes, materials,
  * textures). Used by world reset and runtime teardown. */
-static void world_reset(myx_world *w) {
+static void world_reset(myx_world *w, MyxRenderer *renderer) {
     if (!w) return;
+    /* Backend resources borrow Mini3 meshes/textures. Release them before any
+     * of those owners are destroyed, including pointer-reuse after reset. */
+    if (renderer) renderer->invalidate_resources();
     /* Physics handles wrap pointers into the world's physics world; delete them
      * before the physics world itself. */
     for (auto *b : w->bodies) delete b;
@@ -427,7 +430,7 @@ static myx_world *api_world_create(void) {
     myx_world *w = &g_rt->world;
     /* reset world: frees the previous scene, camera, meshes, materials,
      * textures (no leaks on repeated world_create) */
-    world_reset(w);
+    world_reset(w, g_rt ? g_rt->renderer : nullptr);
     w->scene = m3_scene_create();
     w->camera = m3_camera_create(50.0f, 1.0f, 0.1f, 100.0f);
     m3_lighting_init(&w->light);
@@ -482,38 +485,73 @@ static myx_material api_material_create(float r, float g, float b, int gouraud) 
     return (myx_material)m;
 }
 static void api_material_set_texture(myx_material m, myx_texture t) {
-    if (!m || !t) return;
-    m3_material_set_texture((m3_material*)m, ((TextureWrap*)t)->tex);
-    g_rt->world.bindings.push_back({ (m3_material*)m, (TextureWrap*)t });
+    if (!g_rt || !m || !t || !((TextureWrap *)t)->tex) return;
+    m3_material *material = (m3_material *)m;
+    TextureWrap *texture = (TextureWrap *)t;
+    auto &bindings = g_rt->world.bindings;
+    auto binding = std::find_if(bindings.begin(), bindings.end(),
+                                [material](const auto &entry) { return entry.first == material; });
+    try {
+        if (binding == bindings.end()) bindings.push_back({material, texture});
+        else binding->second = texture;
+    } catch (...) {
+        return; /* keep the previous binding if bookkeeping cannot grow */
+    }
+    m3_material_set_texture(material, texture->tex);
 }
+static bool rgba_byte_size(int w, int h, size_t *out_size) {
+    if (w <= 0 || h <= 0 || !out_size) return false;
+    size_t width = (size_t)w, height = (size_t)h;
+    if (width > SIZE_MAX / 4 || height > SIZE_MAX / (width * 4)) return false;
+    *out_size = width * height * 4;
+    /* Do not pass an impossible object size to malloc (notably under ASan). */
+    return *out_size <= (size_t)PTRDIFF_MAX;
+}
+
 static myx_texture api_texture_create(const uint8_t *rgba, int w, int h) {
-    if (!g_rt || !rgba || w <= 0 || h <= 0) return nullptr;
+    size_t bytes = 0;
+    if (!g_rt || !rgba || !rgba_byte_size(w, h, &bytes)) return nullptr;
     TextureWrap *tw = (TextureWrap *)malloc(sizeof(TextureWrap));
+    if (!tw) return nullptr;
+    tw->tex = nullptr;
     tw->w = w; tw->h = h;
-    tw->rgba = (uint8_t *)malloc((size_t)w * h * 4);
+    tw->rgba = (uint8_t *)malloc(bytes);
     if (!tw->rgba) { free(tw); return nullptr; }
-    memcpy(tw->rgba, rgba, (size_t)w * h * 4);
+    memcpy(tw->rgba, rgba, bytes);
     m3_texture_desc td = {};
     td.pixels = tw->rgba; td.width = (uint32_t)w; td.height = (uint32_t)h; td.format = M3_TEXTURE_RGBA8;
     tw->tex = m3_texture_create(&td);
-    g_rt->world.textures.push_back(tw);
+    if (!tw->tex) { free(tw->rgba); free(tw); return nullptr; }
+    try {
+        g_rt->world.textures.push_back(tw);
+    } catch (...) {
+        m3_texture_destroy(tw->tex);
+        free(tw->rgba);
+        free(tw);
+        return nullptr;
+    }
     return (myx_texture)tw;
 }
 static void api_texture_update(myx_texture t, const uint8_t *rgba, int w, int h) {
-    if (!t || !rgba || w <= 0 || h <= 0) return;
+    size_t bytes = 0;
+    if (!g_rt || !t || !rgba || !rgba_byte_size(w, h, &bytes)) return;
     TextureWrap *tw = (TextureWrap *)t;
-    uint8_t *fresh = (uint8_t *)malloc((size_t)w * h * 4);
+    uint8_t *fresh = (uint8_t *)malloc(bytes);
     if (!fresh) return; /* keep the old texture on allocation failure */
+    memcpy(fresh, rgba, bytes);
     m3_texture *ntex;
     m3_texture_desc td = {};
     td.pixels = fresh; td.width = (uint32_t)w; td.height = (uint32_t)h; td.format = M3_TEXTURE_RGBA8;
     ntex = m3_texture_create(&td);
     if (!ntex) { free(fresh); return; }
+    if (g_rt->renderer) g_rt->renderer->texture_replaced(tw->tex);
     if (tw->tex) m3_texture_destroy(tw->tex);
     free(tw->rgba);
     tw->w = w; tw->h = h;
     tw->rgba = fresh;
     tw->tex = ntex;
+    /* Mini3 owns a snapshot, while tw->rgba remains the owned source copy
+     * used by the runtime's texture lifetime bookkeeping. */
     /* re-bind to any material that referenced this texture (ADR 0002) */
     for (auto &b : g_rt->world.bindings)
         if (b.second == tw) m3_material_set_texture(b.first, tw->tex);
@@ -1224,7 +1262,7 @@ void myx_runtime_set_game_id(myx_runtime *rt, const char *game_id) {
 
 void myx_runtime_destroy(myx_runtime *rt) {
     if (!rt) return;
-    world_reset(&rt->world);
+    world_reset(&rt->world, rt->renderer);
     if (rt->character) myx_character_destroy(rt->character);
     delete rt->renderer;
     if (g_rt == rt) g_rt = nullptr;
@@ -1246,6 +1284,23 @@ int myx_runtime_load_active_character(myx_runtime *rt) {
 }
 
 const myx_game_api *myx_runtime_api(myx_runtime *rt) { return rt ? &rt->api : nullptr; }
+
+int myx_runtime_set_backend(myx_runtime *rt, const MyxRendererBackend *backend) {
+    if (!rt || !rt->renderer || !backend) return -1;
+    return rt->renderer->set_backend(*backend) ? 0 : -1;
+}
+
+int myx_runtime_set_software_backend(myx_runtime *rt) {
+    return rt && rt->renderer && rt->renderer->set_software_backend() ? 0 : -1;
+}
+
+const char *myx_runtime_backend_name(const myx_runtime *rt) {
+    return rt && rt->renderer ? rt->renderer->backend_name() : "unavailable";
+}
+
+int myx_runtime_backend_is_gpu(const myx_runtime *rt) {
+    return rt && rt->renderer && rt->renderer->is_gpu() ? 1 : 0;
+}
 
 myx_runtime_state_e myx_runtime_state(const myx_runtime *rt) { return rt ? rt->state : MYX_RT_UNINITIALIZED; }
 
@@ -1335,22 +1390,26 @@ void myx_runtime_resume(myx_runtime *rt) {
 }
 
 char *myx_runtime_diagnostics(myx_runtime *rt) {
-    (void)rt;
-    const char *s = "Myoxmyox runtime diagnostics:\n"
-                    "  mini3 version: 0.1.0 (upstream 45e4569)\n"
-                    "  backends available: mock, software\n"
-                    "  native GPU backend: absent (CPU software backend used)\n"
-                    "  shading modes: flat, gouraud\n"
-                    "  max directional lights: 4, max point lights: 8\n"
-                    "  software skyboxes: solid, gradient, cubemap\n"
-                    "  material emission: supported\n"
-                    "  smoothing: m3_mesh_compute_smooth_normals, custom camera matrices\n"
-                    "  physics: rigidbodies (box/sphere), ropes, scene raycasting\n"
-                    "  physics stepping: automatic per frame (fixed 1/60 s substeps, "
-                    "delta clamped to 0.25 s); manual physics_step() supported\n"
-                    "  texture update: recreate-only (see ADR 0002)\n";
-    char *out = (char *)malloc(strlen(s) + 1);
-    if (out) strcpy(out, s);
+    const char *active = rt ? myx_runtime_backend_name(rt) : "unavailable";
+    const char *format =
+        "Myoxmyox runtime diagnostics:\n"
+        "  mini3 version: 0.1.0 (vendored base 45e4569)\n"
+        "  backends available: mock, software, GLES3 (platform supplied)\n"
+        "  active backend: %s\n"
+        "  native GPU backend: optional GLES3 with software fallback\n"
+        "  shading modes: flat, gouraud\n"
+        "  max directional lights: 4, max point lights: 8\n"
+        "  skyboxes: solid, gradient, cubemap (backend dependent)\n"
+        "  material emission: supported\n"
+        "  smoothing: m3_mesh_compute_smooth_normals, custom camera matrices\n"
+        "  physics: rigidbodies (box/sphere), ropes, scene raycasting\n"
+        "  physics stepping: automatic per frame (fixed 1/60 s substeps, "
+        "delta clamped to 0.25 s); manual physics_step() supported\n"
+        "  texture update: RGBA copy, recreate, cache invalidation and material rebind\n";
+    int length = snprintf(nullptr, 0, format, active);
+    if (length < 0) return nullptr;
+    char *out = (char *)malloc((size_t)length + 1);
+    if (out) snprintf(out, (size_t)length + 1, format, active);
     return out;
 }
 

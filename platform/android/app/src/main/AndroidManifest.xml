@@ -8,6 +8,12 @@
 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!-- GPU presentation is optional; the JNI bridge falls back to CPU
+         rendering when an ES 3 context cannot be created or used. -->
+    <uses-feature
+        android:glEsVersion="0x00030000"
+        android:required="false" />
+
     <application
         android:label="Myoxmyox"
         android:hasCode="true"

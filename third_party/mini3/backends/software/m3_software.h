@@ -30,6 +30,10 @@ const m3_renderer_interface* m3_software_renderer_get_interface(void);
 size_t      m3_software_viewport_size(const m3_software* backend, int* w, int* h);
 /* Returns 1 and fills rgb[0..2] (0..1 floats) if the pixel exists, else 0. */
 int         m3_software_get_pixel(const m3_software* backend, int x, int y, float rgb[3]);
+/* Copy the complete top-left-origin framebuffer as tightly packed RGBA8.
+ * Returns 1 on success and 0 for invalid arguments or a viewport mismatch. */
+int         m3_software_read_rgba(const m3_software* backend, uint8_t* out_rgba,
+                                  int width, int height);
 /* Counts pixels that differ from the clear color by more than ~0.02 (i.e. the
  * scene is actually drawn). */
 size_t      m3_software_nontrivial_pixel_count(const m3_software* backend);

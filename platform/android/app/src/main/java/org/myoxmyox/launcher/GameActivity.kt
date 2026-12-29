@@ -29,12 +29,14 @@ import kotlin.math.min
  * Game host activity - runs in its OWN PROCESS (android:process=":game", ADR
  * 0003) so a crash in untrusted game code cannot take the launcher down.
  *
- * The game is rendered by the mini3 software backend (CPU) into an in-memory
- * RGBA framebuffer. Each frame the framebuffer is copied into a Bitmap and
- * drawn to a SurfaceView, so no Vulkan/GLES is required. A continuous render
- * thread drives the fixed-cadence game loop and forwards touch input through
- * the engine's virtual joystick or D-pad methods. The in-game Menu exposes
- * only methods allowed by the current input configuration policy.
+ * The game normally uses the optional GLES3 backend: Mini3 renders into a
+ * fixed 320x320 offscreen target, which is nearest-neighbor letterboxed and
+ * swapped directly to the EGL surface. If GLES initialization or rendering
+ * fails, the render thread switches to the portable CPU framebuffer before
+ * destroying EGL and presents through a Bitmap/Canvas instead. A continuous
+ * render thread drives the fixed-cadence game loop and forwards touch input
+ * through the engine's virtual joystick or D-pad methods. The in-game Menu
+ * exposes only methods allowed by the current input configuration policy.
  */
 class GameActivity : Activity(), SurfaceHolder.Callback {
 
@@ -340,8 +342,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        // Nothing to do: the software framebuffer is a fixed size and is scaled
-        // to fit the surface while preserving aspect ratio.
+        // Nothing to do: both the EGL target and software framebuffer have a
+        // fixed size and are scaled to fit while preserving aspect ratio.
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
@@ -477,94 +479,119 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         val h = MyxNative.nativeGetHeight()
         if (w <= 0 || h <= 0) return
 
-        val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val dstRect = Rect()
         val clearPaint = Paint().apply { color = Color.BLACK; style = Paint.Style.FILL }
         val framePaint = Paint().apply {
             isFilterBitmap = false // nearest-neighbor keeps the blocky look crisp
             isAntiAlias = false
         }
+        var bitmap: Bitmap? = null
 
-        val targetFrameNanos = 16_666_667L // ~60 fps
-        var lastNanos = System.nanoTime()
-        var wasPaused = false
+        try {
+            // EGL must be initialized and destroyed on this render thread. A
+            // false result simply retains the portable software path.
+            MyxNative.nativeGraphicsInitialize(surfaceView.holder.surface)
 
-        while (running.get()) {
-            drainInputCommands()
-            if (!surfaceReady.get()) {
-                try {
-                    Thread.sleep(50)
-                } catch (_: InterruptedException) {
-                    break
-                }
-                lastNanos = System.nanoTime()
-                continue
-            }
+            val targetFrameNanos = 16_666_667L // ~60 fps
+            var lastNanos = System.nanoTime()
+            var wasPaused = false
 
-            if (gamePaused.get()) {
-                wasPaused = true
-                publishInputSnapshot()
-                // Do not tick while paused, but keep the last frame visible.
-                try {
-                    Thread.sleep(50)
-                } catch (_: InterruptedException) {
-                    break
-                }
-                continue
-            }
-            if (wasPaused) {
-                // Avoid a large dt spike after resume.
-                lastNanos = System.nanoTime()
-                wasPaused = false
-            }
-
-            val frameStart = System.nanoTime()
-            val dtNanos = frameStart - lastNanos
-            lastNanos = frameStart
-            // Clamp dt to avoid huge simulation jumps after stalls.
-            val dtSec = min(dtNanos, 100_000_000L).toDouble() / 1_000_000_000.0
-
-            MyxNative.nativeTick(dtSec)
-            publishInputSnapshot()
-
-            if (!MyxNative.nativeReadFrame(bitmap)) {
-                // Session may be gone (shutdown) or a transient read failure.
-                try {
-                    Thread.sleep(16)
-                } catch (_: InterruptedException) {
-                    break
-                }
-                continue
-            }
-
-            val holder = surfaceView.holder
-            var canvas: Canvas? = null
-            try {
-                canvas = holder.lockCanvas()
-                if (canvas != null) {
-                    drawFrame(canvas, bitmap, w, h, dstRect, clearPaint, framePaint)
-                }
-            } catch (_: IllegalArgumentException) {
-                // Surface was abandoned between checks.
-            } finally {
-                if (canvas != null) {
+            while (running.get()) {
+                drainInputCommands()
+                if (!surfaceReady.get()) {
                     try {
-                        holder.unlockCanvasAndPost(canvas)
-                    } catch (_: Exception) {
-                        // Surface may have been destroyed.
+                        Thread.sleep(50)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                    lastNanos = System.nanoTime()
+                    continue
+                }
+
+                if (gamePaused.get()) {
+                    wasPaused = true
+                    publishInputSnapshot()
+                    // Do not tick while paused, but keep the last frame visible.
+                    try {
+                        Thread.sleep(50)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                    continue
+                }
+                if (wasPaused) {
+                    // Avoid a large dt spike after resume.
+                    lastNanos = System.nanoTime()
+                    wasPaused = false
+                }
+
+                val frameStart = System.nanoTime()
+                val dtNanos = frameStart - lastNanos
+                lastNanos = frameStart
+                // Clamp dt to avoid huge simulation jumps after stalls.
+                val dtSec = min(dtNanos, 100_000_000L).toDouble() / 1_000_000_000.0
+
+                val tickResult = MyxNative.nativeTick(dtSec)
+                publishInputSnapshot()
+
+                if (MyxNative.nativeUsesGpu()) {
+                    // nativeTick presented and swapped the EGL surface. GPU
+                    // visible-pixel counts may legitimately be zero.
+                    if (tickResult < 0) {
+                        try {
+                            Thread.sleep(16)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                    }
+                } else {
+                    // Software, or a GPU failure which already switched the
+                    // runtime to software. Create the Bitmap only when needed.
+                    val currentBitmap = bitmap ?: Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also {
+                        bitmap = it
+                    }
+                    if (!MyxNative.nativeReadFrame(currentBitmap)) {
+                        try {
+                            Thread.sleep(16)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                        continue
+                    }
+
+                    val holder = surfaceView.holder
+                    var canvas: Canvas? = null
+                    try {
+                        canvas = holder.lockCanvas()
+                        if (canvas != null)
+                            drawFrame(canvas, currentBitmap, w, h, dstRect, clearPaint, framePaint)
+                    } catch (_: IllegalArgumentException) {
+                        // Surface was abandoned between checks.
+                    } finally {
+                        if (canvas != null) {
+                            try {
+                                holder.unlockCanvasAndPost(canvas)
+                            } catch (_: Exception) {
+                                // Surface may have been destroyed.
+                            }
+                        }
+                    }
+                }
+
+                val frameEnd = System.nanoTime()
+                val sleepNanos = targetFrameNanos - (frameEnd - frameStart)
+                if (sleepNanos > 0) {
+                    try {
+                        Thread.sleep(sleepNanos / 1_000_000L, (sleepNanos % 1_000_000L).toInt())
+                    } catch (_: InterruptedException) {
+                        break
                     }
                 }
             }
-
-            val frameEnd = System.nanoTime()
-            val sleepNanos = targetFrameNanos - (frameEnd - frameStart)
-            if (sleepNanos > 0) {
-                try {
-                    Thread.sleep(sleepNanos / 1_000_000L, (sleepNanos % 1_000_000L).toInt())
-                } catch (_: InterruptedException) {
-                    break
-                }
-            }
+        } finally {
+            // This runs before surfaceDestroyed returns and before native
+            // shutdown, so no GL resource is left without a current context.
+            MyxNative.nativeGraphicsShutdown()
         }
     }
 

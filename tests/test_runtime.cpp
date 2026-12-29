@@ -17,6 +17,7 @@
 #include <unistd.h>
 #include <sys/wait.h>
 #include <cstdint>
+#include <climits>
 #include <vector>
 
 static int failures = 0;
@@ -372,6 +373,85 @@ static void test_pause_resume_and_read_pixels(const char *save_root, const char 
     myx_runtime_destroy(rt);
 }
 
+static bool center_pixel_is(myx_runtime *rt, const uint8_t expected[3]) {
+    const int w = myx_runtime_width(rt), h = myx_runtime_height(rt);
+    if (w <= 0 || h <= 0) return false;
+    std::vector<uint8_t> pixels((size_t)w * (size_t)h * 4);
+    if (myx_runtime_read_pixels(rt, pixels.data(), w, h) != 0) return false;
+    const uint8_t *pixel = pixels.data() + ((size_t)(h / 2) * (size_t)w + (size_t)(w / 2)) * 4;
+    for (int c = 0; c < 3; ++c)
+        if (std::abs((int)pixel[c] - (int)expected[c]) > 1) return false;
+    return pixel[3] == 255;
+}
+
+static void test_texture_validation(const char *save_root, const char *char_dir) {
+    myx_runtime *rt = myx_runtime_create(save_root, char_dir);
+    CHECK(rt != nullptr, "texture validation runtime create");
+    if (!rt) return;
+    const myx_game_api *api = myx_runtime_api(rt);
+    CHECK(api != nullptr, "texture validation API table");
+    if (!api) { myx_runtime_destroy(rt); return; }
+
+    uint8_t pixel[4] = {12, 34, 56, 255};
+    CHECK(api->texture_create(pixel, INT_MAX, INT_MAX) == nullptr,
+          "texture_create rejects overflowing RGBA dimensions");
+    CHECK(api->texture_create(pixel, -1, 1) == nullptr,
+          "texture_create rejects negative dimensions");
+
+    const uint8_t red[4] = {255, 0, 0, 255};
+    const uint8_t green[4] = {0, 255, 0, 255};
+    const uint8_t blue[4] = {0, 0, 255, 255};
+    const uint8_t yellow[4] = {255, 255, 0, 255};
+    const uint8_t cyan[4] = {0, 255, 255, 255};
+    /* world_create resets the runtime's resource owners, so create the scene
+     * before allocating any handles used by the subsequent checks. */
+    myx_world *world = api->world_create();
+    myx_texture first = api->texture_create(red, 1, 1);
+    myx_texture second = api->texture_create(blue, 1, 1);
+    CHECK(first != nullptr && second != nullptr, "texture_create valid RGBA handles");
+    myx_material material = api->material_create(0, 0, 0, 0);
+    myx_mesh mesh = api->mesh_cube(2);
+    myx_node node = api->world_add_node(world, "textured cube");
+    CHECK(world && material && mesh && node, "textured validation scene created");
+    if (!first || !second || !world || !material || !mesh || !node) {
+        myx_runtime_destroy(rt);
+        return;
+    }
+    api->camera_perspective(90.0f, 1.0f, 0.1f, 100.0f);
+    api->camera_look_at(0, 0, 4, 0, 0, 0, 0, 1, 0);
+    api->material_set_emissive(material, 1, 1, 1);
+    api->node_set_mesh(node, mesh);
+    api->node_set_material(node, material);
+    api->material_set_texture(material, first);
+    CHECK(api->present() >= 0 && center_pixel_is(rt, red),
+          "initial texture reaches the rendered center pixel");
+
+    api->texture_update(first, green, 1, 1);
+    CHECK(api->present() >= 0 && center_pixel_is(rt, green),
+          "texture_update copies the replacement RGBA bytes");
+    api->texture_update(first, blue, INT_MAX, INT_MAX);
+    CHECK(api->present() >= 0 && center_pixel_is(rt, green),
+          "overflowing texture_update leaves the old texture intact");
+
+    api->material_set_texture(material, second);
+    CHECK(api->present() >= 0 && center_pixel_is(rt, blue),
+          "material can switch to a different texture");
+    api->texture_update(first, yellow, 1, 1);
+    CHECK(api->present() >= 0 && center_pixel_is(rt, blue),
+          "updating an old texture does not restore its stale material binding");
+    api->material_set_texture(material, first);
+    CHECK(api->present() >= 0 && center_pixel_is(rt, yellow),
+          "switching back uses the updated texture");
+    api->texture_update(second, cyan, 1, 1);
+    CHECK(api->present() >= 0 && center_pixel_is(rt, yellow),
+          "updating an unbound texture leaves the current material unchanged");
+    api->material_set_texture(material, second);
+    CHECK(api->present() >= 0 && center_pixel_is(rt, cyan),
+          "current material binding follows a later texture update");
+
+    myx_runtime_destroy(rt);
+}
+
 static void test_crash_handler(const char *save_root) {
     /* The crash handler must write a report and exit non-zero when the game
      * process takes a fatal signal. Run in a forked child so this test
@@ -429,6 +509,7 @@ int main(void) {
 
     test_lifecycle_and_loop(save_root, char_dir);
     test_pause_resume_and_read_pixels(save_root, char_dir);
+    test_texture_validation(save_root, char_dir);
     test_crash_handler(save_root);
 
     char cmd[600];

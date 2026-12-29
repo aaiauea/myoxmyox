@@ -1,22 +1,20 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /*
- * myx_renderer.h - Myoxmyox wrapper around mini3.
+ * myx_renderer.h - Myoxmyox wrapper around Mini3 rendering devices.
  *
- * Owns one mini3 software backend instance and renders an m3_scene through it.
- * Wraps the CPU reference backend (see docs/adr/0005-mini3-no-gpu-backend.md);
- * a native GLES backend can be dropped in behind the same interface later.
- *
- * This is C++; it includes mini3 public headers directly.
+ * The default device is Mini3's in-memory software backend. A platform can
+ * install another m3_renderer_interface through MyxRendererBackend; scene,
+ * camera, material and frame ownership remain unchanged.
  */
 #ifndef MYX_RENDERER_H
 #define MYX_RENDERER_H
 
 #include "myx_2d.h"
+#include "myx_render_backend.h"
 #include <cstdint>
 #include <cstddef>
 
-/* mini3 headers are plain C without __cplusplus guards; wrap them so the
- * C++ compiler does not mangle the symbols. */
+/* mini3 headers are plain C without __cplusplus guards. */
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -29,41 +27,49 @@ struct m3_scene;
 struct m3_camera;
 struct m3_mesh;
 struct m3_skybox;
-
-#ifdef __cplusplus
-extern "C" {
-#endif
-/* (mini3 is C; we forward-declare its opaque types above and include the real
- * headers in the .cpp, avoiding leaking mini3 types into this header.) */
-#ifdef __cplusplus
-}
-#endif
+struct m3_texture;
+struct m3_frame;
 
 #ifdef __cplusplus
 
 class MyxRenderer {
 public:
-    /* width/height of the render target (in-memory framebuffer). */
+    /* width/height of the render target (in-memory or backend framebuffer). */
     MyxRenderer(int width, int height);
     ~MyxRenderer();
 
-    bool valid() const { return backend_ != nullptr; }
+    bool valid() const { return primary_ != nullptr; }
 
-    void set_scene(m3_scene *scene) { scene_ = scene; }
+    /* Install a rendering device. The old device remains active if creation
+     * of the new one fails. The descriptor and its user object must outlive
+     * the installed device. */
+    bool set_backend(const MyxRendererBackend &backend);
+    bool set_software_backend();
+    const char *backend_name() const;
+    bool is_gpu() const;
+
+    void set_scene(m3_scene *scene);
     void set_camera(m3_camera *camera) { camera_ = camera; }
     void set_lighting(const m3_lighting *lighting) { lighting_ = lighting; }
     void set_skybox(const m3_skybox *skybox) { skybox_ = skybox; }
 
-    /* Render the current scene. Returns the number of non-clear pixels drawn,
-     * or -1 on failure. */
+    /* Drop cached geometry/texture handles before their Mini3 owners are
+     * destroyed. Shaders and the device itself remain alive. */
+    void invalidate_resources();
+    void texture_replaced(const m3_texture *texture);
+
+    /* Render the current scene. The software device returns the number of
+     * non-clear pixels drawn, or -1 on failure. A GPU device returns 0 when
+     * that count is unavailable without a readback; use read_pixels for
+     * pixel-exact diagnostics. */
     int render();
     void set_overlay(myx_overlay_fn draw, void *user) {
         overlay_ = draw;
         overlay_user_ = user;
     }
 
-    /* Read the current framebuffer as RGBA8 (top-left origin). Caller frees with
-     * free() (allocator is malloc). Returns false if unavailable. */
+    /* Read the current framebuffer as RGBA8 (top-left origin). Caller frees
+     * with free() (allocator is malloc). Returns false if unavailable. */
     bool read_pixels(uint8_t **out_rgba, int *out_w, int *out_h);
 
     /* Write the current framebuffer as RGBA8 into a caller-provided buffer
@@ -78,7 +84,16 @@ public:
     int height() const { return height_; }
 
 private:
-    void *geometry_for(m3_mesh *mesh); /* cached */
+    struct BackendState;
+
+    BackendState *create_state(const MyxRendererBackend &description);
+    void destroy_state(BackendState *state);
+    void *geometry_for(BackendState *state, const m3_mesh *mesh);
+    void *texture_for(BackendState *state, const m3_texture *texture);
+    int render_state(BackendState *state, const m3_frame *frame);
+    bool read_state_pixels(const BackendState *state, uint8_t *out_rgba) const;
+    bool present_composite(BackendState *state);
+
     void release_resources();
 
     myx_overlay_fn overlay_ = nullptr;
@@ -93,18 +108,11 @@ private:
     const m3_lighting *lighting_ = nullptr;
     const m3_skybox *skybox_ = nullptr;
 
-    /* mini3 software backend */
-    void *backend_ = nullptr;   /* m3_software* */
-    const void *ri_ = nullptr;  /* m3_renderer_interface* */
-    void *be_ = nullptr;        /* backend instance */
-
-    void *shader_flat_ = nullptr;
-    void *shader_gouraud_ = nullptr;
-
-    /* geometry cache keyed by m3_mesh* (malloc'd by backend) */
-    struct CacheEntry { m3_mesh *mesh; void *geometry; };
-    CacheEntry *cache_ = nullptr;
-    int cache_count_ = 0, cache_cap_ = 0;
+    /* primary_ is the selected device. fallback_ is a software device kept
+     * for optional platform features and recovery when the GPU cannot render. */
+    BackendState *primary_ = nullptr;
+    BackendState *fallback_ = nullptr;
+    BackendState *active_ = nullptr;
 };
 
 #endif /* __cplusplus */

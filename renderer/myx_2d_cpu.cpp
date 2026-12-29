@@ -66,6 +66,21 @@ void blend(uint8_t *dst, Color src) {
     dst[3] = uint8_t(alpha + 0.5);
 }
 
+// Keep the original distance-to-segment and exact edge-tie behavior in one
+// place. In particular, a center-line Bresenham walk would not reproduce the
+// round caps or the coverage of a thick stroke.
+inline bool line_contains(double x, double y, double dx, double dy,
+                          double len2, double limit) {
+    double f = len2 ? std::clamp((x * dx + y * dy) / len2, 0., 1.) : 0;
+    x -= f * dx;
+    y -= f * dy;
+    double distance2 = x * x + y * y;
+    if (distance2 > limit ||
+        (distance2 == limit && (y < 0 || (y == 0 && x < 0))))
+        return false;
+    return true;
+}
+
 // Bound work to the transformed local bounding box intersected with scissor.
 // Clamp in double before conversion, including for extreme off-screen inputs.
 Bounds bounds(const Command &cmd) {
@@ -110,25 +125,33 @@ void rasterize(Target target, const Command &cmd) {
     Color tint{double(c >> 24), double((c >> 16) & 255), double((c >> 8) & 255), double(c & 255)};
     double dx = double(b.w) - b.x, dy = double(b.h) - b.y, len2 = dx * dx + dy * dy;
     double radius = cmd.thickness;
-    for (int j = area.top; j < area.bottom; ++j)
+    double radius2 = radius * radius;
+    double line_limit = radius2 / 4;
+    const bool identity_line = cmd.shape == Shape::Line && t.c == 1.0 &&
+                               t.s == 0.0 && !std::signbit(t.s) &&
+                               t.sx == 1.0 && t.sy == 1.0;
+    for (int j = area.top; j < area.bottom; ++j) {
+        // The row coordinate is invariant across the scanline. Keep the same
+        // double-precision inverse mapping and edge-tie rules as before.
+        double py = j + 0.5 - cmd.state.viewport.top - t.y;
         for (int i = area.left; i < area.right; ++i) {
             // Inverse-map the destination pixel center to local shape coordinates.
-            double px = i + 0.5 - cmd.state.viewport.left - t.x,
-                   py = j + 0.5 - cmd.state.viewport.top - t.y;
-            double x = (px * t.c + py * t.s) / t.sx - b.x, y = (py * t.c - px * t.s) / t.sy - b.y;
+            double px = i + 0.5 - cmd.state.viewport.left - t.x;
+            double x, y;
+            if (identity_line && std::isfinite(px) && std::isfinite(py)) {
+                // With c=1,s=0,sx=sy=1 the generic expression is exactly
+                // these two subtractions; avoid its four multiplies/divides.
+                x = px - b.x;
+                y = py - b.y;
+            } else {
+                x = (px * t.c + py * t.s) / t.sx - b.x;
+                y = (py * t.c - px * t.s) / t.sy - b.y;
+            }
             Color src = tint;
             if (cmd.shape == Shape::Line) {
-                double f = len2 ? std::clamp((x * dx + y * dy) / len2, 0., 1.) : 0;
-                x -= f * dx;
-                y -= f * dy;
-                // Break exact edge ties consistently: a unit stroke at an
-                // integer coordinate should cover one row/column, not two.
-                double distance2 = x * x + y * y, limit = radius * radius / 4;
-                if (distance2 > limit ||
-                    (distance2 == limit && (y < 0 || (y == 0 && x < 0))))
-                    continue;
+                if (!line_contains(x, y, dx, dy, len2, line_limit)) continue;
             } else if (cmd.shape == Shape::Circle) {
-                if (x * x + y * y > radius * radius)
+                if (x * x + y * y > radius2)
                     continue;
             } else {
                 if (x < 0 || y < 0 || x >= b.w || y >= b.h)
@@ -144,5 +167,6 @@ void rasterize(Target target, const Command &cmd) {
             }
             blend(target.pixels + size_t(j) * target.stride + size_t(i) * 4, src);
         }
+    }
 }
 } // namespace myx2d

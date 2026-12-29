@@ -2,6 +2,7 @@ skills/
 node_modules/
 upload/
 build*/
+.venv/
 *.o
 *.a
 *.so
