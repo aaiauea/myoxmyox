@@ -53,6 +53,11 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
+Package-format regression tests (V0.1 compatibility, schema 2 license and
+dependency declarations, bundled-dependency loading, and engine-isolation checks)
+run as `package`, `e2e_interop`, `host_e2e` and `package_schema`. See
+[docs/myxm-format.md](myxm-format.md) and [docs/adr/0007-package-metadata-schema-2.md](adr/0007-package-metadata-schema-2.md).
+
 This builds:
 
 - `libmyx_package` — `.myxm` parser/validator + builder (C).

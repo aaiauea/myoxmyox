@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 #include <dlfcn.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -53,13 +54,79 @@ static void ensure_character(const char *char_dir) {
     myx_character_store_close(st);
 }
 
+/* A declared, bundled dependency: extracted to disk by the parent, preloaded by
+ * the child (RTLD_GLOBAL) so the game's DT_NEEDED entry resolves to it by soname. */
+struct dep_load {
+    std::string name, version, license, soname, path;
+};
+
+/* Print the license and dependency declarations of a validated package. */
+static void print_declarations(const myx_package *pkg) {
+    if (myx_package_schema(pkg) < MYX_PKG_SCHEMA_V2) {
+        printf("License: not declared (V0.1 package)\n");
+        return;
+    }
+    printf("License: %s\n", myx_package_license(pkg));
+    if (myx_package_license_file(pkg))
+        printf("License file: resource %s\n", myx_package_license_file(pkg));
+    size_t n = myx_package_dep_count(pkg);
+    printf("Dependencies: %zu\n", n);
+    for (size_t i = 0; i < n; i++) {
+        const char *name, *ver, *lic, *so;
+        if (!myx_package_dep(pkg, i, &name, &ver, &lic, &so)) continue;
+        printf("  dependency %s %s license=%s soname=%s (bundled)\n", name, ver, lic, so);
+    }
+}
+
+/* Write each bundled dependency to <save_root>/deps/<soname>. */
+static bool extract_dependencies(const myx_package *pkg, const char *save_root,
+                                 std::vector<dep_load> &out) {
+    size_t n = myx_package_dep_count(pkg);
+    if (n == 0) return true;
+    std::string dir = std::string(save_root) + "/deps";
+    mkdir_one(dir.c_str());
+    for (size_t i = 0; i < n; i++) {
+        const char *name, *ver, *lic, *so;
+        if (!myx_package_dep(pkg, i, &name, &ver, &lic, &so)) return false;
+        const uint8_t *data = nullptr; size_t len = 0;
+        std::string res = std::string(MYX_PKG_DEP_RES_PREFIX) + name;
+        if (!myx_package_resource(pkg, res.c_str(), &data, &len, nullptr)) {
+            fprintf(stderr, "dependency '%s': bundled payload missing\n", name);
+            return false;
+        }
+        dep_load d;
+        d.name = name; d.version = ver; d.license = lic; d.soname = so;
+        d.path = dir + "/" + so;
+        FILE *f = fopen(d.path.c_str(), "wb");
+        if (!f) { fprintf(stderr, "cannot write dependency %s\n", d.path.c_str()); return false; }
+        size_t w = fwrite(data, 1, len, f);
+        fclose(f);
+        if (w != len) { fprintf(stderr, "short write for dependency %s\n", d.path.c_str()); return false; }
+        out.push_back(d);
+    }
+    return true;
+}
+
 /* Runs INSIDE the forked child: dlopen the game, drive the loop, exit.
  * Returns the child exit code (0 on success). */
 static int run_game_child(const char *lib_path, int frames, const char *out_png,
                           const char *save_root, const char *char_dir,
-                          const char *game_id_for_log) {
+                          const char *game_id_for_log,
+                          const std::vector<dep_load> &deps) {
     myx_runtime_install_crash_handler(game_id_for_log,
                                      (std::string(save_root) + "/crash.log").c_str());
+
+    for (const dep_load &d : deps) {
+        void *dh = dlopen(d.path.c_str(), RTLD_NOW | RTLD_GLOBAL);
+        if (!dh) {
+            fprintf(stderr, "dependency '%s' (%s) failed to load: %s\n",
+                    d.name.c_str(), d.soname.c_str(), dlerror());
+            return 4;
+        }
+        printf("Loaded dependency '%s' %s (%s, license %s)\n",
+               d.name.c_str(), d.version.c_str(), d.soname.c_str(), d.license.c_str());
+    }
+    fflush(stdout);
 
     void *handle = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
     if (!handle) {
@@ -150,6 +217,7 @@ static int run_game(const char *myxm_path, int frames, const char *out_png,
            myx_package_meta(pkg, "name"), myx_package_meta(pkg, "id"),
            myx_package_meta(pkg, "version"),
            myx_package_meta(pkg, "min_api"), myx_package_meta(pkg, "abis"));
+    print_declarations(pkg);
     fflush(stdout);
 
     /* extract native binary for host ABI */
@@ -163,6 +231,12 @@ static int run_game(const char *myxm_path, int frames, const char *out_png,
     size_t w = fwrite(lib, 1, lib_len, lf);
     fclose(lf);
     if (w != lib_len) { free(buf); myx_package_close(pkg); return 3; }
+
+    /* schema 2: extract bundled dependencies (validated by myx_package_open) */
+    std::vector<dep_load> deps;
+    if (!extract_dependencies(pkg, save_root, deps)) {
+        myx_package_close(pkg); free(buf); return 3;
+    }
 
     std::string game_id = myx_package_meta(pkg, "id") ? myx_package_meta(pkg, "id") : "game";
     myx_package_close(pkg);
@@ -181,7 +255,7 @@ static int run_game(const char *myxm_path, int frames, const char *out_png,
         /* child: _exit so atexit handlers/destructors of the parent state are
          * not run twice */
         int rc = run_game_child(tmp.c_str(), frames, out_png, save_root, char_dir,
-                                game_id.c_str());
+                                game_id.c_str(), deps);
         _exit(rc);
     }
     int status = 0;
@@ -218,6 +292,7 @@ static int check_package(const char *myxm_path, int abi) {
         printf("VALID package: id=%s name=%s min_api=%s abis=%s\n",
                myx_package_meta(pkg, "id"), myx_package_meta(pkg, "name"),
                myx_package_meta(pkg, "min_api"), myx_package_meta(pkg, "abis"));
+        print_declarations(pkg);
         myx_package_close(pkg); free(buf); return 0;
     }
     printf("REJECTED: %s (code %d)\n", myx_package_strerror(ec), ec);

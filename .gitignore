@@ -9,3 +9,4 @@ build*/
 out/
 .gradle/
 local.properties
+__pycache__/

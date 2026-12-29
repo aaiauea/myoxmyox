@@ -24,6 +24,10 @@ ABI names: arm64-v8a=0, x86_64=1, armeabi-v7a=2. Resource types: other=0,png=1,t
 """
 import sys, os, json, struct, hashlib
 
+# Shared schema 1 / schema 2 rules (tools/myxm_meta.py) live next to this script.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import myxm_meta  # noqa: E402
+
 MAGIC = b'MYXM'
 HEADER_SIZE = 64
 SEC_ENTRY = 44
@@ -122,36 +126,12 @@ def build_binaries(binaries: list) -> bytes:
     return bytes(out)
 
 
-def main():
-    args = sys.argv[1:]
-    manifest = None; out = None
-    i = 0
-    while i < len(args):
-        a = args[i]
-        if a == '--manifest' and i + 1 < len(args): manifest = args[i+1]; i += 2
-        elif a == '--game' and i + 1 < len(args):
-            gdir = args[i+1]; manifest = os.path.join(gdir, 'myxm.json'); i += 2
-        elif a == '--out' and i + 1 < len(args): out = args[i+1]; i += 2
-        else: i += 1
-    if not manifest or not out:
-        print(__doc__); sys.exit(2)
-    with open(manifest) as f:
-        m = json.load(f)
-    global _MANIFEST_DIR
-    _MANIFEST_DIR = os.path.dirname(os.path.abspath(manifest))
+def assemble(sections):
+    """Serialize [(section_type, payload_bytes), ...] into a complete .myxm buffer.
 
-    sections = []
-    sections.append((SEC_METADATA, build_metadata(m['metadata'])))
-    if m.get('icon'):
-        with open(mpath(m['icon']), 'rb') as f:
-            sections.append((SEC_ICON, f.read()))
-    if m.get('resources'):
-        sections.append((SEC_RESOURCES, build_resources(m['resources'])))
-    if m.get('binaries'):
-        sections.append((SEC_BINARY, build_binaries(m['binaries'])))
-    else:
-        raise SystemExit("at least one binary is required")
-
+    Pure layout + hashing; performs no validation (callers decide). Shared with
+    tests so they can produce deliberately malformed packages.
+    """
     scount = len(sections)
     header_size = HEADER_SIZE + scount * SEC_ENTRY
     # assign offsets
@@ -180,10 +160,60 @@ def main():
     buf[12:44] = b'\x00' * 32
     ph = sha256(bytes(buf))
     buf[12:44] = ph
+    return bytes(buf)
 
+
+def validate_manifest(m):
+    """Schema validation of a manifest before anything is written.
+
+    Returns a list of error strings (empty = OK). Uses tools/myxm_meta.py, the
+    same rules tools/myxm-inspect and the C parser apply.
+    """
+    binaries = [b['abi'] for b in m.get('binaries', [])]
+    resources = {r['name']: r.get('type', 'other') for r in m.get('resources', [])}
+    return myxm_meta.validate_metadata(m['metadata'], binaries, resources)
+
+
+def main():
+    args = sys.argv[1:]
+    manifest = None; out = None
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == '--manifest' and i + 1 < len(args): manifest = args[i+1]; i += 2
+        elif a == '--game' and i + 1 < len(args):
+            gdir = args[i+1]; manifest = os.path.join(gdir, 'myxm.json'); i += 2
+        elif a == '--out' and i + 1 < len(args): out = args[i+1]; i += 2
+        else: i += 1
+    if not manifest or not out:
+        print(__doc__); sys.exit(2)
+    with open(manifest) as f:
+        m = json.load(f)
+    global _MANIFEST_DIR
+    _MANIFEST_DIR = os.path.dirname(os.path.abspath(manifest))
+
+    errors = validate_manifest(m)
+    if errors:
+        for e in errors:
+            print(f"myxm-pack: invalid metadata: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    sections = []
+    sections.append((SEC_METADATA, build_metadata(m['metadata'])))
+    if m.get('icon'):
+        with open(mpath(m['icon']), 'rb') as f:
+            sections.append((SEC_ICON, f.read()))
+    if m.get('resources'):
+        sections.append((SEC_RESOURCES, build_resources(m['resources'])))
+    if m.get('binaries'):
+        sections.append((SEC_BINARY, build_binaries(m['binaries'])))
+    else:
+        raise SystemExit("at least one binary is required")
+
+    data = assemble(sections)
     with open(out, 'wb') as f:
-        f.write(buf)
-    print(f"wrote {out} ({total} bytes, {scount} sections)")
+        f.write(data)
+    print(f"wrote {out} ({len(data)} bytes, {len(sections)} sections)")
 
 
 if __name__ == '__main__':

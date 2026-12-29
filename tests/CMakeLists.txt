@@ -43,6 +43,10 @@ add_library(crash_game MODULE crash_game.c)
 set_target_properties(crash_game PROPERTIES PREFIX "lib")
 target_include_directories(crash_game PRIVATE ${CMAKE_SOURCE_DIR}/game_api)
 
+# bundled-dependency fixture for the schema-2 launcher test (plain C, no engine)
+add_library(myx_test_dep SHARED test_dep.c)
+set_target_properties(myx_test_dep PROPERTIES C_STANDARD 11 POSITION_INDEPENDENT_CODE ON)
+
 # ---------------------------------------------------------------- e2e (python)
 add_test(NAME e2e_interop
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_e2e.py
@@ -59,6 +63,17 @@ add_test(NAME host_e2e
           --game-so $<TARGET_FILE:hello_character>
           --crash-so $<TARGET_FILE:crash_game>)
 set_tests_properties(host_e2e PROPERTIES TIMEOUT 300)
+
+# schema 1/2 packaging, declarations, bundled-dependency loading, isolation
+add_test(NAME package_schema
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_package_schema.py
+          --launcher $<TARGET_FILE:host_launcher>
+          --pack ${CMAKE_SOURCE_DIR}/tools/myxm-pack
+          --inspect ${CMAKE_SOURCE_DIR}/tools/myxm-inspect
+          --check $<TARGET_FILE:myxm_check>
+          --game-so $<TARGET_FILE:hello_character>
+          --dep-so $<TARGET_FILE:myx_test_dep>)
+set_tests_properties(package_schema PROPERTIES TIMEOUT 300)
 
 # Upstream Mini3 regression suite from the pinned revision. The Myoxmyox
 # wrapper's target contains the core/software backend; mock is test-only.

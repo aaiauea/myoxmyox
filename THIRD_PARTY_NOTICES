@@ -51,6 +51,24 @@ Used for  : PNG decode (2D textures) and PNG encode (skin/texture export,
             screenshot output) without a system libpng/zlib dependency.
 
 ------------------------------------------------------------------------
+Android app dependencies (resolved by Gradle at build time, included in the APK)
+------------------------------------------------------------------------
+Component : Kotlin standard library (kotlin-bom 2.1.21)
+License   : Apache License 2.0
+Component : AndroidX AppCompat 1.7.0 (androidx.appcompat:appcompat)
+License   : Apache License 2.0
+Upstream  : https://kotlinlang.org , https://developer.android.com/jetpack/androidx
+Note      : These are not vendored in this repository. Confirm the NOTICE files
+            shipped with each release APK (see docs/licensing.md, section 4.2).
+
+------------------------------------------------------------------------
+Game API headers (game_api/myx_game_api.h, game_api/myx_2d.h)
+------------------------------------------------------------------------
+These headers are part of Myoxmyox and are licensed GPL-3.0-only like the rest
+of the engine. Whether that license extends to games that compile against them
+is an open question; see docs/licensing.md, section 3.2.
+
+------------------------------------------------------------------------
 No other third-party code is bundled in V0.1. The audio backend is a no-op
 (ADR 0004); the recommended real backend (miniaudio) is NOT vendored in V0.1.
 ------------------------------------------------------------------------
