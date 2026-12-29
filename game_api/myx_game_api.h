@@ -43,6 +43,8 @@ typedef struct myx_mesh_impl *myx_mesh;
 typedef struct myx_material_impl *myx_material;
 typedef struct myx_texture_impl *myx_texture;
 typedef struct myx_skybox_impl *myx_skybox;
+typedef struct myx_body_impl *myx_body;
+typedef struct myx_rope_impl *myx_rope;
 typedef struct myx_save      myx_save;
 
 /* Forward decl of the character (defined in character/myx_character.h). */
@@ -96,6 +98,26 @@ typedef void (*myx_input_subscriber_fn)(const myx_input_event *event,
                                         const myx_input_context *context, void *user);
 typedef int (*myx_input_interceptor_fn)(myx_input_event *event,
                                         const myx_input_context *context, void *user);
+
+/* ---- physics query types (used by the physics/raycast tail) ----
+ * Initialize struct_size. `direction` is normalized by the runtime, so
+ * `myx_raycast_hit.distance` is a world-space distance. `max_distance <= 0`
+ * means unlimited. */
+typedef struct {
+    uint32_t struct_size;   /* sizeof(myx_ray) */
+    float origin[3];
+    float direction[3];
+    float max_distance;
+} myx_ray;
+
+typedef struct {
+    uint32_t struct_size;   /* sizeof(myx_raycast_hit) */
+    myx_node object;        /* hit scene node; NULL when nothing was hit */
+    float point[3];         /* world-space hit position */
+    float normal[3];        /* world-space unit normal, facing the ray */
+    float distance;         /* world-space distance along the direction */
+    int32_t triangle_index; /* mesh triangle index, -1 for primitive hits */
+} myx_raycast_hit;
 
 /* ---- the function table (see top comment for ownership rules) ---- */
 typedef struct myx_game_api myx_game_api;
@@ -202,6 +224,80 @@ struct myx_game_api {
     int (*input_method_remove)(const char *id);
     int (*input_method_emit)(const char *id, const char *player_id,
                              const myx_input_event *event);
+
+    /* ---- physics / raycasting tail (check struct_size before use) ----
+     * Bodies and ropes are owned by the world. They are destroyed with
+     * body_destroy / rope_destroy or when the world is recreated/destroyed.
+     *
+     * Units: metres, kilograms, seconds; world gravity defaults to
+     * (0, -9.81, 0). A body created with mass <= 0 is static. Bodies may be
+     * attached to a scene node (node may be NULL for a headless body); after
+     * every physics_step() the node's position and rotation are synchronized
+     * from the body, leaving node scale untouched.
+     *
+     * Simulation is fixed-timestep: physics_step(frame_dt) accumulates the
+     * frame delta and runs whole 1/60 s (configurable) substeps, so behaviour
+     * does not depend on the rendering frame rate. */
+    void (*physics_set_gravity)(myx_world *w, float x, float y, float z);
+    /* Fixed step (clamped to [1/240, 1/10] s) and substep cap (default 8). */
+    void (*physics_set_fixed_timestep)(myx_world *w, float dt, int max_substeps);
+    void (*physics_set_solver_iterations)(myx_world *w, int iterations);
+    /* Box (half extents) / sphere rigidbodies. Anchored at the node's current
+     * transform when `node` is non-NULL. Returns NULL on failure. */
+    myx_body (*body_create_box)(myx_world *w, myx_node node,
+                                float hx, float hy, float hz, float mass);
+    myx_body (*body_create_sphere)(myx_world *w, myx_node node,
+                                   float radius, float mass);
+    void (*body_destroy)(myx_body b);
+    void (*body_set_mass)(myx_body b, float mass);
+    void (*body_set_static)(myx_body b, int is_static);
+    void (*body_set_kinematic)(myx_body b, int is_kinematic);
+    void (*body_set_position)(myx_body b, float x, float y, float z);
+    void (*body_set_rotation)(myx_body b, float qx, float qy, float qz, float qw);
+    /* out_xyz / out_xyzw must hold 3 / 4 floats. */
+    void (*body_get_position)(myx_body b, float out_xyz[3]);
+    void (*body_get_rotation)(myx_body b, float out_xyzw[4]);
+    void (*body_set_linear_velocity)(myx_body b, float x, float y, float z);
+    void (*body_set_angular_velocity)(myx_body b, float x, float y, float z);
+    void (*body_get_linear_velocity)(myx_body b, float out_xyz[3]);
+    void (*body_set_damping)(myx_body b, float linear, float angular);
+    void (*body_set_gravity_scale)(myx_body b, float scale);
+    void (*body_set_restitution)(myx_body b, float restitution);
+    void (*body_set_friction)(myx_body b, float friction);
+    /* Forces/torques accumulate until the next physics step; impulses act
+     * immediately. All are ignored by static and kinematic bodies. */
+    void (*body_apply_force)(myx_body b, float x, float y, float z);
+    void (*body_apply_impulse)(myx_body b, float x, float y, float z);
+    void (*body_apply_torque)(myx_body b, float x, float y, float z);
+    void (*body_apply_impulse_at)(myx_body b, float ix, float iy, float iz,
+                                  float px, float py, float pz);
+    /* Advance the simulation and synchronize attached nodes. Returns the
+     * number of fixed substeps that ran (0 if body-less or frame_dt <= 0). */
+    int (*physics_step)(myx_world *w, float frame_dt);
+    /* Rope: a maximum-distance constraint, never a rigid rod. Slack while the
+     * anchors are closer than `length`. A NULL body means a fixed world anchor
+     * and the matching anchor array is world-space; otherwise the anchor is
+     * body-local. `segments` > 1 adds free intermediate points.
+     * `anchor_a`/`anchor_b` may be NULL for the origin. */
+    myx_rope (*physics_create_rope)(myx_world *w, myx_body a, myx_body b,
+                                    const float anchor_a[3], const float anchor_b[3],
+                                    float length, int iterations, int segments);
+    void (*rope_set_length)(myx_rope r, float length);
+    void (*rope_set_iterations)(myx_rope r, int iterations);
+    void (*rope_set_damping)(myx_rope r, float damping);
+    void (*rope_set_stiffness)(myx_rope r, float stiffness);
+    /* 1 while the rope is at/beyond its maximum length. */
+    int  (*rope_is_taut)(myx_rope r);
+    void (*rope_destroy)(myx_rope r);
+    /* Nearest ray hit against scene geometry (with or without rigidbodies).
+     * Fills `out` (struct_size must be set) and returns 1 on a hit, 0 when the
+     * ray misses (out->object is set to NULL), -1 on invalid arguments. */
+    int (*world_raycast)(myx_world *w, const myx_ray *ray, myx_raycast_hit *out);
+    /* Every object hit along the ray (nearest triangle of each mesh), nearest
+     * first. Writes at most max_hits entries and returns the number written;
+     * 0 when the ray misses. */
+    int (*world_raycast_all)(myx_world *w, const myx_ray *ray,
+                             myx_raycast_hit *out, int max_hits);
 };
 
 /* ---- game entry point ----

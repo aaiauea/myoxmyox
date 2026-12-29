@@ -80,6 +80,18 @@ cd platform/android
 
 See [docs/building.md](docs/building.md) for complete build requirements, Android setup, and CI details.
 
+## Physics and raycasting
+
+V0.1 ships the first physics foundation: box and sphere rigidbodies (mass,
+position/rotation, linear and angular velocity, gravity, damping, restitution,
+friction, static and kinematic modes) with a fixed-timestep impulse solver,
+maximum-distance rope constraints, and raycasting against scene geometry
+(ray/AABB, ray/sphere, ray/triangle; nearest-hit and all-hits; correct normals
+under rotation and non-uniform scaling). All of it is implemented in this
+repository — no third-party physics engine — and exposed through the append-only
+Game API tail. See [docs/physics.md](docs/physics.md) for the API, behaviour and
+current limitations.
+
 ## Current CLI scope
 
 The commands above are the current developer-facing workflow: configure/build, package, run the desktop demo, inspect/check packages, test, and build Android. Commands such as `myox new`, `myox install`, `myox list`, and an interactive `myox launch` are **not implemented yet** and are not presented as working commands.

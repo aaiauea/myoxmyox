@@ -36,6 +36,9 @@ add_library(myxandroid SHARED
   ${MYX_ROOT}/renderer/myx_2d.cpp
   ${MYX_ROOT}/renderer/myx_2d_cpu.cpp
   ${MYX_ROOT}/renderer/myx_png.c
+  ${MYX_ROOT}/physics/myx_physics.cpp
+  ${MYX_ROOT}/physics/myx_physics_scene.cpp
+  ${MYX_ROOT}/physics/myx_raycast.cpp
   ${MYX_ROOT}/third_party/mini3/src/m3_math.c
   ${MYX_ROOT}/third_party/mini3/src/m3_scene.c
   ${MYX_ROOT}/third_party/mini3/src/m3_geometry.c
@@ -54,6 +57,7 @@ target_include_directories(myxandroid PRIVATE
   ${MYX_ROOT}/character
   ${MYX_ROOT}/runtime
   ${MYX_ROOT}/renderer
+  ${MYX_ROOT}/physics
   ${MYX_ROOT}/game_api
   ${MYX_ROOT}/third_party/mini3/include
   ${MYX_ROOT}/third_party/mini3

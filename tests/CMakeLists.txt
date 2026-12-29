@@ -86,6 +86,19 @@ foreach(test_name IN LISTS MINI3_UPSTREAM_TESTS)
   add_test(NAME mini3_${test_name} COMMAND test_mini3_${test_name})
 endforeach()
 
+# ---------------------------------------------------------------- physics
+add_executable(test_physics test_physics.cpp)
+target_link_libraries(test_physics PRIVATE myx_physics)
+add_test(NAME physics COMMAND test_physics)
+
+add_executable(test_raycast test_raycast.cpp)
+target_link_libraries(test_raycast PRIVATE myx_physics)
+add_test(NAME raycast COMMAND test_raycast)
+
+add_executable(test_physics_api test_physics_api.cpp)
+target_link_libraries(test_physics_api PRIVATE myx_runtime)
+add_test(NAME physics_api COMMAND test_physics_api)
+
 add_executable(test_input test_input.cpp)
 target_link_libraries(test_input PRIVATE myx_runtime)
 add_test(NAME input COMMAND test_input)
