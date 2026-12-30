@@ -1761,6 +1761,31 @@ static int gles_particle_render(void *ptr, void *user, void *handle,
     return 1;
 }
 
+static int gles_particle_clear(void *ptr, void *user, void *handle) {
+    (void)user;
+    m3_gles *backend = (m3_gles *)ptr;
+    gles_particle_emitter *e = (gles_particle_emitter *)handle;
+    if (!backend || !e) return 0;
+    /* Zero both ping-pong buffers in place (all records read dead:
+     * lifetime 0), reset the spawn cursor, and restart ping-pong from
+     * buffer 0. Buffers/VAOs/TF object are reused — no recreation. */
+    const size_t bytes = (size_t)e->capacity * GLES_PARTICLE_STRIDE_FLOATS * sizeof(float);
+    float *zeros = (float *)calloc((size_t)e->capacity, GLES_PARTICLE_STRIDE_FLOATS * sizeof(float));
+    if (!zeros) return 0;
+    for (int i = 0; i < 2; ++i) {
+        backend->gl.bind_buffer(MYX_GL_ARRAY_BUFFER, e->buffers[i]);
+        backend->gl.buffer_sub_data(MYX_GL_ARRAY_BUFFER, 0, (MyxGLsizeiptr)bytes, zeros);
+    }
+    free(zeros);
+    backend->gl.bind_buffer(MYX_GL_ARRAY_BUFFER, 0);
+    backend->gl.bind_vertex_array(0);
+    e->spawn_cursor = 0;
+    e->cur = 0;
+    backend->current_vao = GLES_NONE;
+    if (backend->gl.get_error() != MYX_GL_NO_ERROR) { backend->failed = 1; return 0; }
+    return 1;
+}
+
 static int gles_particle_set_gravity(void *ptr, void *user, void *handle,
                                      const float gravity[3]) {
     (void)user;
@@ -1779,6 +1804,7 @@ static const MyxRendererParticleOps gles_particle_ops = {
     .update = gles_particle_update,
     .render = gles_particle_render,
     .set_gravity = gles_particle_set_gravity,
+    .clear_emitter = gles_particle_clear,
     .flags = 1u, /* transform-feedback simulation */
 };
 

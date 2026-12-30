@@ -167,6 +167,13 @@ uint32_t ParticleEmitter::burst(uint32_t n) {
 }
 
 void ParticleEmitter::clear() {
+    /* Consistent CPU/GPU clear semantics: pending GPU spawns (bursts and
+     * shadow spawns not yet forwarded) are discarded so they cannot
+     * respawn after the clear, and the renderer is asked to zero the
+     * transform-feedback buffers so live GPU particles cannot reappear. */
+    gpu_spawn_pending_ = 0;
+    gpu_burst_pending_ = 0;
+    gpu_clear_requested_ = true;
     for (Particle& p : pool_) p.alive = false;
     free_slots_.clear();
     for (uint32_t i = (uint32_t)pool_.size(); i-- > 0;) free_slots_.push_back(i);
@@ -240,6 +247,12 @@ uint32_t ParticleEmitter::take_gpu_spawn() {
     const uint32_t n = gpu_spawn_pending_;
     gpu_spawn_pending_ = 0;
     return n;
+}
+
+bool ParticleEmitter::take_gpu_clear_request() {
+    const bool requested = gpu_clear_requested_;
+    gpu_clear_requested_ = false;
+    return requested;
 }
 
 void ParticleEmitter::clear_gpu_pending() {

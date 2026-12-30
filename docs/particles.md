@@ -57,7 +57,14 @@ emitter.
 
 - Per emitter: `pause()` / `resume()` (freezes simulation and emission;
   rate budget does not accumulate while paused), `clear()` (kills all
-  particles), `reset(seed)`.
+  particles), `reset(seed)`. Clear semantics are identical on CPU and GPU
+  emitters: live particles are destroyed, queued-but-unspawned GPU spawns
+  (bursts/shadow spawns not yet forwarded) are discarded so nothing can
+  respawn after the clear, and the renderer zeroes the GPU emitter's
+  transform-feedback buffers in place at its next service point
+  (buffers are reused, not recreated; backends without an in-place clear
+  instead get their binding recreated). `reset(seed)` is clear + reseed.
+  Bursts issued after the clear queue and spawn normally.
 - The runtime advances effects automatically once per tick, after physics
   and before `on_render`. Calling `particle_system_update(world, dt)`
   manually advances immediately and suppresses that frame's automatic
@@ -155,3 +162,10 @@ material opacity/blend mode are Mini3 features added for this subsystem
   emitter; overlapping translucent particles may composite in pool order.
 - GPU path: see spawn-window and RNG notes above. CPU fallback is
   automatic whenever the GPU path or its binding is unavailable.
+- GPU resumption after fallback: GPU dt owed during fallback frames is
+  replayed in bounded substeps of at most 0.05s (no single huge step)
+  once the GPU pass runs again, up to a documented 2s debt cap; time
+  beyond the cap is dropped explicitly (the CPU shadow always advances
+  in full, so fallback rendering itself never lags — only GPU catch-up
+  after very long fallback periods is bounded). System pause does not
+  accrue GPU debt, matching the frozen shadow.

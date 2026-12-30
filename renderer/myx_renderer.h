@@ -130,6 +130,10 @@ private:
     };
     void teardown_gpu_bindings();
     bool ensure_gpu_binding(myx::ParticleEmitter *emitter);
+    /* Consume a pending clear()/reset() TF-buffer request for a bound
+     * emitter (zero buffers in place when the backend supports it, else
+     * recreate the binding). Returns false if recreation failed. */
+    bool service_gpu_clear_request(myx::ParticleEmitter *emitter);
     void drop_geometry_cache(const m3_mesh *mesh);
     void ensure_effect_geometry_fresh(const m3_mesh *mesh, uint64_t version);
 

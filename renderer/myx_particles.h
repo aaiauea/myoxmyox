@@ -170,6 +170,13 @@ public:
     /* Drain both GPU spawn queues without spawning (backend teardown or
      * switching an emitter back to CPU-only). The CPU pool is untouched. */
     void clear_gpu_pending();
+    /* GPU clear/reset lifecycle: clear() and reset() kill the CPU pool,
+     * drain both pending GPU spawn queues immediately, and set a flag the
+     * renderer consumes at its next GPU service point (update_effects or
+     * the GPU pass) to zero the transform-feedback buffers. Until that
+     * point a not-yet-serviced GPU frame could still draw stale particles;
+     * spawns issued after clear() queue normally and are unaffected. */
+    bool take_gpu_clear_request();
     /* Kill every particle and return all slots to the free list. */
     void clear();
     /* clear() + reseed the generator + zero the emission accumulator, so the
@@ -213,6 +220,7 @@ private:
     uint64_t dropped_count_ = 0;
     uint32_t gpu_burst_pending_ = 0;
     uint32_t gpu_spawn_pending_ = 0; /* update()-spawned while GPU-simulated */
+    bool gpu_clear_requested_ = false; /* renderer must zero TF buffers */
     bool paused_ = false;
     bool gpu_simulated_ = false;
     bool dirty_ = true;

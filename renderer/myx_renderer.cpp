@@ -31,6 +31,14 @@ extern "C" {
 #include <new>
 #include <vector>
 
+/* GPU simulation debt handling (fallback resync): accumulated dt is
+ * replayed in bounded substeps on resume so no single update is huge;
+ * debt beyond the cap is dropped explicitly (documented bound — the CPU
+ * shadow always advances in full, so fallback rendering stays correct;
+ * only GPU resumption lags after very long fallback periods). */
+static constexpr float kGpuDtCapSeconds = 2.0f;
+static constexpr float kGpuMaxStepSeconds = 0.05f;
+
 struct MyxRenderer::BackendState {
     MyxRendererBackend description{};
     const m3_renderer_interface *ri = nullptr;
@@ -399,6 +407,33 @@ void MyxRenderer::teardown_gpu_bindings() {
     gpu_bindings_.clear();
 }
 
+bool MyxRenderer::service_gpu_clear_request(myx::ParticleEmitter *emitter) {
+    if (!emitter || !primary_) return true;
+    auto it = gpu_bindings_.find(emitter);
+    if (it == gpu_bindings_.end() || !it->second.handle) return true;
+    if (!emitter->take_gpu_clear_request()) return true;
+    GpuBinding &binding = it->second;
+    if (binding.ops && binding.ops->clear_emitter) {
+        if (binding.ops->clear_emitter(primary_->instance,
+                                       primary_->description.user,
+                                       binding.handle))
+            return true;
+        /* fall through to recreation on failure */
+    }
+    /* No in-place clear (or it failed): destroy + recreate the binding so
+     * the new TF buffers start empty. Pending GPU spawn queues were
+     * already drained by clear() itself. */
+    if (binding.ops && binding.ops->destroy_emitter)
+        binding.ops->destroy_emitter(primary_->instance,
+                                     primary_->description.user, binding.handle);
+    gpu_bindings_.erase(it);
+    if (!ensure_gpu_binding(emitter)) {
+        emitter->set_gpu_simulated(false);
+        return false;
+    }
+    return true;
+}
+
 bool MyxRenderer::ensure_gpu_binding(myx::ParticleEmitter *emitter) {
     if (!emitter || !primary_ || !particles_) return false;
     const MyxRendererParticleOps *ops = primary_->description.particle_ops;
@@ -487,12 +522,21 @@ void MyxRenderer::update_effects(float dt) {
                     }
                 }
             }
+            /* Zero TF buffers after clear()/reset() (also serviced in the
+             * GPU pass for render-only callers). */
+            if (!service_gpu_clear_request(e))
+                e->clear_gpu_pending();
         } else {
             e->clear_gpu_pending(); /* CPU/shadow already spawned; drop GPU queues */
         }
     }
-    particles_->update(dt); /* skips GPU-simulated emitters */
-    gpu_dt_accumulator_ = std::min(gpu_dt_accumulator_ + dt, 1.0f);
+    particles_->update(dt); /* CPU pool + GPU shadow pools */
+    /* Accumulate GPU debt only while the system is not paused (paused
+     * ticks never advance GPU particles, matching the shadow). Debt is
+     * replayed in bounded substeps when the GPU pass next runs; beyond
+     * kGpuDtCapSeconds the excess is dropped (documented bound). */
+    if (!particles_->paused())
+        gpu_dt_accumulator_ = std::min(gpu_dt_accumulator_ + dt, kGpuDtCapSeconds);
 }
 
 int MyxRenderer::render_state(BackendState *state, const m3_frame *frame) {
@@ -537,45 +581,82 @@ int MyxRenderer::render_state(BackendState *state, const m3_frame *frame) {
 
     /* GPU particles render inside the backend frame (after opaque and
      * alpha-blended mesh draws). Only on the primary device: a frame that
-     * fell back to the software state renders CPU particles instead. */
+     * fell back to the software state renders CPU particles instead.
+     * Accumulated dt (including fallback periods) is replayed in bounded
+     * substeps of at most kGpuMaxStepSeconds so resumption after fallback
+     * neither loses time silently (up to the documented debt cap) nor
+     * feeds one huge step to the simulation. */
     if (state == primary_ && state->description.particle_ops && particles_ &&
         !gpu_bindings_.empty()) {
         const MyxRendererParticleOps *ops = state->description.particle_ops;
         const m3_mat4 view_proj = m3_mat4_multiply(frame->proj, frame->view);
-        const float dt = gpu_dt_accumulator_;
-        for (auto &entry : gpu_bindings_) {
-            myx::ParticleEmitter *emitter = entry.first;
-            GpuBinding &binding = entry.second;
-            if (!binding.handle || !emitter->gpu_simulated() || emitter->paused())
-                continue;
-            if (std::find(particles_->emitters().begin(), particles_->emitters().end(),
-                          emitter) == particles_->emitters().end())
-                continue;
-            const m3_mat4 pose = emitter->pose();
-            const m3_mat4 model = emitter->desc().space == myx::ParticleSpace::Local
-                                      ? pose
-                                      : m3_mat4_identity();
-            /* Emission budget was already consumed by the CPU shadow update
-             * in update_effects(); forward those spawns plus bursts. */
-            uint32_t spawn = emitter->take_gpu_spawn() + emitter->take_gpu_burst();
-            if (spawn > emitter->desc().capacity) spawn = emitter->desc().capacity;
-            const uint32_t seed = (uint32_t)(emitter->desc().seed ^
-                                             (gpu_frame_counter_ * 2654435761u));
-            ++gpu_frame_counter_;
-            float origin[3] = {pose.m[12], pose.m[13], pose.m[14]};
-            float right[3] = {cam_right_.x, cam_right_.y, cam_right_.z};
-            float up[3] = {cam_up_.x, cam_up_.y, cam_up_.z};
-            int ok = 1;
-            if (ops->update)
-                ok = ops->update(state->instance, state->description.user,
-                                 binding.handle, dt, spawn, seed, origin, pose.m);
-            if (ok && ops->render)
-                ok = ops->render(state->instance, state->description.user,
-                                 binding.handle, view_proj.m, model.m, right, up);
-            if (!ok) failed = true;
-            ++submitted;
-        }
+        float remaining = gpu_dt_accumulator_;
         gpu_dt_accumulator_ = 0.0f;
+        /* Service clear()/reset() TF requests first (covers render-only
+         * callers that skipped update_effects; already drained otherwise). */
+        for (auto &entry : gpu_bindings_) {
+            if (!entry.second.handle) continue;
+            if (!service_gpu_clear_request(entry.first)) failed = true;
+        }
+        bool first_step = true;
+        bool any_updated = false;
+        do {
+            const float step = remaining > 0.0f
+                                   ? std::min(remaining, kGpuMaxStepSeconds)
+                                   : 0.0f;
+            for (auto &entry : gpu_bindings_) {
+                myx::ParticleEmitter *emitter = entry.first;
+                GpuBinding &binding = entry.second;
+                if (!binding.handle || !emitter->gpu_simulated() || emitter->paused())
+                    continue;
+                if (std::find(particles_->emitters().begin(), particles_->emitters().end(),
+                              emitter) == particles_->emitters().end())
+                    continue;
+                const m3_mat4 pose = emitter->pose();
+                /* Emission budget was already consumed by the CPU shadow
+                 * update in update_effects(); forward those spawns plus
+                 * bursts on the first substep only. */
+                uint32_t spawn = 0;
+                if (first_step) {
+                    spawn = emitter->take_gpu_spawn() + emitter->take_gpu_burst();
+                    if (spawn > emitter->desc().capacity)
+                        spawn = emitter->desc().capacity;
+                }
+                const uint32_t seed = (uint32_t)(emitter->desc().seed ^
+                                                 (gpu_frame_counter_ * 2654435761u));
+                ++gpu_frame_counter_;
+                float origin[3] = {pose.m[12], pose.m[13], pose.m[14]};
+                int ok = 1;
+                if (ops->update)
+                    ok = ops->update(state->instance, state->description.user,
+                                     binding.handle, step, spawn, seed, origin, pose.m);
+                if (!ok) failed = true;
+                any_updated = true;
+            }
+            remaining -= step;
+            first_step = false;
+        } while (remaining > 0.0f);
+        if (any_updated && ops->render) {
+            for (auto &entry : gpu_bindings_) {
+                myx::ParticleEmitter *emitter = entry.first;
+                GpuBinding &binding = entry.second;
+                if (!binding.handle || !emitter->gpu_simulated() || emitter->paused())
+                    continue;
+                if (std::find(particles_->emitters().begin(), particles_->emitters().end(),
+                              emitter) == particles_->emitters().end())
+                    continue;
+                const m3_mat4 pose = emitter->pose();
+                const m3_mat4 model = emitter->desc().space == myx::ParticleSpace::Local
+                                          ? pose
+                                          : m3_mat4_identity();
+                float right[3] = {cam_right_.x, cam_right_.y, cam_right_.z};
+                float up[3] = {cam_up_.x, cam_up_.y, cam_up_.z};
+                if (!ops->render(state->instance, state->description.user,
+                                 binding.handle, view_proj.m, model.m, right, up))
+                    failed = true;
+                ++submitted;
+            }
+        }
     }
     ri->end_frame(state->instance, frame);
 

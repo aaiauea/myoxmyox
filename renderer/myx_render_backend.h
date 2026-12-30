@@ -121,6 +121,12 @@ typedef struct MyxRendererParticleOps {
                   const float cam_right[3], const float cam_up[3]);
     int (*set_gravity)(void *backend, void *user, void *handle,
                        const float gravity[3]); /* optional; NULL = creation-time only */
+    /* Discard every live GPU particle and reset spawn state, reusing the
+     * emitter's existing buffers (no recreation). Called by the renderer
+     * after ParticleEmitter::clear()/reset() on a GPU-simulated emitter.
+     * Optional: backends without it get their binding destroyed and
+     * recreated by the renderer instead. */ 
+    int (*clear_emitter)(void *backend, void *user, void *handle);
     uint32_t flags; /* bit 0: transform-feedback simulation */
 } MyxRendererParticleOps;
 

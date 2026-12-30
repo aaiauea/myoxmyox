@@ -812,12 +812,167 @@ static void test_gpu_particle_regressions() {
     m3_scene_destroy(scene);
 }
 
+/* Regression coverage for the second PR #14 review round:
+ * (A) clear()/reset() must discard pending GPU spawns and zero the
+ *     transform-feedback buffers so old particles cannot reappear;
+ * (B) GPU dt debt accumulated during fallback rendering is replayed in
+ *     bounded substeps on resumption (no silent >1s loss, no giant single
+ *     step), and system pause does not feed the accumulator.
+ * The recording driver cannot read TF buffer contents, so (A) is proven at
+ * the contract boundary: spawn count forwarded to update is 0 after clear
+ * and the backend's in-place buffer zeroing ran. Actual buffer contents
+ * still require hardware validation. */
+static void test_gpu_particle_clear_and_resync() {
+    FakeGL fake;
+    MyxGLConfig config = config_for(fake);
+    m3_scene *scene = m3_scene_create();
+    m3_mesh *mesh = triangle_mesh();
+    m3_material *material = m3_material_create(M3_VEC3(1, 0, 0), M3_SHADING_FLAT);
+    m3_node *node = m3_scene_add_node(scene, "triangle");
+    m3_node_set_drawable(node, mesh, material);
+    m3_camera *camera = m3_camera_create(90.0f, 1.0f, 0.1f, 10.0f);
+    m3_camera_look_at(camera, M3_VEC3(0, 0, 0), M3_VEC3(0, 0, -1), M3_VEC3(0, 1, 0));
+    m3_lighting lighting;
+    m3_lighting_init(&lighting);
+    lighting.ambient = M3_VEC3(1, 1, 1);
+    auto make_emitter = [&](MyxRenderer &renderer, float lifetime) {
+        myx::ParticleEmitterDesc pd{};
+        pd.simulation = myx::ParticleSimulationMode::Gpu;
+        pd.capacity = 16;
+        pd.seed = 3;
+        pd.position = M3_VEC3(0.0f, 0.0f, -2.0f);
+        pd.emitting = false;
+        pd.lifetime_min = pd.lifetime_max = lifetime;
+        pd.size_begin_min = pd.size_begin_max = 0.2f;
+        pd.size_end_min = pd.size_end_max = 0.2f;
+        pd.color_begin_min = {1.0f, 0.0f, 0.0f, 1.0f};
+        pd.color_begin_max = {1.0f, 0.0f, 0.0f, 1.0f};
+        pd.color_end_min = {1.0f, 0.0f, 0.0f, 1.0f};
+        pd.color_end_max = {1.0f, 0.0f, 0.0f, 1.0f};
+        return renderer.particles().create_emitter(pd);
+    };
+
+    /* (A) clear/reset lifecycle on a bound GPU emitter. */
+    {
+        MyxRenderer renderer(4, 4);
+        MyxRendererBackend description = m3_gles_renderer_backend(&config);
+        description.present_frame = count_presented_frame;
+        CHECK(renderer.set_backend(description));
+        renderer.set_scene(scene);
+        renderer.set_camera(camera);
+        renderer.set_lighting(&lighting);
+        myx::ParticleEmitter *e = make_emitter(renderer, 5.0f);
+        CHECK(e && e->burst(4) == 4);
+        renderer.update_effects(0.016f);
+        CHECK(renderer.render() >= 0);
+        CHECK(e->gpu_simulated());
+        CHECK(fake.last_uniform1f_for("uSpawnCount") == 4.0f);
+
+        /* Pending burst issued, then clear() before the next GPU pass:
+         * the burst must be discarded and TF buffers zeroed in place. */
+        CHECK(e->burst(3) == 3);
+        e->clear();
+        CHECK(e->alive_count() == 0);
+        const int subdata_before = fake.buffer_subdata_count;
+        renderer.update_effects(0.016f);
+        CHECK(renderer.render() >= 0);
+        CHECK(fake.buffer_subdata_count > subdata_before); /* TF buffers zeroed */
+        CHECK(fake.last_uniform1f_for("uSpawnCount") == 0.0f); /* pending discarded */
+        CHECK(e->alive_count() == 0);
+
+        /* Subsequent emissions work normally after clear. */
+        CHECK(e->burst(2) == 2);
+        renderer.update_effects(0.016f);
+        CHECK(renderer.render() >= 0);
+        CHECK(fake.last_uniform1f_for("uSpawnCount") == 2.0f);
+        CHECK(e->alive_count() == 2);
+
+        /* reset(): same GPU discard semantics, plus deterministic reseed. */
+        const int subdata_before_reset = fake.buffer_subdata_count;
+        e->reset(123);
+        CHECK(e->alive_count() == 0);
+        renderer.update_effects(0.016f);
+        CHECK(renderer.render() >= 0);
+        CHECK(fake.buffer_subdata_count > subdata_before_reset);
+        CHECK(fake.last_uniform1f_for("uSpawnCount") == 0.0f);
+        CHECK(e->burst(1) == 1);
+        renderer.update_effects(0.016f);
+        CHECK(renderer.render() >= 0);
+        CHECK(fake.last_uniform1f_for("uSpawnCount") == 1.0f);
+        renderer.particles().destroy_emitter(e);
+    }
+
+    /* (B) fallback debt: bounded-substep catch-up, pause does not accrue. */
+    {
+        MyxRenderer renderer(32, 32);
+        MyxRendererBackend description = m3_gles_renderer_backend(&config);
+        description.flags &= ~MYX_RENDERER_BACKEND_SKYBOX; /* skybox forces fallback */
+        description.present_frame = count_presented_frame;
+        CHECK(renderer.set_backend(description));
+        renderer.set_scene(scene);
+        renderer.set_camera(camera);
+        renderer.set_lighting(&lighting);
+        myx::ParticleEmitter *e = make_emitter(renderer, 1.5f);
+        CHECK(e && e->burst(2) == 2);
+        renderer.update_effects(0.016f);
+        CHECK(renderer.render() >= 0);
+        CHECK(e->gpu_simulated());
+
+        m3_skybox *sky = m3_skybox_create_solid(M3_VEC3(0.0f, 0.0f, 0.2f));
+        CHECK(sky != nullptr);
+        renderer.set_skybox(sky);
+        const int tf_at_fallback = fake.tf_begin_count;
+        for (int i = 0; i < 3; ++i) {
+            renderer.update_effects(1.0f);
+            CHECK(renderer.render() >= 0);
+        }
+        CHECK(fake.tf_begin_count == tf_at_fallback); /* GPU pass skipped in fallback */
+        /* Shadow advanced the full 3s: both 1.5s particles expired there. */
+        CHECK(e->alive_count() == 0);
+
+        /* Resume: debt (cap 2s + 0.016s tick) replayed in <=0.05s substeps,
+         * i.e. ~41 TF updates in one frame — not one 1.0s mega-step. */
+        renderer.set_skybox(nullptr);
+        m3_skybox_destroy(sky);
+        const int tf_at_resume = fake.tf_begin_count;
+        renderer.update_effects(0.016f);
+        CHECK(renderer.render() >= 0);
+        const int resume_steps = fake.tf_begin_count - tf_at_resume;
+        CHECK(resume_steps >= 40);
+        CHECK(fake.last_uniform1f_for("uDt") <= 0.0501f);
+        CHECK(fake.last_uniform1f_for("uDt") > 0.0f);
+
+        /* System pause must not feed the accumulator: paused ticks produce
+         * at most a zero step, and resumption forwards only fresh spawns. */
+        renderer.particles().set_paused(true);
+        const int tf_at_pause = fake.tf_begin_count;
+        renderer.update_effects(1.0f);
+        renderer.update_effects(1.0f);
+        CHECK(renderer.render() >= 0);
+        CHECK(fake.tf_begin_count - tf_at_pause <= 1);
+        CHECK(fake.last_uniform1f_for("uDt") == 0.0f);
+        renderer.particles().set_paused(false);
+        CHECK(e->burst(1) == 1);
+        renderer.update_effects(0.016f);
+        CHECK(renderer.render() >= 0);
+        CHECK(fake.last_uniform1f_for("uSpawnCount") == 1.0f);
+        CHECK(std::fabs(fake.last_uniform1f_for("uDt") - 0.016f) < 1e-5f);
+        renderer.particles().destroy_emitter(e);
+    }
+
+    m3_camera_destroy(camera);
+    m3_material_destroy(material);
+    m3_mesh_destroy(mesh);
+    m3_scene_destroy(scene);
+}
+
 int main() {
     test_capabilities_and_direct_backend();
     test_renderer_integration_and_fallback();
     test_cubemap_sky_lifetime();
     test_gpu_particles_transform_feedback();
     test_gpu_particle_regressions();
+    test_gpu_particle_clear_and_resync();
     std::puts("GLES backend tests passed");
     return 0;
 }
