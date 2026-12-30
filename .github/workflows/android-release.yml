@@ -2,8 +2,6 @@
 name: Android APK Release
 
 on:
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
       release_tag:
@@ -15,37 +13,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: android-release-${{ github.event.release.tag_name || inputs.release_tag }}
+  group: android-release-${{ inputs.release_tag }}
   cancel-in-progress: false
 
 jobs:
-  check:
-    name: Check existing release assets
-    runs-on: ubuntu-latest
-    outputs:
-      skip: ${{ steps.assets.outputs.skip }}
-    steps:
-      - name: Check whether the release already has assets
-        id: assets
-        env:
-          GH_TOKEN: ${{ github.token }}
-          EVENT_NAME: ${{ github.event_name }}
-          TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
-        run: |
-          set -euo pipefail
-          skip=false
-          if [ "$EVENT_NAME" = "release" ]; then
-            if gh release view "$TAG" --json assets --jq '.assets[].name' 2>/dev/null | grep -qx 'SHA256SUMS'; then
-              skip=true
-            fi
-          fi
-          echo "skip=$skip" >> "$GITHUB_OUTPUT"
-          echo "skip=$skip"
-
   build-and-attach:
     name: Build and attach APK
-    needs: check
-    if: needs.check.outputs.skip != 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -53,11 +26,10 @@ jobs:
       - name: Resolve release tag
         id: release
         env:
-          EVENT_TAG: ${{ github.event.release.tag_name }}
           INPUT_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
-          TAG="${EVENT_TAG:-${INPUT_TAG}}"
+          TAG="$INPUT_TAG"
           if [ -z "$TAG" ]; then
             echo "::error::No release tag was supplied"
             exit 1
