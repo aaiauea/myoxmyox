@@ -64,7 +64,8 @@ emitter.
   step, so effects are never simulated twice in one frame. Pausing the
   system (`particle_system_set_paused`) freezes everything with no
   catch-up debt when resumed.
-- `particle_system_set_gravity` sets the shared gravity vector.
+- `particle_system_set_gravity` sets the shared gravity vector (existing
+  GPU emitters are updated in place, not recreated).
 
 ## Simulation modes and honesty about the GPU path
 
@@ -81,9 +82,18 @@ binding is live for that emitter on the active backend. The software
 backend never reports GPU simulation.
 
 When the active backend is switched (or resources are invalidated), GPU
-bindings are destroyed first, the emitter's CPU pool is cleared, and the
-emitter re-binds or falls back cleanly — no stale handles survive a
-backend switch.
+bindings are destroyed first and the emitter continues on its CPU shadow
+pool (below) — no stale handles survive a backend switch.
+
+While an emitter is GPU-bound, its CPU pool keeps simulating as a shadow
+(same emission budget and bursts; spawn counts are forwarded to the GPU
+pass). The shadow is not bit-identical to the GPU pool (different RNG), so
+it is an approximation, but it means a frame rendered by a fallback
+backend (e.g. a skybox the GPU primary cannot draw) shows live particles
+from the shadow instead of silently dropping the emitter, and switching
+backends never empties a live emitter. Runtime gravity changes are pushed
+to bound GPU emitters via the backend `set_gravity` op, so CPU and GPU
+emitters follow the same gravity configuration.
 
 ### GLES3 transform-feedback path
 
@@ -94,6 +104,12 @@ GLES 3.1 requirement):
 - Two interleaved state buffers ping-pong through a transform-feedback
   update shader written with an in-shader hash RNG seeded per emitter and
   per frame.
+- Transform contract, applied exactly once: world-space emitters spawn
+  through the emitter pose into world coordinates and render with an
+  identity model; local-space emitters simulate in emitter-local
+  coordinates and the render pass applies the emitter pose as the model
+  matrix, so they follow emitter translation/rotation just like the CPU
+  path.
 - Spawning uses a rotating cursor window: each frame `spawn_count` slots
   starting at the cursor are respawned. If a slot in the window is still
   alive GPU-side, that spawn is dropped (the same drop semantics as CPU
@@ -111,6 +127,16 @@ spawn-budget accounting, but their random sequences are not bit-identical
 (the GPU uses its shader hash RNG), and the GPU spawn-window drop described
 above has no exact CPU equivalent. Deterministic replay (`reset(seed)`)
 is guaranteed for the CPU path.
+
+## Counting particles
+
+`particle_emitter_count` is the CPU pool's alive count. For a
+GPU-simulated emitter that pool is the shadow simulation, so the value is
+an estimate of the GPU count (same spawns, different RNG/expiry timing),
+never a silently-zero placeholder while shadow particles are alive.
+`particle_emitter_gpu_count` returns the exact count for CPU emitters and
+`-1` (unavailable) for GPU-simulated emitters, because an exact GPU count
+would need a transform-feedback readback; it never fabricates a zero.
 
 ## CPU rendering
 

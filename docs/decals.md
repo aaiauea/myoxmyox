@@ -44,7 +44,9 @@ GLES3 backends. Per-vertex alpha carries tint × opacity × fade.
   and re-projects when that matrix changes.
 - `width` / `height`: rectangle size in world units.
 - `rotation`: in-plane rotation (radians).
-- `texture` (borrowed; must outlive the decal), `tint_rgba`.
+- `texture` (borrowed; must outlive the decal), `tint_rgba`. The RGB tint
+  is applied exactly once (projected vertex colors; the material diffuse
+  stays white), and `tint_rgba.a` multiplies with `opacity`/fade once.
 - `opacity`: overall opacity; also adjustable after creation with
   `set_opacity` / `decal_set_opacity`.
 - `lifetime` (seconds; `<= 0` = persistent) and `fade_duration`: during
