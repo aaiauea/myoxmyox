@@ -1184,9 +1184,10 @@ static void api_particle_emitter_destroy(myx_particle_emitter e) {
 static int api_particle_emitter_burst(myx_particle_emitter e, int count) {
     if (!e || !e->value || count <= 0) return 0;
     if (e->value->gpu_simulated()) {
-        /* CPU burst queues the GPU spawn (see ParticleEmitter::burst). */
-        (void)e->value->burst((uint32_t)count);
-        return count;
+        /* CPU burst queues the accepted GPU spawn (see
+         * ParticleEmitter::burst); report what was accepted, matching the
+         * CPU return semantics exactly. */
+        return (int)e->value->burst((uint32_t)count);
     }
     return (int)e->value->burst((uint32_t)count);
 }

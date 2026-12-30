@@ -29,7 +29,10 @@ keep working against newer runtimes.
   node; the node's world pose wins and `position`/`rotation` are ignored).
   `set_position` / `set_rotation` move a free emitter at runtime.
 - **Emission**: `emission_rate` (particles/second, fractional budget is
-  carried between frames), `emitting` toggle, and `burst(n)`.
+  carried between frames), `emitting` toggle, and `burst(n)` (returns
+  the accepted count; when the pool is full the excess is dropped — the
+  GPU is forwarded only accepted spawns, so GPU and shadow populations
+  agree).
 - **Lifetime**: per-particle lifetime drawn from
   [`lifetime_min`, `lifetime_max`].
 - **Motion**: initial `velocity` ± `velocity_spread`, spawn offset
@@ -167,5 +170,8 @@ material opacity/blend mode are Mini3 features added for this subsystem
   once the GPU pass runs again, up to a documented 2s debt cap; time
   beyond the cap is dropped explicitly (the CPU shadow always advances
   in full, so fallback rendering itself never lags — only GPU catch-up
-  after very long fallback periods is bounded). System pause does not
-  accrue GPU debt, matching the frozen shadow.
+  after very long fallback periods is bounded). Debt is tracked
+  **per emitter binding**: it accrues only while that emitter's GPU
+  binding exists and neither the system nor the emitter is paused, so a
+  newly created GPU emitter never inherits time from before its
+  creation, and destroying the last GPU emitter leaves no stale debt.

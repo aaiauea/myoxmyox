@@ -966,6 +966,119 @@ static void test_gpu_particle_clear_and_resync() {
     m3_scene_destroy(scene);
 }
 
+/* Round-3 regressions:
+ * (A) per-binding debt: a GPU emitter created after seconds of renderer
+ *     time (with only CPU emitters / fallback in between) must not inherit
+ *     historical dt; destroying the last GPU emitter leaves no debt.
+ * (B) burst accounting at the GPU boundary: only accepted spawns are
+ *     forwarded when the shadow pool is (nearly) full. */
+static void test_gpu_debt_and_burst_regressions() {
+    FakeGL fake;
+    MyxGLConfig config = config_for(fake);
+    m3_scene *scene = m3_scene_create();
+    m3_mesh *mesh = triangle_mesh();
+    m3_material *material = m3_material_create(M3_VEC3(1, 0, 0), M3_SHADING_FLAT);
+    m3_node *node = m3_scene_add_node(scene, "triangle");
+    m3_node_set_drawable(node, mesh, material);
+    m3_camera *camera = m3_camera_create(90.0f, 1.0f, 0.1f, 10.0f);
+    m3_camera_look_at(camera, M3_VEC3(0, 0, 0), M3_VEC3(0, 0, -1), M3_VEC3(0, 1, 0));
+    m3_lighting lighting;
+    m3_lighting_init(&lighting);
+    lighting.ambient = M3_VEC3(1, 1, 1);
+    auto gpu_desc = [](uint32_t capacity) {
+        myx::ParticleEmitterDesc pd{};
+        pd.simulation = myx::ParticleSimulationMode::Gpu;
+        pd.capacity = capacity;
+        pd.seed = 5;
+        pd.position = M3_VEC3(0.0f, 0.0f, -2.0f);
+        pd.emitting = false;
+        pd.lifetime_min = pd.lifetime_max = 100.0f;
+        pd.color_begin_min = {1.0f, 0.0f, 0.0f, 1.0f};
+        pd.color_begin_max = {1.0f, 0.0f, 0.0f, 1.0f};
+        pd.color_end_min = {1.0f, 0.0f, 0.0f, 1.0f};
+        pd.color_end_max = {1.0f, 0.0f, 0.0f, 1.0f};
+        return pd;
+    };
+
+    /* (A) no historical debt inheritance, also across emitter destruction. */
+    {
+        MyxRenderer renderer(4, 4);
+        MyxRendererBackend description = m3_gles_renderer_backend(&config);
+        description.present_frame = count_presented_frame;
+        CHECK(renderer.set_backend(description));
+        renderer.set_scene(scene);
+        renderer.set_camera(camera);
+        renderer.set_lighting(&lighting);
+        /* A CPU emitter keeps the particle system alive while time passes
+         * with no GPU emitters at all. */
+        myx::ParticleEmitterDesc cpu_pd = gpu_desc(4);
+        cpu_pd.simulation = myx::ParticleSimulationMode::Cpu;
+        myx::ParticleEmitter *cpu = renderer.particles().create_emitter(cpu_pd);
+        CHECK(cpu != nullptr);
+        for (int i = 0; i < 3; ++i) {
+            renderer.update_effects(1.0f);
+            CHECK(renderer.render() >= 0);
+        }
+        CHECK(fake.tf_begin_count == 0);
+        myx::ParticleEmitter *e1 = renderer.particles().create_emitter(gpu_desc(16));
+        CHECK(e1 && e1->burst(1) == 1);
+        renderer.update_effects(0.016f);
+        const int tf_before = fake.tf_begin_count;
+        CHECK(renderer.render() >= 0);
+        CHECK(e1->gpu_simulated());
+        /* First GPU update: exactly this tick's dt, one substep. A global
+         * accumulator would replay the preceding 3s (capped 2s, ~41 steps). */
+        CHECK(fake.tf_begin_count - tf_before == 1);
+        CHECK(std::fabs(fake.last_uniform1f_for("uDt") - 0.016f) < 1e-5f);
+
+        /* Destroy the only GPU emitter, advance 2 more seconds (fallback
+         * style time passage), then create a fresh one: still no debt. */
+        renderer.particles().destroy_emitter(e1);
+        for (int i = 0; i < 2; ++i) {
+            renderer.update_effects(1.0f);
+            CHECK(renderer.render() >= 0);
+        }
+        myx::ParticleEmitter *e2 = renderer.particles().create_emitter(gpu_desc(16));
+        CHECK(e2 && e2->burst(1) == 1);
+        renderer.update_effects(0.016f);
+        const int tf_before2 = fake.tf_begin_count;
+        CHECK(renderer.render() >= 0);
+        CHECK(fake.tf_begin_count - tf_before2 == 1);
+        CHECK(std::fabs(fake.last_uniform1f_for("uDt") - 0.016f) < 1e-5f);
+        renderer.particles().destroy_emitter(e2);
+        renderer.particles().destroy_emitter(cpu);
+    }
+
+    /* (B) burst forwarding counts accepted spawns only. */
+    {
+        MyxRenderer renderer(4, 4);
+        MyxRendererBackend description = m3_gles_renderer_backend(&config);
+        description.present_frame = count_presented_frame;
+        CHECK(renderer.set_backend(description));
+        renderer.set_scene(scene);
+        renderer.set_camera(camera);
+        renderer.set_lighting(&lighting);
+        myx::ParticleEmitter *e = renderer.particles().create_emitter(gpu_desc(16));
+        CHECK(e && e->burst(14) == 14);
+        renderer.update_effects(0.016f);
+        CHECK(renderer.render() >= 0);
+        CHECK(fake.last_uniform1f_for("uSpawnCount") == 14.0f);
+        /* Pool has 2 slots left: burst(10) accepts 2; the GPU must be told
+         * 2, not the requested 10 (which would desync GPU vs shadow). */
+        CHECK(e->burst(10) == 2);
+        CHECK(e->alive_count() == 16);
+        renderer.update_effects(0.016f);
+        CHECK(renderer.render() >= 0);
+        CHECK(fake.last_uniform1f_for("uSpawnCount") == 2.0f);
+        renderer.particles().destroy_emitter(e);
+    }
+
+    m3_camera_destroy(camera);
+    m3_material_destroy(material);
+    m3_mesh_destroy(mesh);
+    m3_scene_destroy(scene);
+}
+
 int main() {
     test_capabilities_and_direct_backend();
     test_renderer_integration_and_fallback();
@@ -973,6 +1086,7 @@ int main() {
     test_gpu_particles_transform_feedback();
     test_gpu_particle_regressions();
     test_gpu_particle_clear_and_resync();
+    test_gpu_debt_and_burst_regressions();
     std::puts("GLES backend tests passed");
     return 0;
 }

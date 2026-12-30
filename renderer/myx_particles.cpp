@@ -162,7 +162,11 @@ uint32_t ParticleEmitter::burst(uint32_t n) {
     uint32_t spawned = 0;
     for (uint32_t i = 0; i < n; ++i)
         if (spawn_one(p)) ++spawned;
-    gpu_burst_pending_ += n;
+    /* Forward only ACCEPTED spawns to the GPU: the shadow pool and the GPU
+     * pool must agree on population, so a burst larger than the remaining
+     * capacity queues `spawned`, not the requested `n` (previously the
+     * excess reappeared on the GPU after the shadow had dropped it). */
+    gpu_burst_pending_ += spawned;
     return spawned;
 }
 

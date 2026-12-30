@@ -127,6 +127,12 @@ private:
         const MyxRendererParticleOps *ops = nullptr;
         uint32_t generation = 0;
         float gravity[3] = {0.0f, 0.0f, 0.0f}; /* last gravity sent to the backend */
+        /* Per-emitter simulation debt (seconds owed to the GPU pass).
+         * Accrues only while this binding exists and the emitter/system
+         * are unpaused, so a newly created emitter never inherits time
+         * from before its creation and destroying the last GPU emitter
+         * leaves no stale debt behind. */
+        float debt = 0.0f;
     };
     void teardown_gpu_bindings();
     bool ensure_gpu_binding(myx::ParticleEmitter *emitter);
@@ -160,7 +166,7 @@ private:
     std::unordered_map<myx::ParticleEmitter *, GpuBinding> gpu_bindings_;
     std::unordered_map<const m3_mesh *, uint64_t> effect_mesh_versions_;
     uint32_t backend_generation_ = 0;
-    float gpu_dt_accumulator_ = 0.0f;
+    /* (GPU dt debt is per-binding; see GpuBinding::debt.) */
     m3_vec3 cam_right_ = {1.0f, 0.0f, 0.0f}, cam_up_ = {0.0f, 1.0f, 0.0f};
     uint32_t gpu_frame_counter_ = 1;
 };

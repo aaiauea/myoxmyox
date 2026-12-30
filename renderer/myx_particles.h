@@ -155,9 +155,11 @@ public:
     using MeshCallback = std::function<void(const m3_mesh*)>;
     void set_mesh_callback(MeshCallback cb) { mesh_callback_ = std::move(cb); }
 
-    /* Spawn up to n particles now (subject to capacity). Returns spawned.
-     * Also queues the count for the GPU path (see take_gpu_burst); when the
-     * emitter is CPU-simulated the queue is simply drained and discarded. */
+    /* Spawn up to n particles now (subject to capacity). Returns spawned
+     * (accepted) count. Also queues the ACCEPTED count for the GPU path
+     * (see take_gpu_burst), so GPU and CPU-shadow populations agree even
+     * when the pool is full; when CPU-simulated the queue is drained and
+     * discarded by the renderer. */
     uint32_t burst(uint32_t n);
     /* Emission budget for one update interval: advances the accumulator by
      * rate*dt and returns whole particles due. Used by update() and by the

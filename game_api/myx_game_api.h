@@ -400,7 +400,8 @@ struct myx_game_api {
     myx_particle_emitter (*particle_emitter_create)(myx_world *w,
                                                     const myx_particle_emitter_desc *desc);
     void (*particle_emitter_destroy)(myx_particle_emitter emitter);
-    /* Spawn now. CPU: returns particles spawned. GPU: returns count queued. */
+    /* Spawn now. Returns particles accepted (spawned/queued); when the
+     * pool is full this is less than the requested count, on both paths. */
     int (*particle_emitter_burst)(myx_particle_emitter emitter, int count);
     void (*particle_emitter_pause)(myx_particle_emitter emitter);
     void (*particle_emitter_resume)(myx_particle_emitter emitter);
