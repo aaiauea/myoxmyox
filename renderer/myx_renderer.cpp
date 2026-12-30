@@ -389,8 +389,11 @@ void MyxRenderer::teardown_gpu_bindings() {
         }
         if (alive) {
             entry.first->set_gpu_simulated(false);
-            /* Leave the CPU pool clean for the fallback path. */
-            entry.first->clear();
+            /* The CPU shadow pool becomes authoritative again as-is (no
+             * clear): live particles continue on the CPU path instead of
+             * vanishing at a backend switch. Only GPU spawn queues are
+             * drained so stale counts cannot double-spawn later. */
+            entry.first->clear_gpu_pending();
         }
     }
     gpu_bindings_.clear();
@@ -421,9 +424,14 @@ bool MyxRenderer::ensure_gpu_binding(myx::ParticleEmitter *emitter) {
     b.handle = handle;
     b.ops = ops;
     b.generation = backend_generation_;
+    const m3_vec3 g = particles_->gravity();
+    b.gravity[0] = g.x; b.gravity[1] = g.y; b.gravity[2] = g.z;
     gpu_bindings_[emitter] = b;
     emitter->set_gpu_simulated(true);
-    emitter->clear(); /* CPU pool is not authoritative while GPU-simulated */
+    /* The CPU pool is deliberately NOT cleared: it becomes the shadow
+     * simulation mirroring GPU spawns (same budget/bursts), so fallback
+     * rendering and count estimates stay meaningful. The GPU pool starts
+     * empty; mirror spawns flow through take_gpu_spawn()/take_gpu_burst(). */
     return true;
 }
 
@@ -462,7 +470,26 @@ void MyxRenderer::update_effects(float dt) {
         const bool want_gpu = e->desc().simulation != myx::ParticleSimulationMode::Cpu;
         const bool gpu = want_gpu && ensure_gpu_binding(e);
         e->set_gpu_simulated(gpu);
-        if (!gpu) (void)e->take_gpu_burst(); /* drained: CPU path already spawned */
+        if (gpu) {
+            /* Push runtime gravity changes to already-bound GPU emitters
+             * (their desc copied gravity at creation time). */
+            auto it = gpu_bindings_.find(e);
+            if (it != gpu_bindings_.end() && it->second.handle && it->second.ops &&
+                it->second.ops->set_gravity) {
+                const m3_vec3 g = particles_->gravity();
+                float *sent = it->second.gravity;
+                if (sent[0] != g.x || sent[1] != g.y || sent[2] != g.z) {
+                    const float gv[3] = {g.x, g.y, g.z};
+                    if (it->second.ops->set_gravity(primary_->instance,
+                                                     primary_->description.user,
+                                                     it->second.handle, gv)) {
+                        sent[0] = g.x; sent[1] = g.y; sent[2] = g.z;
+                    }
+                }
+            }
+        } else {
+            e->clear_gpu_pending(); /* CPU/shadow already spawned; drop GPU queues */
+        }
     }
     particles_->update(dt); /* skips GPU-simulated emitters */
     gpu_dt_accumulator_ = std::min(gpu_dt_accumulator_ + dt, 1.0f);
@@ -528,7 +555,9 @@ int MyxRenderer::render_state(BackendState *state, const m3_frame *frame) {
             const m3_mat4 model = emitter->desc().space == myx::ParticleSpace::Local
                                       ? pose
                                       : m3_mat4_identity();
-            uint32_t spawn = emitter->take_emission_budget(dt) + emitter->take_gpu_burst();
+            /* Emission budget was already consumed by the CPU shadow update
+             * in update_effects(); forward those spawns plus bursts. */
+            uint32_t spawn = emitter->take_gpu_spawn() + emitter->take_gpu_burst();
             if (spawn > emitter->desc().capacity) spawn = emitter->desc().capacity;
             const uint32_t seed = (uint32_t)(emitter->desc().seed ^
                                              (gpu_frame_counter_ * 2654435761u));
@@ -606,9 +635,20 @@ int MyxRenderer::render() {
             (void)m3_frame_append(&frame, mesh, d->material(), m3_mat4_identity());
         }
     }
+    /* Decide the rendering state before appending particle draws: when a
+     * fallback state will render this frame the GPU pass cannot run, so
+     * GPU-simulated emitters fall back to their CPU shadow meshes for this
+     * frame instead of silently disappearing. The shadow mirrors spawns
+     * (same budget/bursts) but not the GPU pool's exact RNG state, so
+     * positions are approximate across a fallback switch. */
+    BackendState *state = primary_;
+    if ((primary_->description.flags & MYX_RENDERER_BACKEND_GPU) && skybox_ &&
+        !(primary_->description.flags & MYX_RENDERER_BACKEND_SKYBOX))
+        state = fallback_;
+
     if (particles_) {
         for (myx::ParticleEmitter *e : particles_->emitters()) {
-            if (e->gpu_simulated()) continue; /* drawn by the GPU pass */
+            if (e->gpu_simulated() && state == primary_) continue; /* GPU pass draws it */
             const m3_mesh *mesh = e->render_mesh(cam_right_, cam_up_);
             if (!mesh || !e->material()) continue;
             ensure_effect_geometry_fresh(mesh, e->mesh_version());
@@ -616,10 +656,6 @@ int MyxRenderer::render() {
         }
     }
 
-    BackendState *state = primary_;
-    if ((primary_->description.flags & MYX_RENDERER_BACKEND_GPU) && skybox_ &&
-        !(primary_->description.flags & MYX_RENDERER_BACKEND_SKYBOX))
-        state = fallback_;
     if (!state) {
         m3_frame_free(&frame);
         return -1;

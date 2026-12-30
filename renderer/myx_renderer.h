@@ -126,6 +126,7 @@ private:
         void *handle = nullptr;
         const MyxRendererParticleOps *ops = nullptr;
         uint32_t generation = 0;
+        float gravity[3] = {0.0f, 0.0f, 0.0f}; /* last gravity sent to the backend */
     };
     void teardown_gpu_bindings();
     bool ensure_gpu_binding(myx::ParticleEmitter *emitter);

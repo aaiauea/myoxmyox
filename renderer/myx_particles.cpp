@@ -182,20 +182,28 @@ void ParticleEmitter::reset(uint64_t seed) {
     total_spawned_ = 0;
     dropped_count_ = 0;
     gpu_burst_pending_ = 0;
+    gpu_spawn_pending_ = 0;
 }
 
 void ParticleEmitter::update(float dt, m3_vec3 gravity, m3_mat4 pose) {
     if (!(dt > 0.0f) || !std::isfinite(dt) || paused_) return;
     if (desc_.emitting && desc_.emission_rate > 0.0f) {
         uint64_t want = take_emission_budget(dt);
+        uint64_t spawned = 0;
         while (want > 0) {
             if (!spawn_one(pose)) {
                 /* Pool full: count the rest as dropped without looping. */
                 dropped_count_ += want - 1;
                 break;
             }
+            ++spawned;
             --want;
         }
+        /* While GPU-simulated this CPU step is the shadow simulation: record
+         * how many it spawned so the GPU pass can mirror the same spawns
+         * instead of consuming the emission budget a second time. */
+        if (gpu_simulated_ && spawned > 0)
+            gpu_spawn_pending_ += spawned > 0xffffffffull ? 0xffffffffu : (uint32_t)spawned;
     }
     const m3_vec3 accel = m3_vec3_add(desc_.acceleration,
                                       m3_vec3_scale(gravity, desc_.gravity_scale));
@@ -226,6 +234,17 @@ uint32_t ParticleEmitter::take_emission_budget(float dt) {
     emission_accumulator_ -= whole;
     if (!(whole > 0.0f)) return 0;
     return whole > 4.0e9f ? 0xffffffffu : (uint32_t)whole;
+}
+
+uint32_t ParticleEmitter::take_gpu_spawn() {
+    const uint32_t n = gpu_spawn_pending_;
+    gpu_spawn_pending_ = 0;
+    return n;
+}
+
+void ParticleEmitter::clear_gpu_pending() {
+    gpu_spawn_pending_ = 0;
+    gpu_burst_pending_ = 0;
 }
 
 uint32_t ParticleEmitter::take_gpu_burst() {
@@ -358,7 +377,9 @@ void ParticleSystem::clear_all() {
 void ParticleSystem::update(float dt) {
     if (paused_ || !(dt > 0.0f)) return;
     for (ParticleEmitter* e : emitters_) {
-        if (e->gpu_simulated()) continue; /* renderer drives the GPU update */
+        /* GPU-simulated emitters step their CPU shadow pool too (see
+         * ParticleEmitter::gpu_simulated); the renderer forwards the
+         * shadow's spawns to the GPU pass. */
         e->update(dt, gravity_, e->pose());
     }
 }

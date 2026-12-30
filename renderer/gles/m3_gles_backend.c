@@ -1652,8 +1652,22 @@ static int gles_particle_update(void *ptr, void *user, void *handle, float dt,
     backend->gl.uniform1f(backend->particle_update_uniforms.spawn_count, (MyxGLfloat)spawn_count);
     backend->gl.uniform1f(backend->particle_update_uniforms.frame_seed, (MyxGLfloat)(frame_seed % 100003u));
     backend->gl.uniform1f(backend->particle_update_uniforms.capacity, (MyxGLfloat)e->capacity);
-    backend->gl.uniform3f(backend->particle_update_uniforms.origin, origin[0], origin[1], origin[2]);
-    backend->gl.uniform_matrix4fv(backend->particle_update_uniforms.basis, 1, MYX_GL_FALSE, basis);
+    /* Exactly-once transform contract: world-space emitters spawn through
+     * the pose (origin/basis) and render with identity model. Local-space
+     * emitters store emitter-local coordinates here and the render pass
+     * applies the pose as uModel once; baking the pose here too would
+     * double-transform them. */
+    static const float identity_basis[16] = {
+        1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0, 0, 0, 1
+    };
+    if (d->space == 1) {
+        backend->gl.uniform3f(backend->particle_update_uniforms.origin, 0.0f, 0.0f, 0.0f);
+        backend->gl.uniform_matrix4fv(backend->particle_update_uniforms.basis, 1,
+                                      MYX_GL_FALSE, identity_basis);
+    } else {
+        backend->gl.uniform3f(backend->particle_update_uniforms.origin, origin[0], origin[1], origin[2]);
+        backend->gl.uniform_matrix4fv(backend->particle_update_uniforms.basis, 1, MYX_GL_FALSE, basis);
+    }
     backend->gl.uniform1f(backend->particle_update_uniforms.life_min, d->lifetime_min);
     backend->gl.uniform1f(backend->particle_update_uniforms.life_max, d->lifetime_max);
     backend->gl.uniform3f(backend->particle_update_uniforms.vel_base, d->velocity[0], d->velocity[1], d->velocity[2]);
@@ -1700,8 +1714,28 @@ static int gles_particle_render(void *ptr, void *user, void *handle,
     if (!backend || !e || !view_proj || !model || !cam_right || !cam_up ||
         backend->particle_program_state != 1)
         return 0;
-    gles_texture *texture = e->desc.texture
-        ? gles_find_texture(backend, e->desc.texture, 0) : NULL;
+    gles_texture *texture = NULL;
+    if (e->desc.texture) {
+        /* The emitter texture may never have been uploaded by an ordinary
+         * scene draw; create it through the normal texture-resource
+         * lifecycle (deduplicated by source pointer, synced like scene
+         * textures). Creation failure falls back to untextured rendering
+         * rather than binding a stale/zero handle as textured. */
+        texture = gles_find_texture(backend, e->desc.texture, 0);
+        if (!texture) {
+            void *created = gles_texture_create_resource(backend, e->desc.texture);
+            if (created)
+                texture = gles_find_texture(backend, e->desc.texture,
+                                            (MyxGLuint)(uintptr_t)created);
+        }
+        if (texture)
+            (void)gles_texture_sync_resource(backend, e->desc.texture,
+                                             (void *)(uintptr_t)texture->handle);
+        if (backend->gl.get_error() != MYX_GL_NO_ERROR) {
+            backend->failed = 1;
+            return 0;
+        }
+    }
     backend->gl.use_program(backend->particle_render_program);
     backend->gl.uniform_matrix4fv(backend->particle_render_uniforms.view_proj, 1, MYX_GL_FALSE, view_proj);
     backend->gl.uniform_matrix4fv(backend->particle_render_uniforms.model, 1, MYX_GL_FALSE, model);
@@ -1727,11 +1761,24 @@ static int gles_particle_render(void *ptr, void *user, void *handle,
     return 1;
 }
 
+static int gles_particle_set_gravity(void *ptr, void *user, void *handle,
+                                     const float gravity[3]) {
+    (void)user;
+    m3_gles *backend = (m3_gles *)ptr;
+    gles_particle_emitter *e = (gles_particle_emitter *)handle;
+    if (!backend || !e || !gravity) return 0;
+    e->desc.gravity[0] = gravity[0];
+    e->desc.gravity[1] = gravity[1];
+    e->desc.gravity[2] = gravity[2];
+    return 1;
+}
+
 static const MyxRendererParticleOps gles_particle_ops = {
     .create_emitter = gles_particle_create,
     .destroy_emitter = gles_particle_destroy,
     .update = gles_particle_update,
     .render = gles_particle_render,
+    .set_gravity = gles_particle_set_gravity,
     .flags = 1u, /* transform-feedback simulation */
 };
 

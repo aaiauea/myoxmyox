@@ -141,7 +141,12 @@ public:
 
     /* True only while the renderer is actually running this emitter on the
      * GPU (transform feedback). Set by MyxRenderer; false for the CPU path
-     * and whenever GPU support is unavailable. */
+     * and whenever GPU support is unavailable. While true, update() still
+     * steps the CPU pool as a shadow simulation (same emission budget and
+     * bursts): the shadow's alive count is an *estimate* of the GPU count
+     * (exact GPU counts would need a readback) and lets a fallback backend
+     * render live particles instead of dropping them when the GPU pass
+     * cannot run. The GPU pass consumes shadow spawns via take_gpu_spawn(). */
     bool gpu_simulated() const { return gpu_simulated_; }
     void set_gpu_simulated(bool on) { gpu_simulated_ = on; }
 
@@ -159,6 +164,12 @@ public:
      * renderer's GPU path so both see the same spawn counts. */
     uint32_t take_emission_budget(float dt);
     uint32_t take_gpu_burst(); /* drained burst queue for the GPU path */
+    /* Spawns produced by update() while GPU-simulated, awaiting forwarding
+     * to the GPU pass. take_gpu_spawn() drains and returns the count. */
+    uint32_t take_gpu_spawn();
+    /* Drain both GPU spawn queues without spawning (backend teardown or
+     * switching an emitter back to CPU-only). The CPU pool is untouched. */
+    void clear_gpu_pending();
     /* Kill every particle and return all slots to the free list. */
     void clear();
     /* clear() + reseed the generator + zero the emission accumulator, so the
@@ -201,6 +212,7 @@ private:
     uint64_t total_spawned_ = 0;
     uint64_t dropped_count_ = 0;
     uint32_t gpu_burst_pending_ = 0;
+    uint32_t gpu_spawn_pending_ = 0; /* update()-spawned while GPU-simulated */
     bool paused_ = false;
     bool gpu_simulated_ = false;
     bool dirty_ = true;
@@ -230,9 +242,9 @@ public:
     void set_paused(bool p) { paused_ = p; }
     bool paused() const { return paused_; }
 
-    /* Advance emitters whose CPU simulation is enabled. Emitters currently
-     * flagged gpu_simulated() skip the CPU step (the renderer drives their
-     * GPU update instead). */
+    /* Advance every emitter's CPU simulation. GPU-simulated emitters also
+     * step their CPU shadow pool (see ParticleEmitter::gpu_simulated) so a
+     * fallback backend can render them and spawn counts stay consistent. */
     void update(float dt);
 
     void set_mesh_callback(ParticleEmitter::MeshCallback cb) {

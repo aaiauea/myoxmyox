@@ -52,6 +52,8 @@ struct FakeGL {
     std::map<std::string, MyxGLint> uniform_locations;
     std::map<MyxGLint, float> uniform1f_values;
     std::map<MyxGLint, MyxGLint> uniform1i_values;
+    std::map<MyxGLint, float[3]> uniform3f_values;
+    std::map<MyxGLint, float[16]> uniform_matrix_values;
     int tf_begin_count = 0;
     int tf_end_count = 0;
     int bind_buffer_base_count = 0;
@@ -157,13 +159,28 @@ struct FakeGL {
         auto it = uniform1f_values.find(uniform_location_for(name));
         return it == uniform1f_values.end() ? -999999.0f : it->second;
     }
+    const float *last_uniform3f_for(const char *name) const {
+        auto it = uniform3f_values.find(uniform_location_for(name));
+        return it == uniform3f_values.end() ? nullptr : it->second;
+    }
+    const float *last_uniform_matrix_for(const char *name) const {
+        auto it = uniform_matrix_values.find(uniform_location_for(name));
+        return it == uniform_matrix_values.end() ? nullptr : it->second;
+    }
     static void uniform1i(MyxGLint location, MyxGLint value) {
         active->uniform1i_values[location] = value;
     }
-    static void uniform3f(MyxGLint, MyxGLfloat, MyxGLfloat, MyxGLfloat) {}
+    static void uniform3f(MyxGLint location, MyxGLfloat x, MyxGLfloat y, MyxGLfloat z) {
+        float *dst = active->uniform3f_values[location];
+        dst[0] = x; dst[1] = y; dst[2] = z;
+    }
     static void uniform4f(MyxGLint, MyxGLfloat, MyxGLfloat, MyxGLfloat, MyxGLfloat) {}
     static void uniform3fv(MyxGLint, MyxGLsizei, const MyxGLfloat *) {}
-    static void uniform_matrix4fv(MyxGLint, MyxGLsizei, MyxGLboolean, const MyxGLfloat *) {}
+    static void uniform_matrix4fv(MyxGLint location, MyxGLsizei, MyxGLboolean, const MyxGLfloat *value) {
+        if (!value) return;
+        float *dst = active->uniform_matrix_values[location];
+        for (int i = 0; i < 16; ++i) dst[i] = value[i];
+    }
     static void gen_textures(MyxGLsizei count, MyxGLuint *out) { ids(count, out); }
     static void delete_textures(MyxGLsizei, const MyxGLuint *) { ++active->deleted_textures; }
     static void bind_texture(MyxGLenum, MyxGLuint texture) { active->bound_texture = texture; }
@@ -601,11 +618,206 @@ static void test_gpu_particles_transform_feedback() {
     m3_scene_destroy(scene);
 }
 
+/* Regression coverage for PR #14 review findings 1-4. The recording driver
+ * cannot execute shaders, so transform/gravity checks validate the CPU-side
+ * uniform contract at the backend boundary (what values the backend hands
+ * the update/render programs); shader math itself still needs hardware
+ * validation. */
+static void test_gpu_particle_regressions() {
+    FakeGL fake;
+    MyxGLConfig config = config_for(fake);
+    m3_scene *scene = m3_scene_create();
+    m3_mesh *mesh = triangle_mesh();
+    m3_material *material = m3_material_create(M3_VEC3(1, 0, 0), M3_SHADING_FLAT);
+    m3_node *node = m3_scene_add_node(scene, "triangle");
+    m3_node_set_drawable(node, mesh, material);
+    m3_camera *camera = m3_camera_create(90.0f, 1.0f, 0.1f, 10.0f);
+    m3_camera_look_at(camera, M3_VEC3(0, 0, 0), M3_VEC3(0, 0, -1), M3_VEC3(0, 1, 0));
+    m3_lighting lighting;
+    m3_lighting_init(&lighting);
+    lighting.ambient = M3_VEC3(1, 1, 1);
+
+    const m3_quat yaw90 = M3_QUAT(0.0f, 0.70710678f, 0.0f, 0.70710678f);
+    auto near3 = [](const float *v, float x, float y, float z) {
+        return v && std::fabs(v[0] - x) < 1e-4f && std::fabs(v[1] - y) < 1e-4f &&
+               std::fabs(v[2] - z) < 1e-4f;
+    };
+    auto mat_near = [](const float *a, const float *b) {
+        if (!a || !b) return false;
+        for (int i = 0; i < 16; ++i)
+            if (std::fabs(a[i] - b[i]) > 1e-4f) return false;
+        return true;
+    };
+    auto make_desc = [&](myx::ParticleSpace space) {
+        myx::ParticleEmitterDesc pd{};
+        pd.simulation = myx::ParticleSimulationMode::Gpu;
+        pd.space = space;
+        pd.capacity = 16;
+        pd.seed = 11;
+        pd.position = M3_VEC3(10.0f, 0.0f, -2.0f);
+        pd.rotation = yaw90;
+        pd.emitting = false;
+        pd.lifetime_min = pd.lifetime_max = 5.0f;
+        pd.size_begin_min = pd.size_begin_max = 0.2f;
+        pd.size_end_min = pd.size_end_max = 0.2f;
+        pd.color_begin_min = {1.0f, 0.0f, 0.0f, 1.0f};
+        pd.color_begin_max = {1.0f, 0.0f, 0.0f, 1.0f};
+        pd.color_end_min = {1.0f, 0.0f, 0.0f, 1.0f};
+        pd.color_end_max = {1.0f, 0.0f, 0.0f, 1.0f};
+        pd.acceleration = M3_VEC3(1.0f, 0.0f, 0.0f);
+        pd.gravity_scale = 2.0f;
+        return pd;
+    };
+
+    /* Issue 1 (world): spawn bakes the pose via uOrigin/uBasis; render uses
+     * identity uModel. Issue 4: gravity changes reach bound emitters. */
+    {
+        MyxRenderer renderer(4, 4);
+        MyxRendererBackend description = m3_gles_renderer_backend(&config);
+        description.present_frame = count_presented_frame;
+        CHECK(renderer.set_backend(description));
+        renderer.set_scene(scene);
+        renderer.set_camera(camera);
+        renderer.set_lighting(&lighting);
+        myx::ParticleEmitter *e =
+            renderer.particles().create_emitter(make_desc(myx::ParticleSpace::World));
+        CHECK(e && e->burst(2) == 2);
+        renderer.update_effects(0.016f);
+        CHECK(renderer.render() >= 0);
+        CHECK(e->gpu_simulated());
+        const m3_mat4 pose = e->pose();
+        CHECK(near3(fake.last_uniform3f_for("uOrigin"), 10.0f, 0.0f, -2.0f));
+        CHECK(mat_near(fake.last_uniform_matrix_for("uBasis"), pose.m));
+        CHECK(mat_near(fake.last_uniform_matrix_for("uModel"), m3_mat4_identity().m));
+        /* Creation-time gravity: accel + gravity*scale = (1,-19.62,0). */
+        CHECK(near3(fake.last_uniform3f_for("uAccel"), 1.0f, -19.62f, 0.0f));
+        /* Issue 4: runtime gravity change must reach the bound emitter. */
+        renderer.particles().set_gravity(M3_VEC3(0.0f, -2.0f, 0.0f));
+        renderer.update_effects(0.016f);
+        CHECK(renderer.render() >= 0);
+        CHECK(near3(fake.last_uniform3f_for("uAccel"), 1.0f, -4.0f, 0.0f));
+        renderer.particles().destroy_emitter(e);
+    }
+
+    /* Issue 1 (local): spawn must NOT bake the pose (uOrigin zero, uBasis
+     * identity); the pose is applied exactly once via render uModel. */
+    {
+        MyxRenderer renderer(4, 4);
+        MyxRendererBackend description = m3_gles_renderer_backend(&config);
+        description.present_frame = count_presented_frame;
+        CHECK(renderer.set_backend(description));
+        renderer.set_scene(scene);
+        renderer.set_camera(camera);
+        renderer.set_lighting(&lighting);
+        myx::ParticleEmitter *e =
+            renderer.particles().create_emitter(make_desc(myx::ParticleSpace::Local));
+        CHECK(e && e->burst(2) == 2);
+        renderer.update_effects(0.016f);
+        CHECK(renderer.render() >= 0);
+        CHECK(e->gpu_simulated());
+        const m3_mat4 pose = e->pose();
+        CHECK(near3(fake.last_uniform3f_for("uOrigin"), 0.0f, 0.0f, 0.0f));
+        CHECK(mat_near(fake.last_uniform_matrix_for("uBasis"), m3_mat4_identity().m));
+        CHECK(mat_near(fake.last_uniform_matrix_for("uModel"), pose.m));
+        renderer.particles().destroy_emitter(e);
+    }
+
+    /* Issue 2: a GPU particle texture never used by a scene draw must be
+     * uploaded by the particle render path itself. */
+    {
+        uint8_t texel[4] = {255, 255, 255, 255};
+        m3_texture_desc texture_desc{};
+        texture_desc.pixels = texel;
+        texture_desc.width = texture_desc.height = 1;
+        texture_desc.format = M3_TEXTURE_RGBA8;
+        m3_texture *texture = m3_texture_create(&texture_desc);
+        CHECK(texture != nullptr);
+        const int uploads_before = fake.texture_uploads;
+        {
+            MyxRenderer renderer(4, 4);
+            MyxRendererBackend description = m3_gles_renderer_backend(&config);
+            description.present_frame = count_presented_frame;
+            CHECK(renderer.set_backend(description));
+            renderer.set_scene(scene);
+            renderer.set_camera(camera);
+            renderer.set_lighting(&lighting);
+            myx::ParticleEmitterDesc pd = make_desc(myx::ParticleSpace::World);
+            pd.position = M3_VEC3(0.0f, 0.0f, -2.0f);
+            pd.rotation = M3_QUAT_IDENTITY;
+            pd.texture = texture;
+            myx::ParticleEmitter *e = renderer.particles().create_emitter(pd);
+            CHECK(e && e->burst(2) == 2);
+            renderer.update_effects(0.016f);
+            CHECK(renderer.render() >= 0);
+            CHECK(e->gpu_simulated());
+            CHECK(fake.texture_uploads > uploads_before); /* uploaded on demand */
+            CHECK(fake.bound_texture != 0);
+            /* A second frame reuses the same GPU texture (no duplicate). */
+            const int uploads_after_first = fake.texture_uploads;
+            renderer.update_effects(0.016f);
+            CHECK(renderer.render() >= 0);
+            CHECK(fake.texture_uploads == uploads_after_first);
+            renderer.particles().destroy_emitter(e);
+        }
+        m3_texture_destroy(texture);
+    }
+
+    /* Issue 3: fallback rendering (skybox unsupported by primary) must show
+     * the CPU shadow particles instead of nothing. */
+    {
+        MyxRenderer renderer(32, 32);
+        MyxRendererBackend description = m3_gles_renderer_backend(&config);
+        description.flags &= ~MYX_RENDERER_BACKEND_SKYBOX; /* force fallback w/ skybox */
+        description.present_frame = count_presented_frame;
+        CHECK(renderer.set_backend(description));
+        renderer.set_scene(scene);
+        renderer.set_camera(camera);
+        renderer.set_lighting(&lighting);
+        myx::ParticleEmitterDesc pd = make_desc(myx::ParticleSpace::World);
+        pd.position = M3_VEC3(0.0f, 0.0f, -2.0f);
+        pd.rotation = M3_QUAT_IDENTITY;
+        pd.size_begin_min = pd.size_begin_max = 1.0f;
+        pd.size_end_min = pd.size_end_max = 1.0f;
+        myx::ParticleEmitter *e = renderer.particles().create_emitter(pd);
+        CHECK(e && e->burst(4) == 4);
+        renderer.update_effects(0.016f);
+        CHECK(renderer.render() >= 0);
+        CHECK(e->gpu_simulated());
+        /* Shadow pool mirrors the burst (pre-fix it was cleared at bind). */
+        CHECK(e->alive_count() == 4);
+        const int tf_before_fallback = fake.tf_begin_count;
+        m3_skybox *sky = m3_skybox_create_solid(M3_VEC3(0.0f, 0.0f, 0.2f));
+        CHECK(sky != nullptr);
+        renderer.set_skybox(sky);
+        CHECK(renderer.render() >= 0);
+        CHECK(fake.tf_begin_count == tf_before_fallback); /* GPU pass skipped, as designed */
+        uint8_t pixels[32 * 32 * 4];
+        CHECK(renderer.read_pixels_into(pixels, 32, 32));
+        bool saw_red = false;
+        for (size_t i = 0; i + 2 < sizeof(pixels); i += 4)
+            if (pixels[i] > 150 && pixels[i + 1] < 100) saw_red = true;
+        CHECK(saw_red); /* shadow particles rendered on the fallback backend */
+        renderer.set_skybox(nullptr);
+        m3_skybox_destroy(sky);
+        /* Back on the primary, the GPU pass runs again (binding intact). */
+        renderer.update_effects(0.016f);
+        CHECK(renderer.render() >= 0);
+        CHECK(fake.tf_begin_count > tf_before_fallback);
+        renderer.particles().destroy_emitter(e);
+    }
+
+    m3_camera_destroy(camera);
+    m3_material_destroy(material);
+    m3_mesh_destroy(mesh);
+    m3_scene_destroy(scene);
+}
+
 int main() {
     test_capabilities_and_direct_backend();
     test_renderer_integration_and_fallback();
     test_cubemap_sky_lifetime();
     test_gpu_particles_transform_feedback();
+    test_gpu_particle_regressions();
     std::puts("GLES backend tests passed");
     return 0;
 }

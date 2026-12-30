@@ -94,7 +94,22 @@ typedef struct MyxGpuParticleDesc {
  * `update` advances simulation by dt seconds and spawns up to
  * `spawn_count` particles (emission budget + bursts, computed CPU-side).
  * `render` draws the current state as camera-facing billboards inside the
- * current frame (between begin/end frame). */
+ * current frame (between begin/end frame).
+ *
+ * Transform contract (exactly-once): `update` receives the emitter's world
+ * pose (`origin` + `basis`, column-major like m3_mat4). For world-space
+ * emitters the backend spawns into world coordinates and `render` receives
+ * the identity model. For local-space emitters the backend stores particles
+ * in emitter-local coordinates (it must NOT bake the pose into spawns) and
+ * `render` receives the emitter pose as `model`, which is applied exactly
+ * once at draw time — so local particles follow emitter motion, matching
+ * the CPU path. Acceleration/gravity are applied in the stored space,
+ * again matching the CPU local/world semantics.
+ *
+ * `set_gravity` (optional, may be NULL) is called when the particle
+ * system's gravity changes after binding; backends that bake gravity into
+ * an emitter at creation must implement it so existing GPU emitters follow
+ * runtime gravity changes. */
 typedef struct MyxRendererParticleOps {
     void *(*create_emitter)(void *backend, void *user, const MyxGpuParticleDesc *desc);
     void (*destroy_emitter)(void *backend, void *user, void *handle);
@@ -104,6 +119,8 @@ typedef struct MyxRendererParticleOps {
     int (*render)(void *backend, void *user, void *handle,
                   const float view_proj[16], const float model[16],
                   const float cam_right[3], const float cam_up[3]);
+    int (*set_gravity)(void *backend, void *user, void *handle,
+                       const float gravity[3]); /* optional; NULL = creation-time only */
     uint32_t flags; /* bit 0: transform-feedback simulation */
 } MyxRendererParticleOps;
 
