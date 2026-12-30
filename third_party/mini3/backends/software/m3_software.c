@@ -30,6 +30,7 @@ typedef struct {
     m3_vec3* normals;     /* local space, or NULL if none */
     float* colors;        /* 3 per vertex, or NULL if none */
     float* uvs;
+    float* alphas;        /* 1 per vertex, or NULL if none */
     uint32_t* indices;
 } sw_geometry;
 
@@ -69,7 +70,8 @@ static sw_geometry* sw_geometry_create(const m3_mesh* mesh) {
     g->normals = NULL;
     g->colors = NULL;
     g->uvs = NULL;
-    if (!g->positions || !g->indices) { free(g->positions); free(g->indices); free(g->normals); free(g->colors); free(g); return NULL; }
+    g->alphas = NULL;
+    if (!g->positions || !g->indices) { free(g->positions); free(g->indices); free(g->normals); free(g->colors); free(g->uvs); free(g->alphas); free(g); return NULL; }
     memcpy(g->positions, m3_mesh_positions(mesh), sizeof(m3_vec3) * vc);
     memcpy(g->indices, m3_mesh_indices(mesh), sizeof(uint32_t) * ic);
     const m3_vec3* normals = m3_mesh_normals(mesh);
@@ -93,6 +95,15 @@ static sw_geometry* sw_geometry_create(const m3_mesh* mesh) {
         }
         memcpy(g->uvs, uvs, sizeof(float) * 2 * vc);
     }
+    const float* alphas = m3_mesh_alphas(mesh);
+    if (alphas) {
+        g->alphas = malloc(sizeof(float) * vc);
+        if (!g->alphas) {
+            free(g->positions); free(g->normals); free(g->colors); free(g->uvs);
+            free(g->indices); free(g); return NULL;
+        }
+        memcpy(g->alphas, alphas, sizeof(float) * vc);
+    }
     return g;
 }
 
@@ -102,6 +113,7 @@ static void sw_geometry_destroy(sw_geometry* g) {
     free(g->normals);
     free(g->colors);
     free(g->uvs);
+    free(g->alphas);
     free(g->indices);
     free(g);
 }
@@ -188,12 +200,14 @@ typedef struct {
     float clip[4];
     float color[3];
     float uv[2];
+    float alpha;
 } sw_vertex;
 
 static int sw_vertex_is_finite(const sw_vertex* vertex) {
     for (int i = 0; i < 4; i++) if (!isfinite(vertex->clip[i])) return 0;
     for (int i = 0; i < 3; i++) if (!isfinite(vertex->color[i])) return 0;
     for (int i = 0; i < 2; i++) if (!isfinite(vertex->uv[i])) return 0;
+    if (!isfinite(vertex->alpha)) return 0;
     return 1;
 }
 
@@ -201,6 +215,7 @@ static int sw_same_vertex(const sw_vertex* a, const sw_vertex* b) {
     for (int i = 0; i < 4; i++) if (a->clip[i] != b->clip[i]) return 0;
     for (int i = 0; i < 3; i++) if (a->color[i] != b->color[i]) return 0;
     for (int i = 0; i < 2; i++) if (a->uv[i] != b->uv[i]) return 0;
+    if (a->alpha != b->alpha) return 0;
     return 1;
 }
 
@@ -228,6 +243,7 @@ static int sw_interpolate_vertex(const sw_vertex* a, const sw_vertex* b, double 
     if (!isfinite(screen_t)) return 0;
     for (int i = 0; i < 3; i++)
         out->color[i] = (float)((1.0 - screen_t) * (double)a->color[i] + screen_t * (double)b->color[i]);
+    out->alpha = (float)((1.0 - screen_t) * (double)a->alpha + screen_t * (double)b->alpha);
     for (int i = 0; i < 2; i++)
         out->uv[i] = (float)((1.0 - clip_t) * (double)a->uv[i] + clip_t * (double)b->uv[i]);
     return sw_vertex_is_finite(out);
@@ -336,7 +352,8 @@ static size_t sw_clip_triangle(const sw_vertex triangle[3],
 }
 
 static void sw_rasterize_triangle(m3_software* backend, int width, int height,
-                                  const m3_texture* texture, const sw_vertex triangle[3]) {
+                                  const m3_texture* texture, m3_blend_mode blend_mode,
+                                  float opacity, const sw_vertex triangle[3]) {
     float inv_w[3], ndc_x[3], ndc_y[3], ndc_z[3], sx[3], sy[3];
     for (int i = 0; i < 3; i++) {
         if (!sw_vertex_is_finite(&triangle[i]) || !(triangle[i].clip[3] > 0.0f)) return;
@@ -393,12 +410,13 @@ static void sw_rasterize_triangle(m3_software* backend, int width, int height,
             float cr = (float)(triangle[0].color[0] * lw0 + triangle[1].color[0] * lw1 + triangle[2].color[0] * lw2);
             float cg = (float)(triangle[0].color[1] * lw0 + triangle[1].color[1] * lw1 + triangle[2].color[1] * lw2);
             float cb = (float)(triangle[0].color[2] * lw0 + triangle[1].color[2] * lw1 + triangle[2].color[2] * lw2);
+            float ca = (float)(triangle[0].alpha * lw0 + triangle[1].alpha * lw1 + triangle[2].alpha * lw2) * opacity;
 
             /* NDC z is already divided by clip w. Unlike ordinary varyings,
                projected depth is affine in screen space and must not be
                perspective-corrected a second time. */
             float depth = (float)(lw0 * ndc_z[0] + lw1 * ndc_z[1] + lw2 * ndc_z[2]);
-            if (!isfinite(cr) || !isfinite(cg) || !isfinite(cb) || !isfinite(depth)) continue;
+            if (!isfinite(cr) || !isfinite(cg) || !isfinite(cb) || !isfinite(ca) || !isfinite(depth)) continue;
 
             int pixel_idx = y * width + x;
             if (depth < backend->zbuffer[pixel_idx]) {
@@ -417,12 +435,27 @@ static void sw_rasterize_triangle(m3_software* backend, int width, int height,
                     float rgba[4];
                     m3_texture_sample(texture, u, v, rgba);
                     cr *= rgba[0]; cg *= rgba[1]; cb *= rgba[2];
+                    if (blend_mode == M3_BLEND_ALPHA) ca *= rgba[3];
                 }
-                if (!isfinite(cr) || !isfinite(cg) || !isfinite(cb)) continue;
-                backend->zbuffer[pixel_idx] = depth;
-                backend->buffer[pixel_idx * 3 + 0] = sw_clamp01(cr);
-                backend->buffer[pixel_idx * 3 + 1] = sw_clamp01(cg);
-                backend->buffer[pixel_idx * 3 + 2] = sw_clamp01(cb);
+                if (!isfinite(cr) || !isfinite(cg) || !isfinite(cb) || !isfinite(ca)) continue;
+                cr = sw_clamp01(cr); cg = sw_clamp01(cg); cb = sw_clamp01(cb);
+                if (blend_mode == M3_BLEND_ALPHA) {
+                    /* Transparent draws test depth but never write it, so
+                     * overlapping decals/particles stack in submission order
+                     * instead of occluding each other. Decal depth bias is
+                     * baked into their world geometry. */
+                    float a = ca < 0.0f ? 0.0f : (ca > 1.0f ? 1.0f : ca);
+                    if (a <= 0.0f) continue;
+                    float inv = 1.0f - a;
+                    backend->buffer[pixel_idx * 3 + 0] = sw_clamp01(cr * a + backend->buffer[pixel_idx * 3 + 0] * inv);
+                    backend->buffer[pixel_idx * 3 + 1] = sw_clamp01(cg * a + backend->buffer[pixel_idx * 3 + 1] * inv);
+                    backend->buffer[pixel_idx * 3 + 2] = sw_clamp01(cb * a + backend->buffer[pixel_idx * 3 + 2] * inv);
+                } else {
+                    backend->zbuffer[pixel_idx] = depth;
+                    backend->buffer[pixel_idx * 3 + 0] = cr;
+                    backend->buffer[pixel_idx * 3 + 1] = cg;
+                    backend->buffer[pixel_idx * 3 + 2] = cb;
+                }
             }
         }
     }
@@ -479,6 +512,7 @@ static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_it
         for (int k = 0; k < 3; k++) {
             uint32_t index = indices[k];
             memcpy(triangle[k].clip, clips[index], sizeof(triangle[k].clip));
+            triangle[k].alpha = geometry->alphas ? geometry->alphas[index] : 1.0f;
             if (geometry->uvs) {
                 triangle[k].uv[0] = geometry->uvs[(size_t)index * 2];
                 triangle[k].uv[1] = geometry->uvs[(size_t)index * 2 + 1];
@@ -491,7 +525,20 @@ static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_it
 
         /* Shade original vertices first. The clipping stage then interpolates
            these varyings at each generated near-plane vertex. */
-        if (shader->mode == M3_SHADING_FLAT) {
+        if (shader->mode == M3_SHADING_UNLIT) {
+            for (int k = 0; k < 3; k++) {
+                uint32_t index = indices[k];
+                float vc[3] = {1.0f, 1.0f, 1.0f};
+                if (geometry->colors) {
+                    vc[0] = geometry->colors[(size_t)index * 3];
+                    vc[1] = geometry->colors[(size_t)index * 3 + 1];
+                    vc[2] = geometry->colors[(size_t)index * 3 + 2];
+                }
+                triangle[k].color[0] = diffuse.x * vc[0] + emissive.x;
+                triangle[k].color[1] = diffuse.y * vc[1] + emissive.y;
+                triangle[k].color[2] = diffuse.z * vc[2] + emissive.z;
+            }
+        } else if (shader->mode == M3_SHADING_FLAT) {
             m3_vec3 local_pos[3] = {
                 geometry->positions[indices[0]],
                 geometry->positions[indices[1]],
@@ -563,7 +610,9 @@ static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_it
         /* The clipped convex polygon is triangulated as a fan. */
         for (size_t i = 1; i + 1 < polygon_count; i++) {
             sw_vertex clipped_triangle[3] = {polygon[0], polygon[i], polygon[i + 1]};
-            sw_rasterize_triangle(backend, width, height, texture, clipped_triangle);
+            sw_rasterize_triangle(backend, width, height, texture,
+                                  m3_material_blend_mode(material),
+                                  m3_material_opacity(material), clipped_triangle);
         }
     }
 }
@@ -645,7 +694,7 @@ static void sw_destroy_geometry(void* backend_ptr, void* geometry) {
 
 static void* sw_create_shader(void* backend_ptr, m3_shading_mode mode) {
     (void)backend_ptr;
-    if (mode != M3_SHADING_FLAT && mode != M3_SHADING_GOURAUD) return NULL;
+    if (mode != M3_SHADING_FLAT && mode != M3_SHADING_GOURAUD && mode != M3_SHADING_UNLIT) return NULL;
     sw_shader* shader = malloc(sizeof(sw_shader));
     if (!shader) return NULL;
     shader->mode = mode;

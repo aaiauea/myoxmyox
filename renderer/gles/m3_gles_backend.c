@@ -29,7 +29,7 @@ typedef struct gles_texture gles_texture;
 
 struct gles_geometry {
     MyxGLuint vao;
-    MyxGLuint buffers[5]; /* position, normal, color, uv, index */
+    MyxGLuint buffers[6]; /* position, normal, color, uv, index, alpha */
     MyxGLsizei index_count;
     MyxGLenum index_type;
     int has_uvs;
@@ -60,6 +60,7 @@ typedef struct {
         MyxGLint point_color[GLES_MAX_POINT_LIGHTS];
         MyxGLint point_attenuation[GLES_MAX_POINT_LIGHTS];
         MyxGLint texture, textured;
+        MyxGLint opacity, transparent;
     } uniforms;
 } gles_shader;
 
@@ -81,7 +82,7 @@ struct m3_gles {
 
     gles_geometry *geometries;
     gles_texture *textures;
-    gles_shader shaders[2];
+    gles_shader shaders[3]; /* flat, gouraud, unlit */
 
     MyxGLuint current_program, current_vao, current_texture;
 
@@ -90,6 +91,22 @@ struct m3_gles {
     int overlay_state; /* 0 = not attempted, 1 = ready, -1 = failed */
 
     MyxGLuint sky_program, sky_vao, sky_buffer, sky_faces[6];
+    /* GPU particles (transform feedback); see gles_particle_emitter below. */
+    void *particle_emitters; /* gles_particle_emitter list head */
+    MyxGLuint particle_update_program, particle_render_program;
+    MyxGLuint particle_quad_vao, particle_quad_buffer;
+    int particle_program_state; /* 0 = not attempted, 1 = ready, -1 = failed */
+    struct {
+        MyxGLint dt, accel, damping, spawn_cursor, spawn_count, frame_seed;
+        MyxGLint capacity, origin, basis;
+        MyxGLint life_min, life_max, vel_base, vel_spread, pos_spread;
+        MyxGLint size_b_min, size_b_max, size_e_min, size_e_max;
+        MyxGLint rot_min, rot_max, ang_min, ang_max;
+        MyxGLint color_b_min, color_b_max, color_e_min, color_e_max;
+    } particle_update_uniforms;
+    struct {
+        MyxGLint view_proj, model, cam_right, cam_up, texture, textured;
+    } particle_render_uniforms;
     const m3_texture *sky_face_sources[6];
     m3_texture_filter sky_face_filters[6];
     uint64_t sky_identity;
@@ -103,6 +120,7 @@ static const char gles_vertex_source[] =
     "layout(location=1) in vec3 aNormal;\n"
     "layout(location=2) in vec3 aColor;\n"
     "layout(location=3) in vec2 aUV;\n"
+    "layout(location=4) in float aAlpha;\n"
     "uniform mat4 uModel;\n"
     "uniform mat4 uViewProj;\n"
     "uniform mat4 uNormalMat;\n"
@@ -110,6 +128,7 @@ static const char gles_vertex_source[] =
     "out vec3 vNormal;\n"
     "out vec3 vVertexColor;\n"
     "out vec2 vUV;\n"
+    "out float vAlpha;\n"
     "void main() {\n"
     "  vec4 world = uModel * vec4(aPosition, 1.0);\n"
     "  gl_Position = uViewProj * world;\n"
@@ -118,6 +137,7 @@ static const char gles_vertex_source[] =
     "  vNormal = dot(n, n) > 1e-12 ? normalize(n) : vec3(0.0, 1.0, 0.0);\n"
     "  vVertexColor = aColor;\n"
     "  vUV = aUV;\n"
+    "  vAlpha = aAlpha;\n"
     "}\n";
 
 static const char gles_fragment_body[] =
@@ -126,6 +146,7 @@ static const char gles_fragment_body[] =
     "in vec3 vNormal;\n"
     "in vec3 vVertexColor;\n"
     "in vec2 vUV;\n"
+    "in float vAlpha;\n"
     "uniform vec3 uDiffuse;\n"
     "uniform vec3 uEmissive;\n"
     "uniform vec3 uAmbient;\n"
@@ -138,6 +159,8 @@ static const char gles_fragment_body[] =
     "uniform vec3 uPointAttenuation[8];\n"
     "uniform sampler2D uTexture;\n"
     "uniform int uTextured;\n"
+    "uniform float uOpacity;\n"
+    "uniform int uTransparent;\n"
     "out vec4 outColor;\n"
     "void main() {\n"
     "#if MYX_FLAT_MODE\n"
@@ -145,6 +168,13 @@ static const char gles_fragment_body[] =
     "  vec3 n = dot(rawNormal, rawNormal) > 1e-12 ? normalize(rawNormal) : normalize(vNormal);\n"
     "#else\n"
     "  vec3 n = normalize(vNormal);\n"
+    "#endif\n"
+    "#if MYX_UNLIT_MODE\n"
+    "  vec3 unlitColor = uDiffuse * vVertexColor + uEmissive;\n"
+    "  float alpha = vAlpha * uOpacity;\n"
+    "  if (uTextured != 0) { vec4 texel = texture(uTexture, vUV); unlitColor *= texel.rgb; alpha *= texel.a; }\n"
+    "  outColor = vec4(clamp(unlitColor, 0.0, 1.0), clamp(alpha, 0.0, 1.0));\n"
+    "  return;\n"
     "#endif\n"
     "  vec3 lighting = uAmbient;\n"
     "  for (int i = 0; i < 4; ++i) {\n"
@@ -169,8 +199,9 @@ static const char gles_fragment_body[] =
     "  vertexColor = vVertexColor;\n"
     "#endif\n"
     "  vec3 color = uDiffuse * lighting * vertexColor + uEmissive;\n"
-    "  if (uTextured != 0) color *= texture(uTexture, vUV).rgb;\n"
-    "  outColor = vec4(clamp(color, 0.0, 1.0), 1.0);\n"
+    "  float alpha = vAlpha * uOpacity;\n"
+    "  if (uTextured != 0) { vec4 texel = texture(uTexture, vUV); color *= texel.rgb; alpha *= texel.a; }\n"
+    "  outColor = vec4(clamp(color, 0.0, 1.0), clamp(alpha, 0.0, 1.0));\n"
     "}\n";
 
 static const char gles_overlay_vertex_source[] =
@@ -266,6 +297,8 @@ static const char gles_sky_fragment_source[] =
     "  outColor = vec4(clamp(color, 0.0, 1.0), 1.0);\n"
     "}\n";
 
+static void gles_destroy_all_particle_emitters(m3_gles *backend);
+
 static void gles_log(m3_gles *backend, const char *message) {
     if (backend && backend->log && message) backend->log(backend->log_user, 2, message);
 }
@@ -322,14 +355,24 @@ static int gles_functions_valid(const MyxGLFunctions *f) {
     MYX_REQUIRE_GL(active_texture);
     MYX_REQUIRE_GL(tex_image_2d);
     MYX_REQUIRE_GL(tex_parameteri);
+    MYX_REQUIRE_GL(blend_func);
+    MYX_REQUIRE_GL(uniform1f);
 #undef MYX_REQUIRE_GL
     return 1;
+}
+
+int m3_gles_functions_support_transform_feedback(const MyxGLFunctions *f) {
+    return f && f->gen_transform_feedbacks && f->delete_transform_feedbacks &&
+           f->bind_transform_feedback && f->transform_feedback_varyings &&
+           f->begin_transform_feedback && f->end_transform_feedback &&
+           f->bind_buffer_base && f->vertex_attrib_divisor &&
+           f->draw_arrays_instanced && f->buffer_sub_data;
 }
 
 static void gles_delete_geometry_gl(m3_gles *backend, gles_geometry *geometry) {
     if (!backend || !geometry) return;
     if (geometry->vao) backend->gl.delete_vertex_arrays(1, &geometry->vao);
-    if (geometry->buffers[0]) backend->gl.delete_buffers(5, geometry->buffers);
+    if (geometry->buffers[0]) backend->gl.delete_buffers(6, geometry->buffers);
     free(geometry);
 }
 
@@ -392,7 +435,7 @@ static void gles_renderer_destroy(void *ptr) {
         gles_delete_texture_gl(backend, backend->textures);
         backend->textures = next;
     }
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < 3; ++i) {
         if (backend->shaders[i].program) backend->gl.delete_program(backend->shaders[i].program);
     }
     if (backend->overlay_program) backend->gl.delete_program(backend->overlay_program);
@@ -404,6 +447,11 @@ static void gles_renderer_destroy(void *ptr) {
     if (backend->sky_buffer) backend->gl.delete_buffers(1, &backend->sky_buffer);
     for (int i = 0; i < 6; ++i)
         if (backend->sky_faces[i]) backend->gl.delete_textures(1, &backend->sky_faces[i]);
+    gles_destroy_all_particle_emitters(backend);
+    if (backend->particle_update_program) backend->gl.delete_program(backend->particle_update_program);
+    if (backend->particle_render_program) backend->gl.delete_program(backend->particle_render_program);
+    if (backend->particle_quad_vao) backend->gl.delete_vertex_arrays(1, &backend->particle_quad_vao);
+    if (backend->particle_quad_buffer) backend->gl.delete_buffers(1, &backend->particle_quad_buffer);
     free(backend);
 }
 
@@ -601,9 +649,20 @@ static void *gles_create_geometry(void *ptr, const m3_mesh *mesh) {
     }
     const float *uvs = source_uvs ? source_uvs : generated_uvs;
 
+    const float *source_alphas = m3_mesh_alphas(mesh);
+    float *generated_alphas = NULL;
+    if (!source_alphas) {
+        generated_alphas = (float *)malloc(vertex_count * sizeof(float));
+        if (!generated_alphas) {
+            free(generated_normals); free(generated_colors); free(generated_uvs); free(generated_alphas); return NULL;
+        }
+        for (size_t i = 0; i < vertex_count; ++i) generated_alphas[i] = 1.0f;
+    }
+    const float *alphas = source_alphas ? source_alphas : generated_alphas;
+
     gles_geometry *geometry = (gles_geometry *)calloc(1, sizeof(gles_geometry));
     if (!geometry) {
-        free(generated_normals); free(generated_colors); free(generated_uvs); return NULL;
+        free(generated_normals); free(generated_colors); free(generated_uvs); free(generated_alphas); return NULL;
     }
     geometry->index_count = (MyxGLsizei)index_count;
     geometry->has_uvs = source_uvs != NULL;
@@ -614,7 +673,7 @@ static void *gles_create_geometry(void *ptr, const m3_mesh *mesh) {
     if (use_short) {
         short_indices = (uint16_t *)malloc(index_count * sizeof(uint16_t));
         if (!short_indices) {
-            free(geometry); free(generated_normals); free(generated_colors); free(generated_uvs);
+            free(geometry); free(generated_normals); free(generated_colors); free(generated_uvs); free(generated_alphas);
             return NULL;
         }
         for (size_t i = 0; i < index_count; ++i) short_indices[i] = (uint16_t)indices[i];
@@ -622,10 +681,10 @@ static void *gles_create_geometry(void *ptr, const m3_mesh *mesh) {
     }
 
     backend->gl.gen_vertex_arrays(1, &geometry->vao);
-    backend->gl.gen_buffers(5, geometry->buffers);
+    backend->gl.gen_buffers(6, geometry->buffers);
     if (!geometry->vao || !geometry->buffers[0] || !geometry->buffers[1] ||
-        !geometry->buffers[2] || !geometry->buffers[3] || !geometry->buffers[4]) {
-        free(short_indices); free(generated_normals); free(generated_colors); free(generated_uvs);
+        !geometry->buffers[2] || !geometry->buffers[3] || !geometry->buffers[4] || !geometry->buffers[5]) {
+        free(short_indices); free(generated_normals); free(generated_colors); free(generated_uvs); free(generated_alphas);
         gles_delete_geometry_gl(backend, geometry);
         return NULL;
     }
@@ -634,9 +693,10 @@ static void *gles_create_geometry(void *ptr, const m3_mesh *mesh) {
         gles_upload_attribute(backend, geometry->buffers[0], positions, vertex_count * 3 * sizeof(m3_vec3), 0, 3) &&
         gles_upload_attribute(backend, geometry->buffers[1], normals, vertex_count * 3 * sizeof(m3_vec3), 1, 3) &&
         gles_upload_attribute(backend, geometry->buffers[2], colors, vertex_count * 3 * sizeof(float), 2, 3) &&
-        gles_upload_attribute(backend, geometry->buffers[3], uvs, vertex_count * 2 * sizeof(float), 3, 2);
+        gles_upload_attribute(backend, geometry->buffers[3], uvs, vertex_count * 2 * sizeof(float), 3, 2) &&
+        gles_upload_attribute(backend, geometry->buffers[5], alphas, vertex_count * sizeof(float), 4, 1);
     if (!uploads_ok) {
-        free(short_indices); free(generated_normals); free(generated_colors); free(generated_uvs);
+        free(short_indices); free(generated_normals); free(generated_colors); free(generated_uvs); free(generated_alphas);
         gles_delete_geometry_gl(backend, geometry);
         return NULL;
     }
@@ -652,6 +712,7 @@ static void *gles_create_geometry(void *ptr, const m3_mesh *mesh) {
     free(generated_normals);
     free(generated_colors);
     free(generated_uvs);
+    free(generated_alphas);
     if (backend->gl.get_error() != MYX_GL_NO_ERROR) {
         gles_delete_geometry_gl(backend, geometry);
         return NULL;
@@ -743,6 +804,8 @@ static void gles_shader_uniforms(m3_gles *backend, gles_shader *shader) {
     MYX_GL_UNIFORM(point_count, "uPointCount");
     MYX_GL_UNIFORM(texture, "uTexture");
     MYX_GL_UNIFORM(textured, "uTextured");
+    MYX_GL_UNIFORM(opacity, "uOpacity");
+    MYX_GL_UNIFORM(transparent, "uTransparent");
 #undef MYX_GL_UNIFORM
     for (int i = 0; i < GLES_MAX_DIRECTIONAL_LIGHTS; ++i) {
         char name[64];
@@ -764,8 +827,8 @@ static void gles_shader_uniforms(m3_gles *backend, gles_shader *shader) {
 
 static void *gles_create_shader(void *ptr, m3_shading_mode mode) {
     m3_gles *backend = (m3_gles *)ptr;
-    if (!backend || (mode != M3_SHADING_FLAT && mode != M3_SHADING_GOURAUD)) return NULL;
-    int slot = mode == M3_SHADING_FLAT ? 0 : 1;
+    if (!backend || (mode != M3_SHADING_FLAT && mode != M3_SHADING_GOURAUD && mode != M3_SHADING_UNLIT)) return NULL;
+    int slot = mode == M3_SHADING_FLAT ? 0 : (mode == M3_SHADING_GOURAUD ? 1 : 2);
     gles_shader *shader = &backend->shaders[slot];
     if (shader->references > 0) {
         ++shader->references;
@@ -774,8 +837,8 @@ static void *gles_create_shader(void *ptr, m3_shading_mode mode) {
 
     char fragment[8192];
     int length = snprintf(fragment, sizeof(fragment),
-                          "#version 300 es\n#define MYX_FLAT_MODE %d\n%s",
-                          slot == 0 ? 1 : 0, gles_fragment_body);
+                          "#version 300 es\n#define MYX_FLAT_MODE %d\n#define MYX_UNLIT_MODE %d\n%s",
+                          slot == 0 ? 1 : 0, slot == 2 ? 1 : 0, gles_fragment_body);
     if (length < 0 || (size_t)length >= sizeof(fragment)) return NULL;
     MyxGLuint program = gles_link_program(backend, gles_vertex_source, fragment);
     if (!program) return NULL;
@@ -791,7 +854,7 @@ static void gles_destroy_shader(void *ptr, void *ptr_shader) {
     m3_gles *backend = (m3_gles *)ptr;
     gles_shader *shader = (gles_shader *)ptr_shader;
     if (!backend || !shader) return;
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < 3; ++i) {
         if (shader == &backend->shaders[i] && shader->references > 0) {
             if (--shader->references == 0) {
                 backend->gl.delete_program(shader->program);
@@ -1077,7 +1140,19 @@ static void gles_submit(void *ptr, const m3_frame *frame, const m3_draw_item *dr
     }
     backend->gl.uniform1i(shader->uniforms.texture, 0);
     backend->gl.uniform1i(shader->uniforms.textured, texture ? 1 : 0);
+    backend->gl.uniform1f(shader->uniforms.opacity, m3_material_opacity(draw->material));
+    int transparent = m3_material_blend_mode(draw->material) == M3_BLEND_ALPHA;
+    backend->gl.uniform1i(shader->uniforms.transparent, transparent);
+    if (transparent) {
+        backend->gl.enable(MYX_GL_BLEND);
+        backend->gl.blend_func(MYX_GL_SRC_ALPHA, MYX_GL_ONE_MINUS_SRC_ALPHA);
+        backend->gl.depth_mask(MYX_GL_FALSE);
+    } else {
+        backend->gl.disable(MYX_GL_BLEND);
+        backend->gl.depth_mask(MYX_GL_TRUE);
+    }
     backend->gl.draw_elements(MYX_GL_TRIANGLES, geometry->index_count, geometry->index_type, NULL);
+    if (transparent) backend->gl.depth_mask(MYX_GL_TRUE);
 }
 
 static void gles_end_frame(void *ptr, const m3_frame *frame) {
@@ -1187,6 +1262,555 @@ int m3_gles_present_rgba(m3_gles *backend, const uint8_t *rgba, int width, int h
     return 1;
 }
 
+/* ------------------------------------------------------------------ */
+/* GPU particles: transform-feedback simulation + instanced billboards */
+/* ------------------------------------------------------------------ */
+
+/* One particle record, interleaved (20 floats / 80 bytes):
+ *   pos.xyz(0) vel.xyz(3) age(6) lifetime(7) sizeB(8) sizeE(9)
+ *   rot(10) angVel(11) colorB.rgba(12) colorE.rgba(16)
+ * The update vertex shader runs once per particle (POINTS) and captures the
+ * next state into the ping-pong buffer; the render vertex shader expands
+ * each record into a camera-facing quad via instanced drawing. Spawning
+ * uses a rotating cursor window: dead particles inside the window of
+ * `spawn_count` slots starting at the cursor respawn (hash-randomized from
+ * id+frame seed). Emission counts therefore never exceed the CPU-side
+ * budget, though a slot in the window may already be alive on the GPU side
+ * in which case that spawn is skipped (documented approximation). */
+#define GLES_PARTICLE_STRIDE_FLOATS 20
+#define GLES_PARTICLE_MAX_CAPACITY 65536u
+
+typedef struct gles_particle_emitter {
+    MyxGLuint buffers[2];
+    MyxGLuint update_vaos[2];
+    MyxGLuint render_vaos[2];
+    MyxGLuint tf_object;
+    int cur; /* current (source) buffer index */
+    uint32_t capacity;
+    uint32_t spawn_cursor;
+    MyxGpuParticleDesc desc;
+    struct gles_particle_emitter *next;
+} gles_particle_emitter;
+
+static const char gles_particle_update_vertex[] =
+    "#version 300 es\n"
+    "layout(location=0) in vec3 aPos;\n"
+    "layout(location=1) in vec3 aVel;\n"
+    "layout(location=2) in vec4 aMisc;\n"
+    "layout(location=3) in vec2 aRot;\n"
+    "layout(location=4) in vec4 aColorB;\n"
+    "layout(location=5) in vec4 aColorE;\n"
+    "uniform float uDt;\n"
+    "uniform vec3 uAccel;\n"
+    "uniform float uDamping;\n"
+    "uniform float uSpawnCursor;\n"
+    "uniform float uSpawnCount;\n"
+    "uniform float uFrameSeed;\n"
+    "uniform float uCapacity;\n"
+    "uniform vec3 uOrigin;\n"
+    "uniform mat4 uBasis;\n"
+    "uniform float uLifeMin, uLifeMax;\n"
+    "uniform vec3 uVelBase, uVelSpread, uPosSpread;\n"
+    "uniform float uSizeBMin, uSizeBMax, uSizeEMin, uSizeEMax;\n"
+    "uniform float uRotMin, uRotMax, uAngMin, uAngMax;\n"
+    "uniform vec4 uColorBMin, uColorBMax, uColorEMin, uColorEMax;\n"
+    "out vec3 vPos;\n"
+    "out vec3 vVel;\n"
+    "out vec4 vMisc;\n"
+    "out vec2 vRot;\n"
+    "out vec4 vColorB;\n"
+    "out vec4 vColorE;\n"
+    "float hash(float n) { return fract(sin(n) * 43758.5453123); }\n"
+    "float rnd(float id, float salt) { return hash(id * 12.9898 + salt * 78.233 + uFrameSeed); }\n"
+    "void main() {\n"
+    "  float id = float(gl_VertexID);\n"
+    "  float age = aMisc.x;\n"
+    "  float life = aMisc.y;\n"
+    "  bool dead = life <= 0.0 || age >= life;\n"
+    "  float rel = mod(id - uSpawnCursor, uCapacity);\n"
+    "  if (dead && rel < uSpawnCount) {\n"
+    "    vec3 lp = vec3(mix(-uPosSpread.x, uPosSpread.x, rnd(id, 1.0)),\n"
+    "                 mix(-uPosSpread.y, uPosSpread.y, rnd(id, 2.0)),\n"
+    "                 mix(-uPosSpread.z, uPosSpread.z, rnd(id, 3.0)));\n"
+    "    vec3 lv = uVelBase + vec3(mix(-uVelSpread.x, uVelSpread.x, rnd(id, 4.0)),\n"
+    "                              mix(-uVelSpread.y, uVelSpread.y, rnd(id, 5.0)),\n"
+    "                              mix(-uVelSpread.z, uVelSpread.z, rnd(id, 6.0)));\n"
+    "    vPos = uOrigin + (uBasis * vec4(lp, 0.0)).xyz;\n"
+    "    vVel = (uBasis * vec4(lv, 0.0)).xyz;\n"
+    "    vMisc = vec4(0.0,\n"
+    "      mix(uLifeMin, uLifeMax, rnd(id, 7.0)),\n"
+    "      mix(uSizeBMin, uSizeBMax, rnd(id, 8.0)),\n"
+    "      mix(uSizeEMin, uSizeEMax, rnd(id, 9.0)));\n"
+    "    vRot = vec2(mix(uRotMin, uRotMax, rnd(id, 10.0)),\n"
+    "                mix(uAngMin, uAngMax, rnd(id, 11.0)));\n"
+    "    vColorB = mix(uColorBMin, uColorBMax, vec4(rnd(id,12.0), rnd(id,13.0), rnd(id,14.0), rnd(id,15.0)));\n"
+    "    vColorE = mix(uColorEMin, uColorEMax, vec4(rnd(id,16.0), rnd(id,17.0), rnd(id,18.0), rnd(id,19.0)));\n"
+    "  } else {\n"
+    "    float newAge = age + uDt;\n"
+    "    vec3 vel = aVel + uAccel * uDt;\n"
+    "    vel *= 1.0 / (1.0 + uDamping * uDt);\n"
+    "    vec3 pos = aPos;\n"
+    "    if (!dead) pos += vel * uDt;\n"
+    "    vPos = pos;\n"
+    "    vVel = dead ? vec3(0.0) : vel;\n"
+    "    vMisc = vec4(newAge, life, aMisc.z, aMisc.w);\n"
+    "    vRot = vec2(aRot.x + aRot.y * uDt, aRot.y);\n"
+    "    vColorB = aColorB;\n"
+    "    vColorE = aColorE;\n"
+    "  }\n"
+    "  gl_Position = vec4(0.0, 0.0, -2.0, 1.0);\n"
+    "}\n";
+
+static const char gles_particle_discard_fragment[] =
+    "#version 300 es\n"
+    "precision mediump float;\n"
+    "out vec4 outColor;\n"
+    "void main() { outColor = vec4(0.0); }\n";
+
+static const char gles_particle_render_vertex[] =
+    "#version 300 es\n"
+    "layout(location=0) in vec2 aCorner;\n"
+    "layout(location=1) in vec3 aPos;\n"
+    "layout(location=2) in vec4 aMisc;\n"
+    "layout(location=3) in vec2 aRot;\n"
+    "layout(location=4) in vec4 aColorB;\n"
+    "layout(location=5) in vec4 aColorE;\n"
+    "uniform mat4 uViewProj;\n"
+    "uniform mat4 uModel;\n"
+    "uniform vec3 uCamRight;\n"
+    "uniform vec3 uCamUp;\n"
+    "out vec2 vUV;\n"
+    "out vec4 vColor;\n"
+    "void main() {\n"
+    "  float age = aMisc.x;\n"
+    "  float life = aMisc.y;\n"
+    "  float t = life > 0.0 ? clamp(age / life, 0.0, 1.0) : 1.0;\n"
+    "  float size = mix(aMisc.z, aMisc.w, t) * 0.5;\n"
+    "  float cs = cos(aRot.x);\n"
+    "  float sn = sin(aRot.x);\n"
+    "  vec2 corner = aCorner * size;\n"
+    "  vec2 rotated = vec2(corner.x * cs - corner.y * sn, corner.x * sn + corner.y * cs);\n"
+    "  vec3 center = (uModel * vec4(aPos, 1.0)).xyz;\n"
+    "  vec3 world = center + uCamRight * rotated.x + uCamUp * rotated.y;\n"
+    "  gl_Position = uViewProj * vec4(world, 1.0);\n"
+    "  vUV = aCorner * 0.5 + 0.5;\n"
+    "  float alive = (life > 0.0 && age < life) ? 1.0 : 0.0;\n"
+    "  vColor = mix(aColorB, aColorE, t) * vec4(1.0, 1.0, 1.0, alive);\n"
+    "}\n";
+
+static const char gles_particle_render_fragment[] =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "in vec2 vUV;\n"
+    "in vec4 vColor;\n"
+    "uniform sampler2D uTexture;\n"
+    "uniform int uTextured;\n"
+    "out vec4 outColor;\n"
+    "void main() {\n"
+    "  vec4 color = vColor;\n"
+    "  if (uTextured != 0) color *= texture(uTexture, vUV);\n"
+    "  outColor = vec4(clamp(color.rgb, 0.0, 1.0), clamp(color.a, 0.0, 1.0));\n"
+    "}\n";
+
+static void gles_delete_particle_emitter_gl(m3_gles *backend, gles_particle_emitter *e) {
+    if (!backend || !e) return;
+    if (e->update_vaos[0]) backend->gl.delete_vertex_arrays(2, e->update_vaos);
+    if (e->render_vaos[0]) backend->gl.delete_vertex_arrays(2, e->render_vaos);
+    if (e->buffers[0]) backend->gl.delete_buffers(2, e->buffers);
+    if (e->tf_object) backend->gl.delete_transform_feedbacks(1, &e->tf_object);
+    free(e);
+}
+
+static void gles_destroy_all_particle_emitters(m3_gles *backend) {
+    if (!backend) return;
+    gles_particle_emitter *e = (gles_particle_emitter *)backend->particle_emitters;
+    while (e) {
+        gles_particle_emitter *next = e->next;
+        gles_delete_particle_emitter_gl(backend, e);
+        e = next;
+    }
+    backend->particle_emitters = NULL;
+}
+
+static MyxGLuint gles_link_program_tf(m3_gles *backend, const char *vertex_source,
+                                      const char *fragment_source,
+                                      const char *const *varyings, MyxGLsizei varying_count) {
+    MyxGLuint vertex = gles_compile_shader(backend, MYX_GL_VERTEX_SHADER, vertex_source);
+    if (!vertex) return 0;
+    MyxGLuint fragment = gles_compile_shader(backend, MYX_GL_FRAGMENT_SHADER, fragment_source);
+    if (!fragment) { backend->gl.delete_shader(vertex); return 0; }
+    MyxGLuint program = backend->gl.create_program();
+    if (!program) {
+        backend->gl.delete_shader(vertex); backend->gl.delete_shader(fragment); return 0;
+    }
+    backend->gl.attach_shader(program, vertex);
+    backend->gl.attach_shader(program, fragment);
+    if (varyings && varying_count > 0)
+        backend->gl.transform_feedback_varyings(program, varying_count, varyings,
+                                                MYX_GL_INTERLEAVED_ATTRIBS);
+    backend->gl.link_program(program);
+    backend->gl.delete_shader(vertex);
+    backend->gl.delete_shader(fragment);
+    MyxGLint status = 0;
+    backend->gl.get_program_iv(program, MYX_GL_LINK_STATUS, &status);
+    if (status != MYX_GL_TRUE) {
+        char message[1024];
+        MyxGLsizei length = 0;
+        backend->gl.get_program_info_log(program, (MyxGLsizei)sizeof(message), &length, message);
+        message[sizeof(message) - 1] = 0;
+        gles_log(backend, message);
+        backend->gl.delete_program(program);
+        return 0;
+    }
+    return program;
+}
+
+static int gles_ensure_particle_programs(m3_gles *backend) {
+    if (!backend || !m3_gles_functions_support_transform_feedback(&backend->gl)) return 0;
+    if (backend->particle_program_state == 1) return 1;
+    if (backend->particle_program_state == -1) return 0;
+    backend->particle_program_state = -1;
+    static const char *const varyings[] = {"vPos", "vVel", "vMisc", "vRot", "vColorB", "vColorE"};
+    backend->particle_update_program = gles_link_program_tf(
+        backend, gles_particle_update_vertex, gles_particle_discard_fragment,
+        varyings, 6);
+    if (!backend->particle_update_program) return 0;
+    backend->particle_render_program = gles_link_program(
+        backend, gles_particle_render_vertex, gles_particle_render_fragment);
+    if (!backend->particle_render_program) return 0;
+    backend->gl.gen_vertex_arrays(1, &backend->particle_quad_vao);
+    backend->gl.gen_buffers(1, &backend->particle_quad_buffer);
+    if (!backend->particle_quad_vao || !backend->particle_quad_buffer) return 0;
+    static const float corners[12] = {
+        -1.0f, -1.0f, 1.0f, -1.0f, 1.0f, 1.0f,
+        -1.0f, -1.0f, 1.0f, 1.0f, -1.0f, 1.0f
+    };
+    backend->gl.bind_vertex_array(backend->particle_quad_vao);
+    backend->gl.bind_buffer(MYX_GL_ARRAY_BUFFER, backend->particle_quad_buffer);
+    backend->gl.buffer_data(MYX_GL_ARRAY_BUFFER, sizeof(corners), corners, MYX_GL_STATIC_DRAW);
+    backend->gl.enable_vertex_attrib_array(0);
+    backend->gl.vertex_attrib_pointer(0, 2, MYX_GL_FLOAT, MYX_GL_FALSE, 0, NULL);
+    backend->gl.bind_vertex_array(0);
+    backend->gl.bind_buffer(MYX_GL_ARRAY_BUFFER, 0);
+    if (backend->gl.get_error() != MYX_GL_NO_ERROR) return 0;
+
+    MyxGLuint up = backend->particle_update_program;
+    backend->particle_update_uniforms.dt = backend->gl.get_uniform_location(up, "uDt");
+    backend->particle_update_uniforms.accel = backend->gl.get_uniform_location(up, "uAccel");
+    backend->particle_update_uniforms.damping = backend->gl.get_uniform_location(up, "uDamping");
+    backend->particle_update_uniforms.spawn_cursor = backend->gl.get_uniform_location(up, "uSpawnCursor");
+    backend->particle_update_uniforms.spawn_count = backend->gl.get_uniform_location(up, "uSpawnCount");
+    backend->particle_update_uniforms.frame_seed = backend->gl.get_uniform_location(up, "uFrameSeed");
+    backend->particle_update_uniforms.capacity = backend->gl.get_uniform_location(up, "uCapacity");
+    backend->particle_update_uniforms.origin = backend->gl.get_uniform_location(up, "uOrigin");
+    backend->particle_update_uniforms.basis = backend->gl.get_uniform_location(up, "uBasis");
+    backend->particle_update_uniforms.life_min = backend->gl.get_uniform_location(up, "uLifeMin");
+    backend->particle_update_uniforms.life_max = backend->gl.get_uniform_location(up, "uLifeMax");
+    backend->particle_update_uniforms.vel_base = backend->gl.get_uniform_location(up, "uVelBase");
+    backend->particle_update_uniforms.vel_spread = backend->gl.get_uniform_location(up, "uVelSpread");
+    backend->particle_update_uniforms.pos_spread = backend->gl.get_uniform_location(up, "uPosSpread");
+    backend->particle_update_uniforms.size_b_min = backend->gl.get_uniform_location(up, "uSizeBMin");
+    backend->particle_update_uniforms.size_b_max = backend->gl.get_uniform_location(up, "uSizeBMax");
+    backend->particle_update_uniforms.size_e_min = backend->gl.get_uniform_location(up, "uSizeEMin");
+    backend->particle_update_uniforms.size_e_max = backend->gl.get_uniform_location(up, "uSizeEMax");
+    backend->particle_update_uniforms.rot_min = backend->gl.get_uniform_location(up, "uRotMin");
+    backend->particle_update_uniforms.rot_max = backend->gl.get_uniform_location(up, "uRotMax");
+    backend->particle_update_uniforms.ang_min = backend->gl.get_uniform_location(up, "uAngMin");
+    backend->particle_update_uniforms.ang_max = backend->gl.get_uniform_location(up, "uAngMax");
+    backend->particle_update_uniforms.color_b_min = backend->gl.get_uniform_location(up, "uColorBMin");
+    backend->particle_update_uniforms.color_b_max = backend->gl.get_uniform_location(up, "uColorBMax");
+    backend->particle_update_uniforms.color_e_min = backend->gl.get_uniform_location(up, "uColorEMin");
+    backend->particle_update_uniforms.color_e_max = backend->gl.get_uniform_location(up, "uColorEMax");
+    MyxGLuint rp = backend->particle_render_program;
+    backend->particle_render_uniforms.view_proj = backend->gl.get_uniform_location(rp, "uViewProj");
+    backend->particle_render_uniforms.model = backend->gl.get_uniform_location(rp, "uModel");
+    backend->particle_render_uniforms.cam_right = backend->gl.get_uniform_location(rp, "uCamRight");
+    backend->particle_render_uniforms.cam_up = backend->gl.get_uniform_location(rp, "uCamUp");
+    backend->particle_render_uniforms.texture = backend->gl.get_uniform_location(rp, "uTexture");
+    backend->particle_render_uniforms.textured = backend->gl.get_uniform_location(rp, "uTextured");
+    backend->particle_program_state = 1;
+    backend->current_program = GLES_NONE;
+    backend->current_vao = GLES_NONE;
+    backend->current_texture = GLES_NONE;
+    return 1;
+}
+
+static void *gles_particle_create(void *ptr, void *user, const MyxGpuParticleDesc *desc) {
+    (void)user;
+    m3_gles *backend = (m3_gles *)ptr;
+    if (!backend || !desc || !desc->capacity || desc->capacity > GLES_PARTICLE_MAX_CAPACITY ||
+        !(desc->lifetime_max > 0.0f) || !gles_ensure_particle_programs(backend))
+        return NULL;
+    /* Local-space emitters simulate in emitter space; world-space emitters
+     * spawn through the pose basis passed per update. Both share the shader. */
+    gles_particle_emitter *e = (gles_particle_emitter *)calloc(1, sizeof(*e));
+    if (!e) return NULL;
+    e->desc = *desc;
+    e->capacity = desc->capacity;
+    e->cur = 0;
+    const size_t bytes = (size_t)e->capacity * GLES_PARTICLE_STRIDE_FLOATS * sizeof(float);
+    float *initial = (float *)calloc((size_t)e->capacity, GLES_PARTICLE_STRIDE_FLOATS * sizeof(float));
+    if (!initial) { free(e); return NULL; }
+    backend->gl.gen_buffers(2, e->buffers);
+    backend->gl.gen_vertex_arrays(2, e->update_vaos);
+    backend->gl.gen_vertex_arrays(2, e->render_vaos);
+    backend->gl.gen_transform_feedbacks(1, &e->tf_object);
+    if (!e->buffers[0] || !e->buffers[1] || !e->update_vaos[0] || !e->render_vaos[0] || !e->tf_object) {
+        free(initial);
+        gles_delete_particle_emitter_gl(backend, e);
+        return NULL;
+    }
+    for (int i = 0; i < 2; ++i) {
+        backend->gl.bind_buffer(MYX_GL_ARRAY_BUFFER, e->buffers[i]);
+        backend->gl.buffer_data(MYX_GL_ARRAY_BUFFER, (MyxGLsizeiptr)bytes, initial, MYX_GL_DYNAMIC_DRAW);
+    }
+    free(initial);
+    static const struct { MyxGLuint loc; MyxGLint size; size_t offset; } attribs[5] = {
+        {1, 3, 0}, {2, 4, 6 * sizeof(float)}, {3, 2, 10 * sizeof(float)},
+        {4, 4, 12 * sizeof(float)}, {5, 4, 16 * sizeof(float)}
+    };
+    for (int i = 0; i < 2; ++i) {
+        /* update VAO: per-particle attribs from this buffer (velocity at 1). */
+        backend->gl.bind_vertex_array(e->update_vaos[i]);
+        backend->gl.bind_buffer(MYX_GL_ARRAY_BUFFER, e->buffers[i]);
+        backend->gl.enable_vertex_attrib_array(0);
+        backend->gl.vertex_attrib_pointer(0, 3, MYX_GL_FLOAT, MYX_GL_FALSE,
+                                          (MyxGLsizei)(GLES_PARTICLE_STRIDE_FLOATS * sizeof(float)), NULL);
+        backend->gl.enable_vertex_attrib_array(1);
+        backend->gl.vertex_attrib_pointer(1, 3, MYX_GL_FLOAT, MYX_GL_FALSE,
+                                          (MyxGLsizei)(GLES_PARTICLE_STRIDE_FLOATS * sizeof(float)),
+                                          (const void *)(3 * sizeof(float)));
+        for (int a = 1; a < 5; ++a) {
+            backend->gl.enable_vertex_attrib_array(attribs[a].loc);
+            backend->gl.vertex_attrib_pointer(attribs[a].loc, attribs[a].size, MYX_GL_FLOAT,
+                                              MYX_GL_FALSE,
+                                              (MyxGLsizei)(GLES_PARTICLE_STRIDE_FLOATS * sizeof(float)),
+                                              (const void *)attribs[a].offset);
+        }
+        /* render VAO: quad corner (shared) + instanced state attribs. */
+        backend->gl.bind_vertex_array(e->render_vaos[i]);
+        backend->gl.bind_buffer(MYX_GL_ARRAY_BUFFER, backend->particle_quad_buffer);
+        backend->gl.enable_vertex_attrib_array(0);
+        backend->gl.vertex_attrib_pointer(0, 2, MYX_GL_FLOAT, MYX_GL_FALSE, 0, NULL);
+        backend->gl.bind_buffer(MYX_GL_ARRAY_BUFFER, e->buffers[i]);
+        for (int a = 0; a < 5; ++a) {
+            backend->gl.enable_vertex_attrib_array(attribs[a].loc);
+            backend->gl.vertex_attrib_pointer(attribs[a].loc, attribs[a].size, MYX_GL_FLOAT,
+                                              MYX_GL_FALSE,
+                                              (MyxGLsizei)(GLES_PARTICLE_STRIDE_FLOATS * sizeof(float)),
+                                              (const void *)attribs[a].offset);
+            backend->gl.vertex_attrib_divisor(attribs[a].loc, 1);
+        }
+    }
+    backend->gl.bind_vertex_array(0);
+    backend->gl.bind_buffer(MYX_GL_ARRAY_BUFFER, 0);
+    if (backend->gl.get_error() != MYX_GL_NO_ERROR) {
+        gles_delete_particle_emitter_gl(backend, e);
+        return NULL;
+    }
+    e->next = (gles_particle_emitter *)backend->particle_emitters;
+    backend->particle_emitters = e;
+    backend->current_vao = GLES_NONE;
+    return e;
+}
+
+static void gles_particle_destroy(void *ptr, void *user, void *handle) {
+    (void)user;
+    m3_gles *backend = (m3_gles *)ptr;
+    gles_particle_emitter *e = (gles_particle_emitter *)handle;
+    if (!backend || !e) return;
+    gles_particle_emitter **link = (gles_particle_emitter **)&backend->particle_emitters;
+    while (*link) {
+        if (*link == e) { *link = e->next; break; }
+        link = &(*link)->next;
+    }
+    gles_delete_particle_emitter_gl(backend, e);
+    backend->current_vao = GLES_NONE;
+}
+
+static int gles_particle_update(void *ptr, void *user, void *handle, float dt,
+                                uint32_t spawn_count, uint32_t frame_seed,
+                                const float origin[3], const float basis[16]) {
+    (void)user;
+    m3_gles *backend = (m3_gles *)ptr;
+    gles_particle_emitter *e = (gles_particle_emitter *)handle;
+    if (!backend || !e || !origin || !basis || !(dt >= 0.0f) ||
+        backend->particle_program_state != 1)
+        return 0;
+    const MyxGpuParticleDesc *d = &e->desc;
+    float accel[3] = {
+        d->acceleration[0] + d->gravity[0] * d->gravity_scale,
+        d->acceleration[1] + d->gravity[1] * d->gravity_scale,
+        d->acceleration[2] + d->gravity[2] * d->gravity_scale
+    };
+    if (spawn_count > e->capacity) spawn_count = e->capacity;
+    backend->gl.use_program(backend->particle_update_program);
+    backend->gl.uniform1f(backend->particle_update_uniforms.dt, dt);
+    backend->gl.uniform3f(backend->particle_update_uniforms.accel, accel[0], accel[1], accel[2]);
+    backend->gl.uniform1f(backend->particle_update_uniforms.damping, d->damping);
+    backend->gl.uniform1f(backend->particle_update_uniforms.spawn_cursor, (MyxGLfloat)e->spawn_cursor);
+    backend->gl.uniform1f(backend->particle_update_uniforms.spawn_count, (MyxGLfloat)spawn_count);
+    backend->gl.uniform1f(backend->particle_update_uniforms.frame_seed, (MyxGLfloat)(frame_seed % 100003u));
+    backend->gl.uniform1f(backend->particle_update_uniforms.capacity, (MyxGLfloat)e->capacity);
+    /* Exactly-once transform contract: world-space emitters spawn through
+     * the pose (origin/basis) and render with identity model. Local-space
+     * emitters store emitter-local coordinates here and the render pass
+     * applies the pose as uModel once; baking the pose here too would
+     * double-transform them. */
+    static const float identity_basis[16] = {
+        1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0, 0, 0, 1
+    };
+    if (d->space == 1) {
+        backend->gl.uniform3f(backend->particle_update_uniforms.origin, 0.0f, 0.0f, 0.0f);
+        backend->gl.uniform_matrix4fv(backend->particle_update_uniforms.basis, 1,
+                                      MYX_GL_FALSE, identity_basis);
+    } else {
+        backend->gl.uniform3f(backend->particle_update_uniforms.origin, origin[0], origin[1], origin[2]);
+        backend->gl.uniform_matrix4fv(backend->particle_update_uniforms.basis, 1, MYX_GL_FALSE, basis);
+    }
+    backend->gl.uniform1f(backend->particle_update_uniforms.life_min, d->lifetime_min);
+    backend->gl.uniform1f(backend->particle_update_uniforms.life_max, d->lifetime_max);
+    backend->gl.uniform3f(backend->particle_update_uniforms.vel_base, d->velocity[0], d->velocity[1], d->velocity[2]);
+    backend->gl.uniform3f(backend->particle_update_uniforms.vel_spread, d->velocity_spread[0], d->velocity_spread[1], d->velocity_spread[2]);
+    backend->gl.uniform3f(backend->particle_update_uniforms.pos_spread, d->position_spread[0], d->position_spread[1], d->position_spread[2]);
+    backend->gl.uniform1f(backend->particle_update_uniforms.size_b_min, d->size_begin_min);
+    backend->gl.uniform1f(backend->particle_update_uniforms.size_b_max, d->size_begin_max);
+    backend->gl.uniform1f(backend->particle_update_uniforms.size_e_min, d->size_end_min);
+    backend->gl.uniform1f(backend->particle_update_uniforms.size_e_max, d->size_end_max);
+    backend->gl.uniform1f(backend->particle_update_uniforms.rot_min, d->rotation_min);
+    backend->gl.uniform1f(backend->particle_update_uniforms.rot_max, d->rotation_max);
+    backend->gl.uniform1f(backend->particle_update_uniforms.ang_min, d->angular_velocity_min);
+    backend->gl.uniform1f(backend->particle_update_uniforms.ang_max, d->angular_velocity_max);
+    backend->gl.uniform4f(backend->particle_update_uniforms.color_b_min, d->color_begin_min[0], d->color_begin_min[1], d->color_begin_min[2], d->color_begin_min[3]);
+    backend->gl.uniform4f(backend->particle_update_uniforms.color_b_max, d->color_begin_max[0], d->color_begin_max[1], d->color_begin_max[2], d->color_begin_max[3]);
+    backend->gl.uniform4f(backend->particle_update_uniforms.color_e_min, d->color_end_min[0], d->color_end_min[1], d->color_end_min[2], d->color_end_min[3]);
+    backend->gl.uniform4f(backend->particle_update_uniforms.color_e_max, d->color_end_max[0], d->color_end_max[1], d->color_end_max[2], d->color_end_max[3]);
+
+    int src = e->cur, dst = 1 - e->cur;
+    backend->gl.bind_transform_feedback(MYX_GL_TRANSFORM_FEEDBACK, e->tf_object);
+    backend->gl.bind_buffer_base(MYX_GL_TRANSFORM_FEEDBACK_BUFFER, 0, e->buffers[dst]);
+    backend->gl.bind_vertex_array(e->update_vaos[src]);
+    backend->gl.begin_transform_feedback(MYX_GL_POINTS);
+    backend->gl.draw_arrays(MYX_GL_POINTS, 0, (MyxGLsizei)e->capacity);
+    backend->gl.end_transform_feedback();
+    backend->gl.bind_buffer_base(MYX_GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0);
+    backend->gl.bind_transform_feedback(MYX_GL_TRANSFORM_FEEDBACK, 0);
+    backend->gl.bind_vertex_array(0);
+    if (spawn_count && e->capacity)
+        e->spawn_cursor = (e->spawn_cursor + spawn_count) % e->capacity;
+    e->cur = dst;
+    backend->current_program = GLES_NONE;
+    backend->current_vao = GLES_NONE;
+    if (backend->gl.get_error() != MYX_GL_NO_ERROR) { backend->failed = 1; return 0; }
+    return 1;
+}
+
+static int gles_particle_render(void *ptr, void *user, void *handle,
+                                const float view_proj[16], const float model[16],
+                                const float cam_right[3], const float cam_up[3]) {
+    (void)user;
+    m3_gles *backend = (m3_gles *)ptr;
+    gles_particle_emitter *e = (gles_particle_emitter *)handle;
+    if (!backend || !e || !view_proj || !model || !cam_right || !cam_up ||
+        backend->particle_program_state != 1)
+        return 0;
+    gles_texture *texture = NULL;
+    if (e->desc.texture) {
+        /* The emitter texture may never have been uploaded by an ordinary
+         * scene draw; create it through the normal texture-resource
+         * lifecycle (deduplicated by source pointer, synced like scene
+         * textures). Creation failure falls back to untextured rendering
+         * rather than binding a stale/zero handle as textured. */
+        texture = gles_find_texture(backend, e->desc.texture, 0);
+        if (!texture) {
+            void *created = gles_texture_create_resource(backend, e->desc.texture);
+            if (created)
+                texture = gles_find_texture(backend, e->desc.texture,
+                                            (MyxGLuint)(uintptr_t)created);
+        }
+        if (texture)
+            (void)gles_texture_sync_resource(backend, e->desc.texture,
+                                             (void *)(uintptr_t)texture->handle);
+        if (backend->gl.get_error() != MYX_GL_NO_ERROR) {
+            backend->failed = 1;
+            return 0;
+        }
+    }
+    backend->gl.use_program(backend->particle_render_program);
+    backend->gl.uniform_matrix4fv(backend->particle_render_uniforms.view_proj, 1, MYX_GL_FALSE, view_proj);
+    backend->gl.uniform_matrix4fv(backend->particle_render_uniforms.model, 1, MYX_GL_FALSE, model);
+    backend->gl.uniform3f(backend->particle_render_uniforms.cam_right, cam_right[0], cam_right[1], cam_right[2]);
+    backend->gl.uniform3f(backend->particle_render_uniforms.cam_up, cam_up[0], cam_up[1], cam_up[2]);
+    backend->gl.active_texture(MYX_GL_TEXTURE0);
+    backend->gl.bind_texture(MYX_GL_TEXTURE_2D, texture ? texture->handle : 0);
+    backend->gl.uniform1i(backend->particle_render_uniforms.texture, 0);
+    backend->gl.uniform1i(backend->particle_render_uniforms.textured, texture ? 1 : 0);
+    backend->gl.enable(MYX_GL_BLEND);
+    backend->gl.blend_func(MYX_GL_SRC_ALPHA, MYX_GL_ONE_MINUS_SRC_ALPHA);
+    backend->gl.enable(MYX_GL_DEPTH_TEST);
+    backend->gl.depth_mask(MYX_GL_FALSE);
+    backend->gl.bind_vertex_array(e->render_vaos[e->cur]);
+    backend->gl.draw_arrays_instanced(MYX_GL_TRIANGLES, 0, 6, (MyxGLsizei)e->capacity);
+    backend->gl.depth_mask(MYX_GL_TRUE);
+    backend->gl.disable(MYX_GL_BLEND);
+    backend->gl.bind_vertex_array(0);
+    backend->current_program = GLES_NONE;
+    backend->current_vao = GLES_NONE;
+    backend->current_texture = GLES_NONE;
+    if (backend->gl.get_error() != MYX_GL_NO_ERROR) { backend->failed = 1; return 0; }
+    return 1;
+}
+
+static int gles_particle_clear(void *ptr, void *user, void *handle) {
+    (void)user;
+    m3_gles *backend = (m3_gles *)ptr;
+    gles_particle_emitter *e = (gles_particle_emitter *)handle;
+    if (!backend || !e) return 0;
+    /* Zero both ping-pong buffers in place (all records read dead:
+     * lifetime 0), reset the spawn cursor, and restart ping-pong from
+     * buffer 0. Buffers/VAOs/TF object are reused — no recreation. */
+    const size_t bytes = (size_t)e->capacity * GLES_PARTICLE_STRIDE_FLOATS * sizeof(float);
+    float *zeros = (float *)calloc((size_t)e->capacity, GLES_PARTICLE_STRIDE_FLOATS * sizeof(float));
+    if (!zeros) return 0;
+    for (int i = 0; i < 2; ++i) {
+        backend->gl.bind_buffer(MYX_GL_ARRAY_BUFFER, e->buffers[i]);
+        backend->gl.buffer_sub_data(MYX_GL_ARRAY_BUFFER, 0, (MyxGLsizeiptr)bytes, zeros);
+    }
+    free(zeros);
+    backend->gl.bind_buffer(MYX_GL_ARRAY_BUFFER, 0);
+    backend->gl.bind_vertex_array(0);
+    e->spawn_cursor = 0;
+    e->cur = 0;
+    backend->current_vao = GLES_NONE;
+    if (backend->gl.get_error() != MYX_GL_NO_ERROR) { backend->failed = 1; return 0; }
+    return 1;
+}
+
+static int gles_particle_set_gravity(void *ptr, void *user, void *handle,
+                                     const float gravity[3]) {
+    (void)user;
+    m3_gles *backend = (m3_gles *)ptr;
+    gles_particle_emitter *e = (gles_particle_emitter *)handle;
+    if (!backend || !e || !gravity) return 0;
+    e->desc.gravity[0] = gravity[0];
+    e->desc.gravity[1] = gravity[1];
+    e->desc.gravity[2] = gravity[2];
+    return 1;
+}
+
+static const MyxRendererParticleOps gles_particle_ops = {
+    .create_emitter = gles_particle_create,
+    .destroy_emitter = gles_particle_destroy,
+    .update = gles_particle_update,
+    .render = gles_particle_render,
+    .set_gravity = gles_particle_set_gravity,
+    .clear_emitter = gles_particle_clear,
+    .flags = 1u, /* transform-feedback simulation */
+};
+
+const MyxRendererParticleOps *m3_gles_particle_ops(void) { return &gles_particle_ops; }
+
+
 static const m3_renderer_interface gles_renderer = {
     .create = gles_renderer_create,
     .destroy = gles_renderer_destroy,
@@ -1231,5 +1855,11 @@ MyxRendererBackend m3_gles_renderer_backend(const MyxGLConfig *config) {
                         MYX_RENDERER_BACKEND_READBACK |
                         MYX_RENDERER_BACKEND_PRESENT_RGBA |
                         MYX_RENDERER_BACKEND_SKYBOX;
+    /* Only advertise GPU particles when the platform table really carries
+     * transform feedback; otherwise the renderer stays on the CPU path. */
+    if (config && m3_gles_functions_support_transform_feedback(&config->functions)) {
+        description.particle_ops = m3_gles_particle_ops();
+        description.flags |= MYX_RENDERER_BACKEND_GPU_PARTICLES;
+    }
     return description;
 }

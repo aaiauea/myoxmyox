@@ -133,6 +133,12 @@ local skybox introspection patch is listed below.
   `mini3_lighting_skybox` regression test and by Myoxmyox's
   `renderer_features` test, which exercises the Game API through the renderer
   and checks the rendered framebuffer pixels.
+- Particles and decals are Myoxmyox-owned systems layered on the frame path
+  (see `docs/particles.md` and `docs/decals.md`): CPU particles submit as
+  ordinary draw items, decals are projected/clipped scene geometry, and the
+  GLES3 backend additionally simulates particles with transform feedback
+  when its full TF function table is present. GPU simulation is advertised
+  only when actually implemented, and emitters fall back to CPU otherwise.
 - Software rendering remains the host default and the Android fallback. The
   Myoxmyox-owned GLES3 backend implements Mini3's renderer vtable; it does not
   claim that upstream Mini3 gained a native Android backend.
@@ -149,6 +155,12 @@ The following are the complete local production-source patch set as of ADR
   containing the sky kind, a lifetime identity, colors, and borrowed cubemap
   face pointers for rendering backends. It does not make the skybox or its
   textures owning references.
+- `include/mini3/m3_material.h` / `src/m3_material.c` and
+  `include/mini3/m3_geometry.h` / `src/m3_geometry.c`: optional per-vertex
+  alpha (`m3_mesh_create_full` / `m3_mesh_alphas`, NULL = none), material
+  blend mode + opacity (default opaque/1.0), and an unlit shading mode.
+  The software rasterizer blends ALPHA draws with depth test and no depth
+  write; the Myoxmyox GLES3 backend mirrors this (see `docs/particles.md`).
 
 No local change is made to Mini3's quaternion implementation; the known
 `m3_quat_mul` defect and Myoxmyox's physics-side workaround are described above.

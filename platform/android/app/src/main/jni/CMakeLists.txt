@@ -35,6 +35,8 @@ add_library(myxandroid SHARED
   ${MYX_ROOT}/runtime/myx_runtime.cpp
   ${MYX_ROOT}/runtime/myx_input.cpp
   ${MYX_ROOT}/renderer/myx_renderer.cpp
+  ${MYX_ROOT}/renderer/myx_particles.cpp
+  ${MYX_ROOT}/renderer/myx_decals.cpp
   ${MYX_ROOT}/renderer/gles/m3_gles_backend.c
   ${MYX_ROOT}/renderer/myx_2d.cpp
   ${MYX_ROOT}/renderer/myx_2d_cpu.cpp

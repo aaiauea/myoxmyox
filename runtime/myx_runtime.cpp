@@ -22,6 +22,8 @@ extern "C" {
 #endif
 
 #include "myx_renderer.h"
+#include "myx_particles.h"
+#include "myx_decals.h"
 #include "myx_physics.h"
 #include "myx_physics_scene.h"
 #include "myx_raycast.h"
@@ -70,6 +72,8 @@ struct TextureWrap {
 struct myx_skybox_impl { m3_skybox *value = nullptr; };
 struct myx_body_impl { myx::RigidBody *value = nullptr; };
 struct myx_rope_impl { myx::Rope *value = nullptr; };
+struct myx_particle_emitter_impl { myx::ParticleEmitter *value = nullptr; };
+struct myx_decal_impl { myx::Decal *value = nullptr; };
 
 class RuntimeInputMethod final : public myx::InputMethod {
 public:
@@ -96,6 +100,10 @@ struct myx_world {
     std::unique_ptr<myx::PhysicsWorld> physics;
     std::vector<myx_body_impl *> bodies;
     std::vector<myx_rope_impl *> ropes;
+    /* particles/decals owned by the renderer systems; handles freed here */
+    std::vector<myx_particle_emitter_impl *> particle_emitters;
+    std::vector<myx_decal_impl *> decals;
+    uint64_t effects_manual_frame = 0; /* manual particle_system_update frame */
     /* automatic stepping: the runtime advances this world once per tick after
      * on_update() and before on_render() (see runtime_advance_physics). */
     int physics_auto_step = 1;
@@ -118,6 +126,19 @@ static void world_reset(myx_world *w, MyxRenderer *renderer) {
     /* Backend resources borrow Mini3 meshes/textures. Release them before any
      * of those owners are destroyed, including pointer-reuse after reset. */
     if (renderer) renderer->invalidate_resources();
+    /* Effects handles wrap renderer-owned emitter/decal objects; delete them
+     * (and the objects) before scene/mesh teardown. */
+    if (renderer) {
+        for (auto *e : w->particle_emitters)
+            if (e && e->value) renderer->particles().destroy_emitter(e->value);
+        for (auto *d : w->decals)
+            if (d && d->value) renderer->decals().destroy_decal(d->value);
+    }
+    for (auto *e : w->particle_emitters) delete e;
+    for (auto *d : w->decals) delete d;
+    w->particle_emitters.clear();
+    w->decals.clear();
+    w->effects_manual_frame = 0;
     /* Physics handles wrap pointers into the world's physics world; delete them
      * before the physics world itself. */
     for (auto *b : w->bodies) delete b;
@@ -252,6 +273,29 @@ static void api_physics_set_auto_step(myx_world *w, int enabled);
 static int api_physics_auto_step_enabled(myx_world *w);
 static float api_physics_simulated_time(myx_world *w);
 static float api_get_delta_time(void);
+
+static myx_particle_emitter api_particle_emitter_create(myx_world *w, const myx_particle_emitter_desc *desc);
+static void api_particle_emitter_destroy(myx_particle_emitter e);
+static int api_particle_emitter_burst(myx_particle_emitter e, int count);
+static void api_particle_emitter_pause(myx_particle_emitter e);
+static void api_particle_emitter_resume(myx_particle_emitter e);
+static void api_particle_emitter_clear(myx_particle_emitter e);
+static void api_particle_emitter_reset(myx_particle_emitter e, uint64_t seed);
+static void api_particle_emitter_set_emitting(myx_particle_emitter e, int on);
+static void api_particle_emitter_set_position(myx_particle_emitter e, float x, float y, float z);
+static int api_particle_emitter_count(myx_particle_emitter e);
+static int api_particle_emitter_capacity(myx_particle_emitter e);
+static int api_particle_emitter_is_gpu_simulated(myx_particle_emitter e);
+static int api_particle_emitter_gpu_count(myx_particle_emitter e);
+static void api_particle_system_update(myx_world *w, float dt);
+static void api_particle_system_set_gravity(myx_world *w, float x, float y, float z);
+static void api_particle_system_set_paused(myx_world *w, int paused);
+static myx_decal api_decal_create(myx_world *w, const myx_decal_desc *desc);
+static myx_decal api_decal_create_raycast(myx_world *w, const myx_ray *ray, const myx_decal_desc *desc);
+static void api_decal_destroy(myx_decal d);
+static void api_decal_set_opacity(myx_decal d, float opacity);
+static int api_decal_count(myx_world *w);
+
 
 /* ----------------------------- box mesh ----------------------------- */
 static m3_mesh *build_box_mesh(float w, float h, float d) {
@@ -1069,12 +1113,226 @@ static int api_world_raycast_all(myx_world *w, const myx_ray *ray, myx_raycast_h
     return written;
 }
 
+/* ----------------------------- particles / decals ----------------------------- */
+
+static bool effects_world_ok(myx_world *w) { return g_rt && g_rt->renderer && w; }
+
+static myx_particle_emitter api_particle_emitter_create(myx_world *w,
+                                                       const myx_particle_emitter_desc *desc) {
+    if (!effects_world_ok(w) || !desc || desc->struct_size < sizeof(myx_particle_emitter_desc))
+        return nullptr;
+    myx::ParticleEmitterDesc d;
+    d.space = desc->space == MYX_PARTICLE_SPACE_LOCAL ? myx::ParticleSpace::Local
+                                                      : myx::ParticleSpace::World;
+    d.simulation = desc->simulation == MYX_PARTICLE_SIM_CPU ? myx::ParticleSimulationMode::Cpu
+                   : desc->simulation == MYX_PARTICLE_SIM_GPU ? myx::ParticleSimulationMode::Gpu
+                                                              : myx::ParticleSimulationMode::Auto;
+    d.anchor_node = (m3_node *)desc->anchor_node;
+    if (desc->texture) d.texture = ((TextureWrap *)desc->texture)->tex;
+    d.position = M3_VEC3(desc->position[0], desc->position[1], desc->position[2]);
+    d.rotation = M3_QUAT(desc->rotation_xyzw[0], desc->rotation_xyzw[1],
+                         desc->rotation_xyzw[2], desc->rotation_xyzw[3]);
+    d.emission_rate = desc->emission_rate;
+    d.emitting = desc->emitting != 0;
+    d.lifetime_min = desc->lifetime_min;
+    d.lifetime_max = desc->lifetime_max;
+    d.velocity = M3_VEC3(desc->velocity[0], desc->velocity[1], desc->velocity[2]);
+    d.velocity_spread = M3_VEC3(desc->velocity_spread[0], desc->velocity_spread[1], desc->velocity_spread[2]);
+    d.position_spread = M3_VEC3(desc->position_spread[0], desc->position_spread[1], desc->position_spread[2]);
+    d.acceleration = M3_VEC3(desc->acceleration[0], desc->acceleration[1], desc->acceleration[2]);
+    d.gravity_scale = desc->gravity_scale;
+    d.damping = desc->damping;
+    d.size_begin_min = desc->size_begin_min; d.size_begin_max = desc->size_begin_max;
+    d.size_end_min = desc->size_end_min; d.size_end_max = desc->size_end_max;
+    auto putc = [](myx::ParticleColor &c, const float v[4]) { c.r = v[0]; c.g = v[1]; c.b = v[2]; c.a = v[3]; };
+    putc(d.color_begin_min, desc->color_begin_min);
+    putc(d.color_begin_max, desc->color_begin_max);
+    putc(d.color_end_min, desc->color_end_min);
+    putc(d.color_end_max, desc->color_end_max);
+    d.rotation_min = desc->rotation_min; d.rotation_max = desc->rotation_max;
+    d.angular_velocity_min = desc->angular_velocity_min;
+    d.angular_velocity_max = desc->angular_velocity_max;
+    d.capacity = desc->capacity;
+    d.seed = desc->seed;
+    myx::ParticleEmitter *emitter = g_rt->renderer->particles().create_emitter(d);
+    if (!emitter) return nullptr;
+    myx_particle_emitter_impl *handle = new (std::nothrow) myx_particle_emitter_impl();
+    if (!handle) {
+        g_rt->renderer->particles().destroy_emitter(emitter);
+        return nullptr;
+    }
+    handle->value = emitter;
+    try {
+        w->particle_emitters.push_back(handle);
+    } catch (...) {
+        g_rt->renderer->particles().destroy_emitter(emitter);
+        delete handle;
+        return nullptr;
+    }
+    return handle;
+}
+
+static void api_particle_emitter_destroy(myx_particle_emitter e) {
+    if (!e || !g_rt || !g_rt->renderer) return;
+    auto &v = g_rt->world.particle_emitters;
+    auto it = std::find(v.begin(), v.end(), e);
+    if (it != v.end()) v.erase(it);
+    if (e->value) g_rt->renderer->particles().destroy_emitter(e->value);
+    delete e;
+}
+
+static int api_particle_emitter_burst(myx_particle_emitter e, int count) {
+    if (!e || !e->value || count <= 0) return 0;
+    if (e->value->gpu_simulated()) {
+        /* CPU burst queues the accepted GPU spawn (see
+         * ParticleEmitter::burst); report what was accepted, matching the
+         * CPU return semantics exactly. */
+        return (int)e->value->burst((uint32_t)count);
+    }
+    return (int)e->value->burst((uint32_t)count);
+}
+
+static void api_particle_emitter_pause(myx_particle_emitter e) { if (e && e->value) e->value->pause(); }
+static void api_particle_emitter_resume(myx_particle_emitter e) { if (e && e->value) e->value->resume(); }
+static void api_particle_emitter_clear(myx_particle_emitter e) { if (e && e->value) e->value->clear(); }
+static void api_particle_emitter_reset(myx_particle_emitter e, uint64_t seed) {
+    if (e && e->value) e->value->reset(seed);
+}
+static void api_particle_emitter_set_emitting(myx_particle_emitter e, int on) {
+    if (e && e->value) e->value->set_emitting(on != 0);
+}
+static void api_particle_emitter_set_position(myx_particle_emitter e, float x, float y, float z) {
+    if (e && e->value) e->value->set_position(M3_VEC3(x, y, z));
+}
+static int api_particle_emitter_count(myx_particle_emitter e) {
+    // A destroyed handle is freed; a null/dangling handle cannot be validated
+    // so callers must not reuse handles after destroy (documented contract).
+    // For GPU-simulated emitters this is the CPU shadow-pool count: an
+    // estimate fed by the same spawns, not an authoritative GPU count.
+    return (e && e->value) ? (int)e->value->alive_count() : 0;
+}
+static int api_particle_emitter_gpu_count(myx_particle_emitter e) {
+    if (!e || !e->value) return -1;
+    /* Exact GPU residency would require a transform-feedback buffer
+     * readback, which the ops interface deliberately does not perform per
+     * query. Report unavailable (-1) instead of a misleading number; the
+     * CPU shadow estimate remains available via particle_emitter_count. */
+    if (e->value->gpu_simulated()) return -1;
+    return (int)e->value->alive_count();
+}
+static int api_particle_emitter_capacity(myx_particle_emitter e) {
+    return (e && e->value) ? (int)e->value->capacity() : 0;
+}
+static int api_particle_emitter_is_gpu_simulated(myx_particle_emitter e) {
+    return (e && e->value && e->value->gpu_simulated()) ? 1 : 0;
+}
+
+static void api_particle_system_update(myx_world *w, float dt) {
+    if (!effects_world_ok(w) || !(dt >= 0.0f)) return;
+    if (w == &g_rt->world) w->effects_manual_frame = g_rt->frame_number;
+    g_rt->renderer->update_effects(dt);
+}
+static void api_particle_system_set_gravity(myx_world *w, float x, float y, float z) {
+    if (effects_world_ok(w)) g_rt->renderer->particles().set_gravity(M3_VEC3(x, y, z));
+}
+static void api_particle_system_set_paused(myx_world *w, int paused) {
+    if (effects_world_ok(w)) g_rt->renderer->particles().set_paused(paused != 0);
+}
+
+static myx::DecalDesc to_core_decal_desc(const myx_decal_desc *desc) {
+    myx::DecalDesc d;
+    d.anchor_node = (m3_node *)desc->anchor_node;
+    if (desc->texture) d.texture = ((TextureWrap *)desc->texture)->tex;
+    d.position = M3_VEC3(desc->position[0], desc->position[1], desc->position[2]);
+    d.normal = M3_VEC3(desc->normal[0], desc->normal[1], desc->normal[2]);
+    d.rotation = desc->rotation;
+    d.width = desc->width;
+    d.height = desc->height;
+    d.tint_r = desc->tint_rgba[0]; d.tint_g = desc->tint_rgba[1];
+    d.tint_b = desc->tint_rgba[2]; d.tint_a = desc->tint_rgba[3];
+    d.opacity = desc->opacity;
+    d.lifetime = desc->lifetime;
+    d.fade_duration = desc->fade_duration;
+    d.depth_bias = desc->depth_bias;
+    d.max_angle_degrees = desc->max_angle_degrees;
+    return d;
+}
+
+static myx_decal finish_decal_handle(myx_world *w, myx::Decal *decal) {
+    if (!decal) return nullptr;
+    myx_decal_impl *handle = new (std::nothrow) myx_decal_impl();
+    if (!handle) {
+        g_rt->renderer->decals().destroy_decal(decal);
+        return nullptr;
+    }
+    handle->value = decal;
+    try {
+        w->decals.push_back(handle);
+    } catch (...) {
+        g_rt->renderer->decals().destroy_decal(decal);
+        delete handle;
+        return nullptr;
+    }
+    return handle;
+}
+
+static myx_decal api_decal_create(myx_world *w, const myx_decal_desc *desc) {
+    if (!effects_world_ok(w) || !w->scene || !desc ||
+        desc->struct_size < sizeof(myx_decal_desc))
+        return nullptr;
+    return finish_decal_handle(w, g_rt->renderer->decals().create(w->scene, to_core_decal_desc(desc)));
+}
+
+static myx_decal api_decal_create_raycast(myx_world *w, const myx_ray *ray,
+                                          const myx_decal_desc *desc) {
+    if (!effects_world_ok(w) || !w->scene || !ray || !desc ||
+        desc->struct_size < sizeof(myx_decal_desc))
+        return nullptr;
+    myx::Ray r = to_engine_ray(ray);
+    myx::Decal *decal = g_rt->renderer->decals().create_on_ray(
+        w->scene, r.origin, r.direction, r.max_distance, to_core_decal_desc(desc));
+    return finish_decal_handle(w, decal);
+}
+
+static void api_decal_destroy(myx_decal d) {
+    if (!d || !g_rt || !g_rt->renderer) return;
+    auto &v = g_rt->world.decals;
+    auto it = std::find(v.begin(), v.end(), d);
+    if (it != v.end()) v.erase(it);
+    if (d->value) g_rt->renderer->decals().destroy_decal(d->value);
+    delete d;
+}
+
+static void api_decal_set_opacity(myx_decal d, float opacity) {
+    if (d && d->value) (void)d->value->set_opacity(opacity);
+}
+
+static int api_decal_count(myx_world *w) {
+    /* Expired decals are pruned by DecalSystem::update, not here: prune
+     * handles whose decal disappeared so the count is truthful. */
+    if (!w || !g_rt || !g_rt->renderer) return 0;
+    auto &live = g_rt->renderer->decals().decals();
+    auto &v = w->decals;
+    for (size_t i = 0; i < v.size();) {
+        if (!v[i]->value ||
+            std::find(live.begin(), live.end(), v[i]->value) == live.end()) {
+            delete v[i];
+            v.erase(v.begin() + (long)i);
+        } else {
+            ++i;
+        }
+    }
+    return (int)v.size();
+}
+
+
 static int api_present(void) {
     if (!g_rt || !g_rt->renderer) return -1;
     g_rt->renderer->set_scene(g_rt->world.scene);
     g_rt->renderer->set_camera(g_rt->world.camera);
     g_rt->renderer->set_lighting(&g_rt->world.light);
     g_rt->renderer->set_skybox(g_rt->world.skybox);
+    if (g_rt->world.scene) g_rt->renderer->decals().set_scene(g_rt->world.scene);
     return g_rt->renderer->render();
 }
 static double api_get_time(void) {
@@ -1187,6 +1445,27 @@ myx_runtime *myx_runtime_create(const char *save_root, const char *active_char_d
     a.physics_auto_step_enabled = api_physics_auto_step_enabled;
     a.physics_simulated_time = api_physics_simulated_time;
     a.get_delta_time = api_get_delta_time;
+    a.particle_emitter_create = api_particle_emitter_create;
+    a.particle_emitter_destroy = api_particle_emitter_destroy;
+    a.particle_emitter_burst = api_particle_emitter_burst;
+    a.particle_emitter_pause = api_particle_emitter_pause;
+    a.particle_emitter_resume = api_particle_emitter_resume;
+    a.particle_emitter_clear = api_particle_emitter_clear;
+    a.particle_emitter_reset = api_particle_emitter_reset;
+    a.particle_emitter_set_emitting = api_particle_emitter_set_emitting;
+    a.particle_emitter_set_position = api_particle_emitter_set_position;
+    a.particle_emitter_count = api_particle_emitter_count;
+    a.particle_emitter_capacity = api_particle_emitter_capacity;
+    a.particle_emitter_is_gpu_simulated = api_particle_emitter_is_gpu_simulated;
+    a.particle_system_update = api_particle_system_update;
+    a.particle_system_set_gravity = api_particle_system_set_gravity;
+    a.particle_system_set_paused = api_particle_system_set_paused;
+    a.decal_create = api_decal_create;
+    a.decal_create_raycast = api_decal_create_raycast;
+    a.decal_destroy = api_decal_destroy;
+    a.decal_set_opacity = api_decal_set_opacity;
+    a.decal_count = api_decal_count;
+    a.particle_emitter_gpu_count = api_particle_emitter_gpu_count;
     a.get_time = api_get_time;
     a.audio_play_sfx = api_audio_play_sfx;
     a.audio_play_music = api_audio_play_music;
@@ -1318,6 +1597,12 @@ int myx_runtime_tick(myx_runtime *rt, myx_game_entry_info *entry, void *user, do
     /* Automatic physics: after gameplay mutations, before anything renders, so
      * the whole frame (rendering, raycasts in on_render) sees current transforms. */
     runtime_advance_physics(rt);
+    /* Effects advance like physics: after gameplay, before rendering, once
+     * per frame (a manual particle_system_update suppresses the auto step,
+     * and a paused tick never reaches here, so no catch-up debt). */
+    if (rt->renderer && rt->world.effects_manual_frame != rt->frame_number)
+        rt->renderer->update_effects((float)rt->frame_delta);
+    rt->world.effects_manual_frame = 0;
     if (entry->on_render) entry->on_render(user, &rt->api);
     return api_present();
 }
@@ -1379,7 +1664,10 @@ char *myx_runtime_diagnostics(myx_runtime *rt) {
         "  physics: rigidbodies (box/sphere), ropes, scene raycasting\n"
         "  physics stepping: automatic per frame (fixed 1/60 s substeps, "
         "delta clamped to 0.25 s); manual physics_step() supported\n"
-        "  texture update: RGBA copy, recreate, cache invalidation and material rebind\n";
+        "  texture update: RGBA copy, recreate, cache invalidation and material rebind\n"
+        "  particles: CPU simulation (software-safe); GPU transform-feedback\n"
+        "             when the active GLES3 backend advertises it\n"
+        "  decals: surface-projected (triangle-clipped), alpha blended\n";
     int length = snprintf(nullptr, 0, format, active);
     if (length < 0) return nullptr;
     char *out = (char *)malloc((size_t)length + 1);

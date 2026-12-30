@@ -14,8 +14,19 @@
 
 typedef enum {
     M3_SHADING_FLAT = 0,   /* faceted: per-face normal */
-    M3_SHADING_GOURAUD = 1 /* per-vertex lit, interpolated */
+    M3_SHADING_GOURAUD = 1, /* per-vertex lit, interpolated */
+    M3_SHADING_UNLIT = 2   /* unlit: diffuse * vertex color + emissive */
 } m3_shading_mode;
+
+/* How a draw's fragment alpha is combined with the framebuffer. Opaque is
+ * the historical behavior: the fragment replaces the destination. Alpha
+ * blends (SRC_ALPHA, ONE_MINUS_SRC_ALPHA) and does not write depth in the
+ * bundled backends, so transparent draws must be submitted after the opaque
+ * geometry they cover. Local Myoxmyox extension (particles/decals). */
+typedef enum {
+    M3_BLEND_OPAQUE = 0,
+    M3_BLEND_ALPHA = 1
+} m3_blend_mode;
 
 typedef struct m3_material m3_material;
 
@@ -34,6 +45,14 @@ m3_vec3 m3_material_emissive(const m3_material* material);
  * Destroying a material never destroys its texture. NULL detaches. */
 void m3_material_set_texture(m3_material* material, const m3_texture* texture);
 const m3_texture* m3_material_texture(const m3_material* material);
+
+/* Alpha blending state. Defaults: M3_BLEND_OPAQUE, opacity 1.0 (legacy
+ * behavior unchanged). Opacity multiplies per-vertex alpha and texture
+ * alpha; it is clamped to [0,1]. Setters tolerate NULL materials. */
+void m3_material_set_blend_mode(m3_material* material, m3_blend_mode mode);
+m3_blend_mode m3_material_blend_mode(const m3_material* material);
+int m3_material_set_opacity(m3_material* material, float opacity); /* 1 ok, 0 invalid */
+float m3_material_opacity(const m3_material* material);
 
 /* Human-readable name (e.g. "flat", "gouraud") — useful for shader selection. */
 const char*      m3_shading_mode_name(m3_shading_mode mode);

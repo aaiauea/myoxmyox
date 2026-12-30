@@ -138,13 +138,15 @@ target_include_directories(myx_2d SYSTEM PRIVATE third_party/stb)
 # ---------------------------------------------------------------- renderer wrapper (C++)
 add_library(myx_renderer STATIC
   renderer/myx_renderer.cpp
+  renderer/myx_particles.cpp
+  renderer/myx_decals.cpp
   renderer/gles/m3_gles_backend.c
 )
 target_include_directories(myx_renderer PUBLIC
   ${CMAKE_SOURCE_DIR}/renderer
   ${CMAKE_SOURCE_DIR}/third_party/stb
 )
-target_link_libraries(myx_renderer PUBLIC myxmini3 myx_2d)
+target_link_libraries(myx_renderer PUBLIC myxmini3 myx_2d myx_physics)
 
 # ---------------------------------------------------------------- runtime (C++)
 add_library(myx_runtime STATIC
