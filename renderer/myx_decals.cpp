@@ -160,6 +160,32 @@ bool same_mat4(const m3_mat4& a, const m3_mat4& b) {
     return true;
 }
 
+/* Try to capture a world pose in anchor-local space. Succeeds only when
+ * the anchor world matrix is invertible AND the captured values are
+ * finite (guards near-singular matrices whose inverse is huge/garbage).
+ * On success stores locals via out params; returns false otherwise. */
+bool capture_anchor_local(const m3_mat4& world, m3_vec3 world_center,
+                          m3_vec3 world_normal, m3_vec3& out_center,
+                          m3_vec3& out_normal) {
+    m3_mat4 inverse;
+    if (!m3_mat4_inverse(world, &inverse)) return false;
+    const m3_vec3 center = m3_mat4_transform_point(inverse, world_center);
+    if (!std::isfinite(center.x) || !std::isfinite(center.y) ||
+        !std::isfinite(center.z))
+        return false;
+    /* Normal in anchor space: n_local = normalize(N^-1 * n_world) with
+     * N = normal_matrix(world), i.e. N^-1 = normal_matrix(inverse). */
+    const m3_mat4 to_local = m3_mat4_normal_matrix(inverse);
+    m3_vec3 normal;
+    if (!m3_vec3_normalize(m3_mat4_transform_direction(to_local, world_normal), &normal))
+        return false;
+    if (!std::isfinite(normal.x) || !std::isfinite(normal.y) || !std::isfinite(normal.z))
+        return false;
+    out_center = center;
+    out_normal = normal;
+    return true;
+}
+
 } /* namespace */
 
 // ---------------------------------------------------------------- decal
@@ -285,22 +311,16 @@ Decal* DecalSystem::create(m3_scene* scene, const DecalDesc& desc) {
     d->local_normal_ = n;
     if (desc.anchor_node) {
         const m3_mat4 world = m3_node_world(desc.anchor_node);
-        m3_mat4 inverse;
-        if (m3_mat4_inverse(world, &inverse)) {
-            d->local_center_ = m3_mat4_transform_point(inverse, desc.position);
-            d->local_normal_ = n;
-            /* Normal in anchor space for re-projection. Normals transform
-             * by the inverse-transpose, not as ordinary directions (the
-             * latter is wrong under non-uniform anchor scale):
-             * n_world = normalize(N * n_local) with N = normal_matrix(world)
-             * implies n_local = normalize(N^-1 * n_world), and
-             * N^-1 = normal_matrix(inverse(world)). Singular matrices get
-             * an identity normal matrix from Mini3, and normalize() failure
-             * keeps the previous local normal — never NaN. */
-            const m3_mat4 to_local = m3_mat4_normal_matrix(inverse);
-            m3_vec3 ln;
-            if (m3_vec3_normalize(m3_mat4_transform_direction(to_local, n), &ln))
-                d->local_normal_ = ln;
+        /* Capture fails for singular/near-singular anchors: the decal then
+         * stays a world-space snapshot (no following) until update()
+         * retries capture each tick and the anchor becomes invertible —
+         * never a teleport through a bogus local pose. Normals use the
+         * inverse-transpose (see capture_anchor_local). */
+        m3_vec3 lc, ln;
+        if (capture_anchor_local(world, desc.position, n, lc, ln)) {
+            d->local_center_ = lc;
+            d->local_normal_ = ln;
+            d->anchor_captured_ = true;
             d->last_anchor_world_ = world;
         }
     }
@@ -369,6 +389,22 @@ void DecalSystem::update(float dt) {
         for (Decal* d : decals_) {
             if (!d->desc_.anchor_node) continue;
             const m3_mat4 world = m3_node_world(d->desc_.anchor_node);
+            if (!d->anchor_captured_) {
+                /* Anchor was singular at creation (or capture produced
+                 * non-finite values): stay a world-space snapshot until
+                 * the matrix becomes invertible, then capture the local
+                 * pose from the current snapshot pose and resume
+                 * following from there. No re-projection this tick, so
+                 * the decal never teleports because an inverse failed. */
+                m3_vec3 lc, ln;
+                if (capture_anchor_local(world, d->center_, d->normal_, lc, ln)) {
+                    d->local_center_ = lc;
+                    d->local_normal_ = ln;
+                    d->anchor_captured_ = true;
+                    d->last_anchor_world_ = world;
+                }
+                continue;
+            }
             if (same_mat4(world, d->last_anchor_world_)) continue;
             d->last_anchor_world_ = world;
             const m3_vec3 center = m3_mat4_transform_point(world, d->local_center_);

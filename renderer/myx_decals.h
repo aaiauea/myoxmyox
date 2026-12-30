@@ -120,7 +120,13 @@ private:
     uint64_t mesh_version_ = 0;
     m3_vec3 center_ = M3_VEC3(0.0f, 0.0f, 0.0f);
     m3_vec3 normal_ = M3_VEC3(0.0f, 1.0f, 0.0f);
-    /* anchor-local capture (valid when desc_.anchor_node != nullptr) */
+    /* Anchor-local capture (valid only when anchor_captured_). Policy for
+     * non-invertible anchors: the decal stays a world-space snapshot at
+     * its creation pose until the anchor matrix becomes invertible, then
+     * the local pose is captured from the snapshot pose and following
+     * resumes deterministically from there. Never teleports on a failed
+     * inverse. */
+    bool anchor_captured_ = false;
     m3_vec3 local_center_ = M3_VEC3(0.0f, 0.0f, 0.0f);
     m3_vec3 local_normal_ = M3_VEC3(0.0f, 1.0f, 0.0f);
     m3_mat4 last_anchor_world_ = m3_mat4_identity();

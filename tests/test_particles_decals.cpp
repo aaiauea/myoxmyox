@@ -382,6 +382,81 @@ static void test_decal_lifetime_cleanup_angle() {
  * follows anchor motion from there. These tests pin that contract with
  * translated and rotated anchors (an anchor-local reading of the desc
  * would place the translated case at (10,0,3), not (5,0,3)). */
+
+/* Issue 3 (round 3): burst() forwards only ACCEPTED spawns to the GPU
+ * pending queue, so GPU and CPU-shadow populations agree when the pool
+ * is full. */
+static void test_burst_accounting() {
+    myx::ParticleSystem sys;
+    myx::ParticleEmitterDesc d;
+    d.capacity = 4;
+    d.lifetime_min = d.lifetime_max = 5.0f;
+    d.emitting = false;
+    myx::ParticleEmitter* e = sys.create_emitter(d);
+    CHECK(e != nullptr);
+    e->set_gpu_simulated(true);
+    CHECK(e->burst(10) == 4);            // accepted = remaining capacity
+    CHECK(e->take_gpu_burst() == 4);     // GPU queue gets accepted count, not 10
+    CHECK(e->burst(10) == 0);            // pool full
+    CHECK(e->take_gpu_burst() == 0);
+    CHECK(e->burst(1) == 0);
+    e->clear();                          // no rejected/stale requests survive
+    CHECK(e->alive_count() == 0);
+    CHECK(e->take_gpu_burst() == 0);
+    CHECK(e->take_gpu_spawn() == 0);
+    CHECK(e->burst(3) == 3);             // normal emission resumes after clear
+    CHECK(e->take_gpu_burst() == 3);
+    CHECK(e->burst(5) == 1);             // partial accept at capacity
+    CHECK(e->take_gpu_burst() == 1);
+    CHECK(e->alive_count() == 4);
+    sys.destroy_emitter(e);
+}
+
+/* Issue 2 (round 3): singular anchor at creation -> snapshot policy, no
+ * teleport; following resumes deterministically once invertible. */
+static void test_decal_singular_anchor() {
+    m3_mesh* gmesh = nullptr; m3_material* gmat = nullptr;
+    m3_scene* scene = ground_scene(nullptr, &gmesh, &gmat);
+    m3_node* anchor = m3_scene_add_node(scene, "anchor");
+    m3_node_set_scale(anchor, M3_VEC3(0.0f, 1.0f, 1.0f)); // singular
+    myx::DecalSystem sys;
+    sys.set_scene(scene);
+    auto dd = flat_decal();
+    dd.anchor_node = anchor;
+    dd.position = M3_VEC3(1.0f, 0.0f, 1.0f);
+    dd.normal = M3_VEC3(0.0f, 1.0f, 0.0f);
+    myx::Decal* d = sys.create(scene, dd);
+    CHECK(d != nullptr);
+    CHECK(near(d->center().x, 1.0f, 1e-4f) && near(d->center().z, 1.0f, 1e-4f));
+
+    // Update without moving the anchor: must stay at the snapshot pose
+    // (pre-fix this teleported/collapsed through the singular matrix).
+    sys.update(0.016f);
+    CHECK(near(d->center().x, 1.0f, 1e-4f) && near(d->center().z, 1.0f, 1e-4f));
+
+    // Move the anchor while still singular: snapshot policy holds.
+    m3_node_set_position(anchor, M3_VEC3(3.0f, 0.0f, 0.0f));
+    sys.update(0.016f);
+    CHECK(near(d->center().x, 1.0f, 1e-4f) && near(d->center().z, 1.0f, 1e-4f));
+    CHECK(std::isfinite(d->normal().x) && std::isfinite(d->normal().y) &&
+          std::isfinite(d->normal().z));
+
+    // Restore an invertible transform: capture happens, pose unchanged,
+    // then following resumes from the recovery pose.
+    m3_node_set_scale(anchor, M3_VEC3(1.0f, 1.0f, 1.0f));
+    sys.update(0.016f);
+    CHECK(near(d->center().x, 1.0f, 1e-4f) && near(d->center().z, 1.0f, 1e-4f));
+    m3_node_set_position(anchor, M3_VEC3(4.0f, 0.0f, 0.0f));
+    sys.update(0.016f);
+    CHECK(near(d->center().x, 2.0f, 1e-4f) && near(d->center().z, 1.0f, 1e-4f));
+    CHECK(sys.destroy_decal(d));
+
+    sys.clear_all();
+    m3_scene_destroy(scene);
+    m3_mesh_destroy(gmesh);
+    m3_material_destroy(gmat);
+}
+
 static void test_decal_anchor_contract() {
     m3_mesh* gmesh = nullptr; m3_material* gmat = nullptr;
     m3_scene* scene = ground_scene(nullptr, &gmesh, &gmat);
@@ -773,6 +848,8 @@ int main() {
     test_decal_flat_projection();
     test_decal_angled_and_uv();
     test_decal_lifetime_cleanup_angle();
+    test_burst_accounting();
+    test_decal_singular_anchor();
     test_decal_anchor_contract();
     test_decal_anchor_nonuniform_normal();
     test_decal_tint_applied_once();
