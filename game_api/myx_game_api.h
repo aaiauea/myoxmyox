@@ -156,8 +156,8 @@ typedef struct {
     uint32_t struct_size;       /* sizeof(myx_decal_desc) */
     myx_node anchor_node;       /* NULL = snapshot projection */
     myx_texture texture;
-    float position[3];
-    float normal[3];
+    float position[3]; /* world space, always (anchored or not) */
+    float normal[3];   /* world space, always */
     float rotation;             /* radians around the normal */
     float width, height;
     float tint_rgba[4];

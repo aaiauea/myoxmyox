@@ -37,9 +37,13 @@ GLES3 backends. Per-vertex alpha carries tint × opacity × fade.
 
 `DecalDesc` / `myx_decal_desc` fields:
 
-- `position` + `normal`: decal plane pose (world space, or anchor-local
-  when `anchor_node` is set — the scene passed to `create` must contain
-  the anchor and stay alive while anchored decals exist).
+- `position` + `normal`: decal plane pose in **world space, always**
+  (anchored or not; `create_on_ray` passes the world hit pose). When
+  `anchor_node` is set, that world pose is captured in anchor-local space
+  at creation and re-projected whenever the anchor's world matrix
+  changes, so the decal follows the anchor from its creation pose. The
+  scene passed to `create` must contain the anchor and stay alive while
+  anchored decals exist.
 - `anchor_node` (borrowed): the decal follows the node's world transform
   and re-projects when that matrix changes.
 - `width` / `height`: rectangle size in world units.

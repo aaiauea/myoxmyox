@@ -273,6 +273,16 @@ Decal* DecalSystem::create(m3_scene* scene, const DecalDesc& desc) {
 
     m3_vec3 n;
     m3_vec3_normalize(desc.normal, &n);
+    /* Coordinate contract: desc.position/desc.normal are ALWAYS world
+     * space (anchored or not; create_on_ray passes the world hit pose).
+     * Anchoring only controls follow behavior: the world pose is captured
+     * in anchor-local space here, the initial projection uses the world
+     * pose directly, and re-projection transforms the captured local pose
+     * by the anchor's current world matrix (identity change at creation,
+     * so both agree). Fallbacks first so a singular anchor matrix can
+     * never leave stale zero defaults behind. */
+    d->local_center_ = desc.position;
+    d->local_normal_ = n;
     if (desc.anchor_node) {
         const m3_mat4 world = m3_node_world(desc.anchor_node);
         m3_mat4 inverse;

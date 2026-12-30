@@ -375,6 +375,78 @@ static void test_decal_lifetime_cleanup_angle() {
  * anchor scaled (4,1,1) at creation and (1,4,1) later, direction-vector
  * math would give ~(0.062,0.998,0); correct inverse-transpose math gives
  * (0.9980526, 0.0623783, 0). */
+
+/* Issue 2 (round 2): the decal coordinate contract is world-space always.
+ * desc.position/normal are world coordinates whether or not anchor_node is
+ * set; anchoring captures that world pose anchor-locally at creation and
+ * follows anchor motion from there. These tests pin that contract with
+ * translated and rotated anchors (an anchor-local reading of the desc
+ * would place the translated case at (10,0,3), not (5,0,3)). */
+static void test_decal_anchor_contract() {
+    m3_mesh* gmesh = nullptr; m3_material* gmat = nullptr;
+    m3_scene* scene = ground_scene(nullptr, &gmesh, &gmat);
+    myx::DecalSystem sys;
+    sys.set_scene(scene);
+
+    // Translated anchor: desc position is world (5,0,3), anchor sits there.
+    m3_node* anchor = m3_scene_add_node(scene, "anchor");
+    m3_node_set_position(anchor, M3_VEC3(5.0f, 0.0f, 3.0f));
+    auto dd = flat_decal();
+    dd.anchor_node = anchor;
+    dd.position = M3_VEC3(5.0f, 0.0f, 3.0f);
+    dd.normal = M3_VEC3(0.0f, 1.0f, 0.0f);
+    myx::Decal* d = sys.create(scene, dd);
+    CHECK(d != nullptr);
+    CHECK(near(d->center().x, 5.0f, 1e-4f) && near(d->center().z, 3.0f, 1e-4f));
+    // Move the anchor: the decal follows rigidly from its creation pose.
+    m3_node_set_position(anchor, M3_VEC3(7.0f, 0.0f, 3.0f));
+    sys.update(0.016f);
+    CHECK(near(d->center().x, 7.0f, 1e-4f) && near(d->center().z, 3.0f, 1e-4f));
+    CHECK(d->triangle_count() >= 2);
+    CHECK(sys.destroy_decal(d));
+
+    // Rotated anchor: world pose (2,0,0) with anchor at (1,0,0) yawed 45deg.
+    // Distance from anchor origin is preserved under later rotation, and
+    // the center equals anchor_world_now * local_capture (recomputed here
+    // independently with Mini3 matrices).
+    m3_node* spinner = m3_scene_add_node(scene, "spinner");
+    m3_node_set_position(spinner, M3_VEC3(1.0f, 0.0f, 0.0f));
+    m3_node_set_rotation(spinner, M3_QUAT(0.0f, 0.38268343f, 0.0f, 0.92387953f)); // yaw 45deg
+    auto rd = flat_decal();
+    rd.anchor_node = spinner;
+    rd.position = M3_VEC3(2.0f, 0.0f, 0.0f);
+    rd.normal = M3_VEC3(0.0f, 1.0f, 0.0f);
+    myx::Decal* r = sys.create(scene, rd);
+    CHECK(r != nullptr);
+    CHECK(near(r->center().x, 2.0f, 1e-4f) && near(r->center().z, 0.0f, 1e-4f));
+    m3_mat4 inv_creation;
+    CHECK(m3_mat4_inverse(m3_node_world(spinner), &inv_creation) != 0);
+    const m3_vec3 local_capture = m3_mat4_transform_point(inv_creation, M3_VEC3(2.0f, 0.0f, 0.0f));
+    m3_node_set_rotation(spinner, M3_QUAT_IDENTITY);
+    sys.update(0.016f);
+    const m3_vec3 expected = m3_mat4_transform_point(m3_node_world(spinner), local_capture);
+    CHECK(near(r->center().x, expected.x, 1e-4f));
+    CHECK(near(r->center().y, expected.y, 1e-4f));
+    CHECK(near(r->center().z, expected.z, 1e-4f));
+    const float dx = r->center().x - 1.0f, dz = r->center().z;
+    CHECK(near(std::sqrt(dx * dx + dz * dz), 1.0f, 1e-4f)); // rigid attachment
+    CHECK(sys.destroy_decal(r));
+
+    // Unanchored world-space creation is unchanged.
+    auto wd = flat_decal();
+    wd.position = M3_VEC3(1.0f, 0.0f, 1.0f);
+    wd.normal = M3_VEC3(0.0f, 1.0f, 0.0f);
+    myx::Decal* w = sys.create(scene, wd);
+    CHECK(w != nullptr);
+    CHECK(near(w->center().x, 1.0f, 1e-4f) && near(w->center().z, 1.0f, 1e-4f));
+    CHECK(sys.destroy_decal(w));
+
+    sys.clear_all();
+    m3_scene_destroy(scene);
+    m3_mesh_destroy(gmesh);
+    m3_material_destroy(gmat);
+}
+
 static void test_decal_anchor_nonuniform_normal() {
     m3_mesh* gmesh = nullptr; m3_material* gmat = nullptr;
     m3_scene* scene = ground_scene(nullptr, &gmesh, &gmat);
@@ -701,6 +773,7 @@ int main() {
     test_decal_flat_projection();
     test_decal_angled_and_uv();
     test_decal_lifetime_cleanup_angle();
+    test_decal_anchor_contract();
     test_decal_anchor_nonuniform_normal();
     test_decal_tint_applied_once();
     test_software_render_particles();

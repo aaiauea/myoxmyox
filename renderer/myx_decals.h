@@ -58,7 +58,7 @@ extern "C" {
 namespace myx {
 
 struct DecalDesc {
-    m3_vec3 position = M3_VEC3(0.0f, 0.0f, 0.0f); /* world (or anchor-local via anchor) */
+    m3_vec3 position = M3_VEC3(0.0f, 0.0f, 0.0f); /* world space, always (anchored or not) */
     m3_vec3 normal = M3_VEC3(0.0f, 1.0f, 0.0f);
     float rotation = 0.0f;          /* radians around the normal */
     float width = 1.0f;
@@ -70,7 +70,9 @@ struct DecalDesc {
     float fade_duration = 0.0f;     /* seconds of fade-out at end of life */
     float depth_bias = 0.01f;       /* world units along the surface normal */
     float max_angle_degrees = 0.0f; /* 0 = accept all facing triangles */
-    m3_node* anchor_node = nullptr; /* borrowed; NULL = snapshot projection */
+    m3_node* anchor_node = nullptr; /* borrowed; NULL = snapshot projection.
+                                       When set, the world pose above is captured
+                                       anchor-locally at creation and followed. */
 };
 
 class DecalSystem;
