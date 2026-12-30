@@ -17,8 +17,8 @@ android {
         applicationId = "org.myoxmyox.launcher"
         minSdk = 24
         targetSdk = 34
-        versionCode = 2
-        versionName = "0.1.1"
+        versionCode = 3
+        versionName = "0.2.0"
         // The native core is built from the repository root sources; the JNI
         // bridge (app/src/main/jni) reuses the package parser + runtime.
         externalNativeBuild {
