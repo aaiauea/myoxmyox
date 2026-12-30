@@ -407,14 +407,34 @@ void DecalSystem::update(float dt) {
             }
             if (same_mat4(world, d->last_anchor_world_)) continue;
             d->last_anchor_world_ = world;
-            const m3_vec3 center = m3_mat4_transform_point(world, d->local_center_);
-            /* Inverse-transpose so the normal stays correct under
-             * non-uniform anchor scale (see creation path). */
-            const m3_mat4 normal_matrix = m3_mat4_normal_matrix(world);
-            m3_vec3 normal;
-            if (!m3_vec3_normalize(m3_mat4_transform_direction(normal_matrix, d->local_normal_), &normal))
-                normal = d->normal_;
-            d->project(scene_, center, normal);
+            /* Singular-transition guard (anchor was invertible when
+             * captured, now is not): never transform through a singular
+             * or non-finite matrix. Drop back to the snapshot policy —
+             * keep the last good projected pose, mark uncaptured so the
+             * capture retry above resumes following once the anchor is
+             * invertible again (capturing from the snapshot pose without
+             * moving the decal that tick). */
+            {
+                m3_mat4 inverse_probe;
+                const m3_vec3 center =
+                    m3_mat4_transform_point(world, d->local_center_);
+                /* Inverse-transpose so the normal stays correct under
+                 * non-uniform anchor scale (see creation path). */
+                const m3_mat4 normal_matrix = m3_mat4_normal_matrix(world);
+                m3_vec3 normal;
+                const bool usable =
+                    m3_mat4_inverse(world, &inverse_probe) != 0 &&
+                    std::isfinite(center.x) && std::isfinite(center.y) &&
+                    std::isfinite(center.z) &&
+                    m3_vec3_normalize(
+                        m3_mat4_transform_direction(normal_matrix, d->local_normal_),
+                        &normal);
+                if (!usable) {
+                    d->anchor_captured_ = false;
+                    continue;
+                }
+                d->project(scene_, center, normal);
+            }
         }
     }
 }

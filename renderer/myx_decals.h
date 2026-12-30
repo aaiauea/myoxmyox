@@ -122,10 +122,11 @@ private:
     m3_vec3 normal_ = M3_VEC3(0.0f, 1.0f, 0.0f);
     /* Anchor-local capture (valid only when anchor_captured_). Policy for
      * non-invertible anchors: the decal stays a world-space snapshot at
-     * its creation pose until the anchor matrix becomes invertible, then
-     * the local pose is captured from the snapshot pose and following
-     * resumes deterministically from there. Never teleports on a failed
-     * inverse. */
+     * its last good pose — at creation if the anchor started singular, or
+     * at the last followed pose if it becomes singular later — until the
+     * anchor matrix is invertible again, then the local pose is captured
+     * from the snapshot pose and following resumes deterministically.
+     * Never teleports/collapses through a singular or non-finite matrix. */
     bool anchor_captured_ = false;
     m3_vec3 local_center_ = M3_VEC3(0.0f, 0.0f, 0.0f);
     m3_vec3 local_normal_ = M3_VEC3(0.0f, 1.0f, 0.0f);

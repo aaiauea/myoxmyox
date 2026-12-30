@@ -12,6 +12,7 @@
 
 #include <cassert>
 #include <cmath>
+#include <limits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -544,13 +545,57 @@ static void test_decal_anchor_nonuniform_normal() {
     CHECK(near(d->normal().y, 0.0623783f, 1e-4f));
     CHECK(near(d->normal().z, 0.0f, 1e-4f));
 
-    // Singular anchor scale must not produce NaN normals.
-    m3_node_set_scale(anchor, M3_VEC3(0.0f, 1.0f, 1.0f));
+    // Round-4 finding: singular transition AFTER successful capture.
+    // The decal must freeze at its last good pose (snapshot policy), not
+    // collapse/teleport through the singular matrix.
+    const m3_vec3 good_center = d->center();
+    const m3_vec3 good_normal = d->normal();
+    auto pose_stable = [&]() {
+        const m3_vec3 c = d->center();
+        const m3_vec3 n = d->normal();
+        return std::isfinite(c.x) && std::isfinite(c.y) && std::isfinite(c.z) &&
+               std::isfinite(n.x) && std::isfinite(n.y) && std::isfinite(n.z) &&
+               near(c.x, good_center.x, 1e-4f) && near(c.y, good_center.y, 1e-4f) &&
+               near(c.z, good_center.z, 1e-4f) && near(n.x, good_normal.x, 1e-4f) &&
+               near(n.y, good_normal.y, 1e-4f) && near(n.z, good_normal.z, 1e-4f);
+    };
+    m3_node_set_scale(anchor, M3_VEC3(0.0f, 1.0f, 1.0f)); // singular
     sys.update(0.016f);
-    const m3_vec3 n = d->normal();
-    CHECK(std::isfinite(n.x) && std::isfinite(n.y) && std::isfinite(n.z));
-    const float len = std::sqrt(n.x * n.x + n.y * n.y + n.z * n.z);
+    CHECK(pose_stable());
+    const float len = std::sqrt(d->normal().x * d->normal().x +
+                                d->normal().y * d->normal().y +
+                                d->normal().z * d->normal().z);
     CHECK(len > 0.5f);
+
+    // Moving the anchor while singular: still frozen at the good pose.
+    m3_node_set_position(anchor, M3_VEC3(2.0f, 0.0f, 0.0f));
+    sys.update(0.016f);
+    CHECK(pose_stable());
+
+    // Non-finite anchor scale: same snapshot behavior, never NaN.
+    m3_node_set_scale(anchor, M3_VEC3(std::numeric_limits<float>::infinity(), 1.0f, 1.0f));
+    sys.update(0.016f);
+    CHECK(pose_stable());
+
+    // Near-singular (inverse fails / det below pivot threshold): same.
+    m3_node_set_scale(anchor, M3_VEC3(1e-30f, 1.0f, 1.0f));
+    sys.update(0.016f);
+    CHECK(pose_stable());
+
+    // Recovery: invertible again -> capture from the snapshot pose this
+    // tick (decal does not move), then following resumes.
+    m3_node_set_scale(anchor, M3_VEC3(1.0f, 4.0f, 1.0f));
+    sys.update(0.016f);
+    CHECK(pose_stable());
+    m3_node_set_position(anchor, M3_VEC3(3.0f, 0.0f, 0.0f));
+    sys.update(0.016f);
+    // Captured local center was (-2,0,0) under the recovery pose (anchor
+    // at x=2); anchor now at x=3 -> center x = 1, normal unchanged.
+    CHECK(near(d->center().x, 1.0f, 1e-4f));
+    CHECK(near(d->center().y, good_center.y, 1e-4f));
+    CHECK(near(d->center().z, good_center.z, 1e-4f));
+    CHECK(near(d->normal().x, good_normal.x, 1e-4f));
+    CHECK(near(d->normal().y, good_normal.y, 1e-4f));
 
     sys.clear_all();
     m3_scene_destroy(scene);

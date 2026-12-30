@@ -46,11 +46,12 @@ GLES3 backends. Per-vertex alpha carries tint × opacity × fade.
   anchored decals exist.
 - `anchor_node` (borrowed): the decal follows the node's world transform
   and re-projects when that matrix changes. If the anchor matrix is
-  singular (or near-singular enough that the capture is non-finite), the
-  decal stays a world-space snapshot at its creation pose — it never
-  teleports through a failed inverse — and following resumes
-  deterministically from that snapshot pose once the anchor becomes
-  invertible again.
+  singular (or near-singular/non-finite enough that capture or the
+  transformed pose is not finite), the decal stays a world-space snapshot
+  at its last good pose — whether the anchor started singular or became
+  singular later — it never teleports/collapses through a failed
+  inverse, and following resumes deterministically from that snapshot
+  pose once the anchor becomes invertible again.
 - `width` / `height`: rectangle size in world units.
 - `rotation`: in-plane rotation (radians).
 - `texture` (borrowed; must outlive the decal), `tint_rgba`. The RGB tint
