@@ -370,6 +370,47 @@ static void test_decal_lifetime_cleanup_angle() {
     m3_material_destroy(gmat);
 }
 
+
+/* Issue 6: anchored decal normals must use the inverse-transpose. With the
+ * anchor scaled (4,1,1) at creation and (1,4,1) later, direction-vector
+ * math would give ~(0.062,0.998,0); correct inverse-transpose math gives
+ * (0.9980526, 0.0623783, 0). */
+static void test_decal_anchor_nonuniform_normal() {
+    m3_mesh* gmesh = nullptr; m3_material* gmat = nullptr;
+    m3_scene* scene = ground_scene(nullptr, &gmesh, &gmat);
+    m3_node* anchor = m3_scene_add_node(scene, "anchor");
+    m3_node_set_scale(anchor, M3_VEC3(4.0f, 1.0f, 1.0f));
+    myx::DecalSystem sys;
+    sys.set_scene(scene);
+    auto dd = flat_decal();
+    dd.anchor_node = anchor;
+    dd.position = M3_VEC3(0, 0, 0);
+    dd.normal = M3_VEC3(1.0f, 1.0f, 0.0f); // world normal, normalized by create()
+    myx::Decal* d = sys.create(scene, dd);
+    CHECK(d != nullptr);
+    CHECK(near(d->normal().x, 0.70710678f, 1e-4f));
+    CHECK(near(d->normal().y, 0.70710678f, 1e-4f));
+
+    m3_node_set_scale(anchor, M3_VEC3(1.0f, 4.0f, 1.0f));
+    sys.update(0.016f);
+    CHECK(near(d->normal().x, 0.9980526f, 1e-4f));
+    CHECK(near(d->normal().y, 0.0623783f, 1e-4f));
+    CHECK(near(d->normal().z, 0.0f, 1e-4f));
+
+    // Singular anchor scale must not produce NaN normals.
+    m3_node_set_scale(anchor, M3_VEC3(0.0f, 1.0f, 1.0f));
+    sys.update(0.016f);
+    const m3_vec3 n = d->normal();
+    CHECK(std::isfinite(n.x) && std::isfinite(n.y) && std::isfinite(n.z));
+    const float len = std::sqrt(n.x * n.x + n.y * n.y + n.z * n.z);
+    CHECK(len > 0.5f);
+
+    sys.clear_all();
+    m3_scene_destroy(scene);
+    m3_mesh_destroy(gmesh);
+    m3_material_destroy(gmat);
+}
+
 // ---------------------------------------------------------------- renderer (software)
 
 struct RenderRig {
@@ -411,6 +452,56 @@ static void center_pixel(MyxRenderer& r, uint8_t px[4]) {
     const size_t c = ((size_t)(r.height() / 2) * r.width() + (r.width() / 2)) * 4;
     std::memcpy(px, &buf[c], 4);
 }
+
+/* Issue 7: RGB tint must be applied exactly once (vertex colors), not
+ * squared via material diffuse. */
+static void test_decal_tint_applied_once() {
+    // Unit level: diffuse stays white; vertex colors/alphas carry the tint.
+    {
+        m3_mesh* gmesh = nullptr; m3_material* gmat = nullptr;
+        m3_scene* scene = ground_scene(nullptr, &gmesh, &gmat);
+        myx::DecalSystem sys;
+        sys.set_scene(scene);
+        auto dd = flat_decal();
+        dd.tint_r = 0.5f; dd.tint_g = 0.2f; dd.tint_b = 0.75f; dd.tint_a = 0.8f;
+        myx::Decal* d = sys.create(scene, dd);
+        CHECK(d != nullptr && d->material() != nullptr && d->mesh() != nullptr);
+        const m3_vec3 diffuse = m3_material_diffuse(d->material());
+        CHECK(near(diffuse.x, 1.0f, 1e-6f) && near(diffuse.y, 1.0f, 1e-6f) &&
+              near(diffuse.z, 1.0f, 1e-6f));
+        const float* colors = m3_mesh_colors(d->mesh());
+        const float* alphas = m3_mesh_alphas(d->mesh());
+        CHECK(colors != nullptr && alphas != nullptr);
+        CHECK(near(colors[0], 0.5f, 1e-6f) && near(colors[1], 0.2f, 1e-6f) &&
+              near(colors[2], 0.75f, 1e-6f));
+        CHECK(near(alphas[0], 0.8f, 1e-6f));
+        sys.clear_all();
+        m3_scene_destroy(scene);
+        m3_mesh_destroy(gmesh);
+        m3_material_destroy(gmat);
+    }
+    // Pixel level (software path): tint (0.5,0.2,0) at opacity 1 over blue
+    // ground must render ~(127,51,0), not the double-applied (64,10,0).
+    {
+        RenderRig rig; rig.init();
+        MyxRenderer renderer(32, 32);
+        renderer.set_scene(rig.scene);
+        renderer.set_camera(rig.camera);
+        renderer.set_lighting(&rig.lighting);
+        auto dd = flat_decal();
+        dd.width = dd.height = 6.0f;
+        dd.tint_r = 0.5f; dd.tint_g = 0.2f; dd.tint_b = 0.0f; dd.tint_a = 1.0f;
+        dd.opacity = 1.0f;
+        CHECK(renderer.decals().create(rig.scene, dd) != nullptr);
+        CHECK(renderer.render() >= 0);
+        uint8_t px[4]; center_pixel(renderer, px);
+        CHECK(px[0] > 100 && px[0] < 160);
+        CHECK(px[1] > 30 && px[1] < 80);
+        CHECK(px[2] < 40);
+        rig.destroy();
+    }
+}
+
 
 static void test_software_render_particles() {
     RenderRig rig; rig.init(0.2f); // frame the particle at y=0.2
@@ -564,6 +655,8 @@ static void test_game_api() {
     CHECK(api->particle_emitter_is_gpu_simulated(e) == 0); // honest on software
     CHECK(api->particle_emitter_burst(e, 4) == 4);
     CHECK(api->particle_emitter_count(e) == 4);
+    CHECK(api->particle_emitter_gpu_count(e) == 4); // CPU: exact, equals count
+    CHECK(api->particle_emitter_gpu_count(nullptr) == -1);
     api->particle_emitter_pause(e);
     api->particle_system_update(world, 0.5f); // manual; would add 5 if not paused
     CHECK(api->particle_emitter_count(e) == 4);
@@ -608,6 +701,8 @@ int main() {
     test_decal_flat_projection();
     test_decal_angled_and_uv();
     test_decal_lifetime_cleanup_angle();
+    test_decal_anchor_nonuniform_normal();
+    test_decal_tint_applied_once();
     test_software_render_particles();
     test_software_render_decals();
     test_game_api();

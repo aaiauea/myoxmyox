@@ -260,9 +260,12 @@ Decal* DecalSystem::create(m3_scene* scene, const DecalDesc& desc) {
     if (!d) return nullptr;
     d->desc_ = desc;
     d->set_mesh_callback(mesh_callback_);
-    d->material_ = m3_material_create(
-        M3_VEC3(clamp01(desc.tint_r), clamp01(desc.tint_g), clamp01(desc.tint_b)),
-        M3_SHADING_GOURAUD);
+    /* Tint contract: applied exactly once, via projected vertex colors
+     * (RGB) and vertex alpha (tint.a) — the material diffuse stays white.
+     * Baking tint into both would square RGB in the diffuse*vertexColor
+     * multiply shared by the software and GLES paths. Material opacity
+     * (set_opacity/fade) is a separate factor multiplied once. */
+    d->material_ = m3_material_create(M3_VEC3(1.0f, 1.0f, 1.0f), M3_SHADING_GOURAUD);
     if (!d->material_) return nullptr;
     m3_material_set_blend_mode(d->material_, M3_BLEND_ALPHA);
     if (desc.texture) m3_material_set_texture(d->material_, desc.texture);
@@ -276,9 +279,17 @@ Decal* DecalSystem::create(m3_scene* scene, const DecalDesc& desc) {
         if (m3_mat4_inverse(world, &inverse)) {
             d->local_center_ = m3_mat4_transform_point(inverse, desc.position);
             d->local_normal_ = n;
-            /* normal in anchor space for re-projection */
+            /* Normal in anchor space for re-projection. Normals transform
+             * by the inverse-transpose, not as ordinary directions (the
+             * latter is wrong under non-uniform anchor scale):
+             * n_world = normalize(N * n_local) with N = normal_matrix(world)
+             * implies n_local = normalize(N^-1 * n_world), and
+             * N^-1 = normal_matrix(inverse(world)). Singular matrices get
+             * an identity normal matrix from Mini3, and normalize() failure
+             * keeps the previous local normal — never NaN. */
+            const m3_mat4 to_local = m3_mat4_normal_matrix(inverse);
             m3_vec3 ln;
-            if (m3_vec3_normalize(m3_mat4_transform_direction(inverse, n), &ln))
+            if (m3_vec3_normalize(m3_mat4_transform_direction(to_local, n), &ln))
                 d->local_normal_ = ln;
             d->last_anchor_world_ = world;
         }
@@ -351,8 +362,11 @@ void DecalSystem::update(float dt) {
             if (same_mat4(world, d->last_anchor_world_)) continue;
             d->last_anchor_world_ = world;
             const m3_vec3 center = m3_mat4_transform_point(world, d->local_center_);
+            /* Inverse-transpose so the normal stays correct under
+             * non-uniform anchor scale (see creation path). */
+            const m3_mat4 normal_matrix = m3_mat4_normal_matrix(world);
             m3_vec3 normal;
-            if (!m3_vec3_normalize(m3_mat4_transform_direction(world, d->local_normal_), &normal))
+            if (!m3_vec3_normalize(m3_mat4_transform_direction(normal_matrix, d->local_normal_), &normal))
                 normal = d->normal_;
             d->project(scene_, center, normal);
         }

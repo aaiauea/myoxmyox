@@ -409,6 +409,12 @@ struct myx_game_api {
     void (*particle_emitter_set_emitting)(myx_particle_emitter emitter, int emitting);
     void (*particle_emitter_set_position)(myx_particle_emitter emitter,
                                           float x, float y, float z);
+    /* Alive particles in the CPU pool. For GPU-simulated emitters the CPU
+     * pool is a shadow simulation fed by the same emission budget/bursts,
+     * so this is an estimate of the GPU count, not the authoritative GPU
+     * value (exact GPU counts would require a buffer readback). It is
+     * therefore never silently zero while shadow particles are alive. For
+     * the exact-or-unavailable GPU count use particle_emitter_gpu_count. */
     int  (*particle_emitter_count)(myx_particle_emitter emitter);
     int  (*particle_emitter_capacity)(myx_particle_emitter emitter);
     int  (*particle_emitter_is_gpu_simulated)(myx_particle_emitter emitter);
@@ -424,6 +430,11 @@ struct myx_game_api {
     void (*decal_destroy)(myx_decal decal);
     void (*decal_set_opacity)(myx_decal decal, float opacity);
     int  (*decal_count)(myx_world *w);
+    /* Exact GPU alive count, or -1 when the emitter is GPU-simulated and
+     * the active backend cannot report it without a readback (the GLES
+     * transform-feedback path). For CPU emitters this equals
+     * particle_emitter_count. Never returns a fabricated zero. */
+    int  (*particle_emitter_gpu_count)(myx_particle_emitter emitter);
 };
 
 /* ---- game entry point ----

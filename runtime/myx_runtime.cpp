@@ -286,6 +286,7 @@ static void api_particle_emitter_set_position(myx_particle_emitter e, float x, f
 static int api_particle_emitter_count(myx_particle_emitter e);
 static int api_particle_emitter_capacity(myx_particle_emitter e);
 static int api_particle_emitter_is_gpu_simulated(myx_particle_emitter e);
+static int api_particle_emitter_gpu_count(myx_particle_emitter e);
 static void api_particle_system_update(myx_world *w, float dt);
 static void api_particle_system_set_gravity(myx_world *w, float x, float y, float z);
 static void api_particle_system_set_paused(myx_world *w, int paused);
@@ -1205,7 +1206,18 @@ static void api_particle_emitter_set_position(myx_particle_emitter e, float x, f
 static int api_particle_emitter_count(myx_particle_emitter e) {
     // A destroyed handle is freed; a null/dangling handle cannot be validated
     // so callers must not reuse handles after destroy (documented contract).
+    // For GPU-simulated emitters this is the CPU shadow-pool count: an
+    // estimate fed by the same spawns, not an authoritative GPU count.
     return (e && e->value) ? (int)e->value->alive_count() : 0;
+}
+static int api_particle_emitter_gpu_count(myx_particle_emitter e) {
+    if (!e || !e->value) return -1;
+    /* Exact GPU residency would require a transform-feedback buffer
+     * readback, which the ops interface deliberately does not perform per
+     * query. Report unavailable (-1) instead of a misleading number; the
+     * CPU shadow estimate remains available via particle_emitter_count. */
+    if (e->value->gpu_simulated()) return -1;
+    return (int)e->value->alive_count();
 }
 static int api_particle_emitter_capacity(myx_particle_emitter e) {
     return (e && e->value) ? (int)e->value->capacity() : 0;
@@ -1452,6 +1464,7 @@ myx_runtime *myx_runtime_create(const char *save_root, const char *active_char_d
     a.decal_destroy = api_decal_destroy;
     a.decal_set_opacity = api_decal_set_opacity;
     a.decal_count = api_decal_count;
+    a.particle_emitter_gpu_count = api_particle_emitter_gpu_count;
     a.get_time = api_get_time;
     a.audio_play_sfx = api_audio_play_sfx;
     a.audio_play_music = api_audio_play_music;
