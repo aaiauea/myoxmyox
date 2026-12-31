@@ -24,10 +24,16 @@ jobs:
           echo "target=$TARGET"
           git config user.name "Myoxmyox Sync"
           git config user.email "sync@users.noreply.github.com"
-          git tag -f -a v0.4.0 -m "Myoxmyox 0.4.0: graphics and API overhaul with Myoxmyox Studio" "$TARGET"
+          git cherry-pick -X theirs "$TARGET"
+          git tag -f -a v0.4.0 -m "Myoxmyox 0.4.0: graphics and API overhaul with Myoxmyox Studio" HEAD
       - name: Push main and tag
         run: |
           set -euo pipefail
-          TARGET=$(git rev-parse refs/remotes/bundle/main)
-          git push --force origin "$TARGET:refs/heads/main"
+          git push origin HEAD:main
           git push --force origin refs/tags/v0.4.0
+      - name: Remove temporary workflow
+        run: |
+          set -euo pipefail
+          git rm -q .github/workflows/sync-main.yml
+          git commit -q -m "ci: remove temporary sync workflow"
+          git push origin HEAD:main
