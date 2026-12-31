@@ -147,6 +147,58 @@ static void invalid(void) {
     ui->destroy(r); /* cancel active frame and release all textures */
     CHECK(!pixel(0, 0));
 }
+static void tail_primitives(void) {
+    CHECK(ui->struct_size >= sizeof(*ui));
+    CHECK(ui->fill_rect_gradient && ui->fill_rounded_rect && ui->ring);
+    /* vertical gradient: red at the top, blue at the bottom, mixed in between */
+    begin();
+    OK(ui->fill_rect_gradient(r, (myx_2d_rect){0, 0, 10, 10}, RED, BLUE));
+    OK(ui->end(r));
+    uint32_t top = pixel(5, 0), bot = pixel(5, 8), mid = pixel(5, 5);
+    /* pixel layout is 0xRRGGBBAA */
+    CHECK((top >> 24) > 220 && ((top >> 16) & 0xff) < 40 && ((top >> 8) & 0xff) < 40 &&
+          (top & 0xff) == 0xff);
+    CHECK(((bot >> 8) & 0xff) > 200 && (bot >> 24) < 60 && ((bot >> 16) & 0xff) < 60 &&
+          (bot & 0xff) == 0xff);
+    CHECK((mid >> 24) > 40 && (mid >> 24) < 220 && ((mid >> 8) & 0xff) > 40 &&
+          ((mid >> 8) & 0xff) < 220 && ((mid >> 16) & 0xff) < 40);
+    CHECK(ui->fill_rect_gradient(r, (myx_2d_rect){0, 0, 10, 0}, RED, BLUE) == -1);
+    /* rounded rect: solid interior and top edge, cut corners */
+    begin();
+    OK(ui->fill_rounded_rect(r, (myx_2d_rect){1, 1, 8, 8}, 3, WHITE));
+    OK(ui->end(r));
+    CHECK(pixel(5, 5) == WHITE && pixel(5, 1) == WHITE && pixel(1, 5) == WHITE);
+    CHECK(pixel(2, 2) == WHITE);
+    CHECK(pixel(1, 1) == 0); /* outside the corner arc */
+    begin();
+    OK(ui->fill_rounded_rect(r, (myx_2d_rect){0, 0, 6, 10}, 50, WHITE)); /* radius clamps */
+    OK(ui->end(r));
+    CHECK(pixel(0, 0) == 0 && pixel(2, 4) == WHITE && pixel(5, 9) == 0);
+    CHECK(ui->fill_rounded_rect(r, (myx_2d_rect){0, 0, 0, 4}, 2, WHITE) == -1);
+    CHECK(ui->fill_rounded_rect(r, (myx_2d_rect){0, 0, 4, 4}, -1, WHITE) == -1);
+    CHECK(ui->fill_rounded_rect(r, (myx_2d_rect){0, 0, 4, 4}, NAN, WHITE) == -1);
+    /* ring: stroked circle with a hollow centre */
+    begin();
+    OK(ui->ring(r, 5, 5, 3, 1, WHITE));
+    OK(ui->end(r));
+    CHECK(pixel(5, 5) == 0 && pixel(0, 0) == 0);
+    uint32_t ring_top = pixel(5, 2);
+    CHECK((ring_top >> 8) > 80 && (ring_top & 0xff) > 80);
+    CHECK((pixel(2, 5) >> 8) > 80);
+    int ring_pixels = 0, partial = 0;
+    for (int y = 0; y < 10; y++)
+        for (int x = 0; x < 10; x++) {
+            uint32_t a = pixel(x, y) & 0xff;
+            if (a > 200) ring_pixels++;
+            else if (a > 0 && a < 200) partial++;
+        }
+    CHECK(ring_pixels >= 4 && ring_pixels <= 28);
+    CHECK(ring_pixels + partial >= 14);
+    CHECK(partial >= 4); /* antialiased edges */
+    CHECK(ui->ring(r, 5, 5, -1, 1, WHITE) == -1);
+    CHECK(ui->ring(r, 5, 5, 3, 0, WHITE) == -1);
+    CHECK(ui->ring(r, 5, 5, NAN, 1, WHITE) == -1);
+}
 int main(void) {
     ui = myx_2d_get_api();
     CHECK(ui && ui->struct_size >= sizeof(*ui));
@@ -155,6 +207,7 @@ int main(void) {
     primitives();
     state();
     textures();
+    tail_primitives();
     invalid();
     ui->destroy(NULL);
     return 0;

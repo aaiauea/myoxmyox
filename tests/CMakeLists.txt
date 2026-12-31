@@ -178,6 +178,20 @@ add_executable(test_2d test_2d.c)
 target_link_libraries(test_2d PRIVATE myx_2d)
 add_test(NAME renderer_2d COMMAND test_2d)
 
+# ---------------------------------------------------------------- 0.4.0 graphics overhaul + studio
+add_executable(test_graphics_overhaul test_graphics_overhaul.cpp)
+target_link_libraries(test_graphics_overhaul PRIVATE myx_runtime myx_character myx_platform)
+target_include_directories(test_graphics_overhaul PRIVATE
+  ${CMAKE_SOURCE_DIR}/game_api ${CMAKE_SOURCE_DIR}/character
+  ${CMAKE_SOURCE_DIR}/platform/core ${CMAKE_SOURCE_DIR}/platform/host/posix)
+add_test(NAME graphics_overhaul
+  COMMAND test_graphics_overhaul ${CMAKE_BINARY_DIR}/test_graphics_overhaul_tmp)
+
+add_test(NAME studio
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_studio.py
+          $<TARGET_FILE:myx_studio> ${CMAKE_BINARY_DIR}/test_studio_tmp)
+set_tests_properties(studio PROPERTIES DEPENDS graphics_overhaul)
+
 # GLES device conformance uses a recording driver, so CI needs no GPU or GL
 # SDK. The production backend still issues real GLES3 commands on a device.
 add_executable(test_particles_decals test_particles_decals.cpp)

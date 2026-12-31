@@ -57,6 +57,17 @@ typedef struct myx_2d_api {
     int (*measure)(myx_2d *, const myx_2d_font *, const char *, int *w, int *h);
     int (*text)(myx_2d *, const myx_2d_font *, const char *, float x, float y, int alignment,
                 myx_2d_color tint);
+
+    /* ---- append-only tail (check struct_size; Myoxmyox 0.4.0) ----
+     * fill_rect_gradient: vertical gradient from top_color to bottom_color.
+     * fill_rounded_rect: filled rectangle with rounded corners; radius is
+     *   clamped to half the smaller side. Corners are antialiased.
+     * ring: stroked circle at (cx, cy) with centre-line radius and thickness,
+     *   antialiased on both edges. */
+    int (*fill_rect_gradient)(myx_2d *, myx_2d_rect, myx_2d_color top_color,
+                              myx_2d_color bottom_color);
+    int (*fill_rounded_rect)(myx_2d *, myx_2d_rect, float radius, myx_2d_color);
+    int (*ring)(myx_2d *, float cx, float cy, float radius, float thickness, myx_2d_color);
 } myx_2d_api;
 
 const myx_2d_api *myx_2d_get_api(void);

@@ -121,6 +121,20 @@ typedef struct {
     int32_t triangle_index; /* mesh triangle index, -1 for primitive hits */
 } myx_raycast_hit;
 
+/* ---- material shading modes for material_create_ex ---- */
+enum { MYX_SHADING_FLAT = 0, MYX_SHADING_GOURAUD = 1, MYX_SHADING_UNLIT = 2 };
+
+/* ---- frame timing statistics (get_frame_stats) ---- */
+typedef struct myx_frame_stats {
+    uint32_t struct_size;      /* sizeof(myx_frame_stats) */
+    uint64_t frame_number;     /* ticks executed since runtime creation */
+    double elapsed_seconds;    /* seconds since the runtime started */
+    float delta_seconds;       /* clamped delta of the current frame */
+    float update_ms;           /* last update + physics + effects time (ms) */
+    float render_ms;           /* last on_render + present time (ms) */
+    int32_t visible_pixels;    /* last present result; -1 when unavailable */
+} myx_frame_stats;
+
 /* ---- particles / decals (used by the effects tail) ----
  * Initialize struct_size to sizeof the desc. Ranges are min/max pairs;
  * colors are RGBA component ranges (clamped to [0,1] by the runtime).
@@ -456,6 +470,68 @@ struct myx_game_api {
     int (*character_get_body_shape)(const myx_character *c, float out_shape[6]);
     int (*character_set_body_shape)(const myx_character *c, float height, float width,
                                     float depth, float head, float arms, float legs);
+
+    /* ---- graphics and engine convenience tail (check struct_size; Myoxmyox 0.4.0)
+     *
+     * Materials: material_create_ex creates a material with an explicit
+     * shading mode (MYX_SHADING_FLAT / _GOURAUD / _UNLIT) and opacity in
+     * [0,1]. Opacity below 1 switches the material to alpha blending.
+     * material_set_opacity / material_set_blend change an existing material
+     * (Mini3 supports changing blend state but not the shading mode or base
+     * colour, so create a new material for those).
+     *
+     * Geometry: sphere, cylinder, cone and torus have positions, normals and
+     * UVs; they are centred at the origin and use +Y as the vertical axis.
+     * Segment counts are clamped to safe ranges. Meshes are owned by the
+     * world like mesh_box.
+     *
+     * Textures: texture_create_png decodes PNG bytes to an RGBA8 texture;
+     * texture_size reports the pixel size (returns 1 on success, 0 on error).
+     *
+     * Scene: node_set_parent reparents a node (NULL moves it back to the
+     * scene root) and keeps its local transform. world_find_node looks up a
+     * node by name (first match, NULL when missing).
+     *
+     * Camera: camera_set_position / camera_get_position move the eye without
+     * changing orientation; camera_set_fov changes vertical FOV;
+     * camera_orbit places the eye on an orbit around a target
+     * (yaw/pitch in radians, pitch clamped to [-1.55, 1.55]) and looks at it.
+     *
+     * Performance: get_frame_stats fills `out` (set struct_size first) with
+     * frame count, elapsed time, current delta, last update/render CPU time in
+     * milliseconds and the last visible-pixel count (-1 when unavailable). */
+    myx_material (*material_create_ex)(float r, float g, float b, int shading_mode,
+                                       float opacity);
+    int  (*material_set_opacity)(myx_material m, float opacity);
+    int  (*material_set_blend)(myx_material m, int alpha_blend);
+    myx_mesh (*mesh_sphere)(float radius, int segments, int rings);
+    myx_mesh (*mesh_cylinder)(float radius, float height, int segments);
+    myx_mesh (*mesh_cone)(float base_radius, float height, int segments);
+    myx_mesh (*mesh_torus)(float major_radius, float minor_radius,
+                           int major_segments, int minor_segments);
+    myx_texture (*texture_create_png)(const void *bytes, size_t length);
+    int  (*texture_size)(const myx_texture t, int *w, int *h);
+    void (*node_set_position)(myx_node n, float x, float y, float z);
+    void (*node_get_position)(const myx_node n, float out_xyz[3]);
+    void (*node_set_scale)(myx_node n, float sx, float sy, float sz);
+    void (*node_set_euler)(myx_node n, float pitch, float yaw, float roll);
+    int  (*node_set_parent)(myx_node n, myx_node parent);
+    myx_node (*world_find_node)(myx_world *w, const char *name);
+    void (*camera_set_position)(float x, float y, float z);
+    void (*camera_get_position)(float out_xyz[3]);
+    void (*camera_set_fov)(float fov_y_deg);
+    void (*camera_orbit)(float tx, float ty, float tz, float distance, float yaw, float pitch);
+    int  (*get_frame_stats)(myx_frame_stats *out);
+    /* Light editing: index refers to the lighting slots in creation order.
+     * lighting_set_point updates position/color (attenuation is unchanged);
+     * lighting_set_directional updates the normalized direction (surface ->
+     * light) and color. Return 1 on success, 0 for a bad index or invalid
+     * value. lighting_counts reports how many lights the world has. */
+    int  (*lighting_set_point)(myx_world *w, int index, float x, float y, float z,
+                               float r, float g, float b);
+    int  (*lighting_set_directional)(myx_world *w, int index, float dx, float dy, float dz,
+                                     float r, float g, float b);
+    int  (*lighting_counts)(myx_world *w, int *directional, int *point);
 };
 
 /* ---- game entry point ----

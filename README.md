@@ -41,6 +41,26 @@ Run a specific number of frames and save a screenshot:
 
 The host launcher validates the package, extracts the host-compatible game binary, and runs the game in a supervised child process. The frame count controls how long the demo loop runs; it is not an interactive real-time game session yet.
 
+### Graphical entry point: Myoxmyox Studio
+
+`myx_studio` is an avatar lab and renderer showcase that needs no window
+system. In a truecolor terminal it renders live with ANSI half blocks and
+reads keys from the terminal; headless it renders frames and writes a PNG:
+
+```bash
+./build/myx_studio                       # interactive terminal studio
+./build/myx_studio --frames 30 --out build/studio.png \
+  --width 960 --height 600               # headless screenshot
+./build/myx_studio --frames 10 --keys "TNNB" --hat crown --char-height 1.5 \
+  --out build/studio_alt.png             # scripted keys and character setup
+```
+
+Use `A/D` and `W/S` to orbit, `-/+` to zoom, `T/G`, `Y/H`, `U/J`, `I/K` to
+resize height/width/head/legs, `N` for the next hat, `R` to reset, `L` for
+lights, `P` for particles, `B` to stamp a decal, `Space` to pause motion and
+`Q` to quit. See [docs/studio.md](docs/studio.md) for the scene, controls and
+headless options.
+
 ### 3. Inspect and validate game packages
 
 Print package metadata and verify its integrity:
@@ -79,6 +99,17 @@ cd platform/android
 ```
 
 See [docs/building.md](docs/building.md) for complete build requirements, Android setup, and CI details.
+
+## 0.4.0 graphics and API overhaul
+
+Version 0.4.0 adds a set of new Game API capabilities and a Studio entry
+point. The append-only Game API tail (check `struct_size`) now has procedural
+meshes (`mesh_sphere`, `mesh_cylinder`, `mesh_cone`, `mesh_torus`), shading
+modes, material opacity and blend controls, PNG textures, node transform and
+parent helpers, camera placement/orbit/FOV, editable lights, and frame timing
+statistics (`get_frame_stats`). The 2D renderer gains vertical gradients,
+rounded rectangles and antialiased rings. See
+[docs/graphics-overhaul.md](docs/graphics-overhaul.md).
 
 ## Physics and raycasting
 

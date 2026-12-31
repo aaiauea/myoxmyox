@@ -139,3 +139,26 @@ thread on surface destruction and restarts when ready. Paused ticks retain the
 last frame. CPU textures need no EGL context restoration. Runtime destruction
 releases the canvas, textures and composite before unloading the game; a new
 session must register its own callback and recreate textures.
+
+## Tail primitives (0.4.0)
+
+The append-only `myx_2d_api` tail adds three shapes. They are ordinary
+commands in the same command list as the original primitives, so they follow
+`viewport`, `clip`, `layer` and `transform` and are rasterized by the shared
+CPU overlay path:
+
+- `fill_rect_gradient(canvas, rect, top_color, bottom_color)` — vertical
+  linear gradient from the top edge to the bottom edge. Alpha is interpolated
+  as well, so a fading panel is one command.
+- `fill_rounded_rect(canvas, rect, radius, color)` — filled rectangle with
+  four circular corners. The radius is clamped to half the smaller side;
+  corners use 1 px analytic antialiasing. Negative or non-finite radii are
+  rejected.
+- `ring(canvas, cx, cy, radius, thickness, color)` — stroked circle around
+  the centre line `radius` with the given thickness, antialiased on both the
+  inner and outer edge. `radius` or `thickness` ≤ 0 or non-finite returns -1.
+
+All three return 0 on success and -1 for invalid input (zero-sized rects for
+the rectangle shapes, non-finite values). See `tests/test_2d.c` for the pixel
+checks. The Studio HUD (`docs/studio.md`) uses them for its panels, sliders
+and accents.

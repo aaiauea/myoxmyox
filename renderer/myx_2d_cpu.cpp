@@ -94,6 +94,13 @@ Bounds bounds(const Command &cmd) {
         r += cmd.thickness;
         bottom += cmd.thickness;
     }
+    if (cmd.shape == Shape::Ring) {
+        double rad = b.w + cmd.thickness * 0.5;
+        l = b.x - rad;
+        top = b.y - rad;
+        r = b.x + rad;
+        bottom = b.y + rad;
+    }
     if (cmd.shape == Shape::Line) {
         double rad = cmd.thickness / 2;
         l = std::min(b.x, b.w) - rad;
@@ -123,6 +130,15 @@ void rasterize(Target target, const Command &cmd) {
     auto t = cmd.state.transform;
     auto c = cmd.color;
     Color tint{double(c >> 24), double((c >> 16) & 255), double((c >> 8) & 255), double(c & 255)};
+    Color bottom{0, 0, 0, 0};
+    if (cmd.shape == Shape::Gradient) {
+        auto c2 = cmd.color2;
+        bottom = Color{double(c2 >> 24), double((c2 >> 16) & 255), double((c2 >> 8) & 255),
+                       double(c2 & 255)};
+    }
+    const double corner = cmd.shape == Shape::Rounded
+                              ? std::min(cmd.aux, std::min(double(b.w), double(b.h)) * 0.5)
+                              : 0.0;
     double dx = double(b.w) - b.x, dy = double(b.h) - b.y, len2 = dx * dx + dy * dy;
     double radius = cmd.thickness;
     double radius2 = radius * radius;
@@ -148,23 +164,52 @@ void rasterize(Target target, const Command &cmd) {
                 y = (py * t.c - px * t.s) / t.sy - b.y;
             }
             Color src = tint;
+            double coverage = 1.0;
             if (cmd.shape == Shape::Line) {
                 if (!line_contains(x, y, dx, dy, len2, line_limit)) continue;
             } else if (cmd.shape == Shape::Circle) {
                 if (x * x + y * y > radius2)
                     continue;
+            } else if (cmd.shape == Shape::Ring) {
+                /* x, y are already local offsets from the circle centre. */
+                double dist = std::sqrt(x * x + y * y);
+                double outer = b.w + cmd.thickness * 0.5;
+                double inner = b.w - cmd.thickness * 0.5;
+                double cov = std::clamp(outer - dist + 0.5, 0.0, 1.0) *
+                             (inner > 0 ? std::clamp(dist - inner + 0.5, 0.0, 1.0) : 1.0);
+                if (cov <= 0.0) continue;
+                coverage = cov;
             } else {
                 if (x < 0 || y < 0 || x >= b.w || y >= b.h)
                     continue;
                 if (cmd.shape == Shape::Outline && x >= radius && y >= radius && x < b.w - radius &&
                     y < b.h - radius)
                     continue;
-                if (cmd.shape == Shape::Sprite) {
+                if (cmd.shape == Shape::Gradient) {
+                    double t = std::clamp(y / double(b.h), 0.0, 1.0);
+                    src = {tint.r + (bottom.r - tint.r) * t, tint.g + (bottom.g - tint.g) * t,
+                           tint.b + (bottom.b - tint.b) * t, tint.a + (bottom.a - tint.a) * t};
+                } else if (cmd.shape == Shape::Rounded && corner > 0.0) {
+                    // Clip the four corner squares against a circle of radius `corner`.
+                    double qx = 0, qy = 0;
+                    if (x < corner && y < corner) { qx = corner - x; qy = corner - y; }
+                    else if (x >= b.w - corner && y < corner) { qx = x - (b.w - corner); qy = corner - y; }
+                    else if (x < corner && y >= b.h - corner) { qx = corner - x; qy = y - (b.h - corner); }
+                    else if (x >= b.w - corner && y >= b.h - corner) {
+                        qx = x - (b.w - corner); qy = y - (b.h - corner);
+                    }
+                    if (qx > 0 || qy > 0) {
+                        double dist = std::sqrt(qx * qx + qy * qy);
+                        coverage = std::clamp(corner - dist + 0.5, 0.0, 1.0);
+                        if (coverage <= 0.0) continue;
+                    }
+                } else if (cmd.shape == Shape::Sprite) {
                     auto p = sample(cmd, x / b.w, y / b.h);
                     src = {p.r * tint.r / 255, p.g * tint.g / 255, p.b * tint.b / 255,
                            p.a * tint.a / 255};
                 }
             }
+            if (coverage < 1.0) src.a *= coverage;
             blend(target.pixels + size_t(j) * target.stride + size_t(i) * 4, src);
         }
     }

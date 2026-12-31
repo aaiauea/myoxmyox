@@ -18,7 +18,7 @@
 # into myxmini3 and compile upstream regression tests selectively under tests/.
 
 cmake_minimum_required(VERSION 3.20)
-project(myoxmyox VERSION 0.3.1 LANGUAGES C CXX
+project(myoxmyox VERSION 0.4.0 LANGUAGES C CXX
         DESCRIPTION "Myoxmyox V0.1 - blocky-character game platform")
 
 set(CMAKE_C_STANDARD 11)
@@ -184,6 +184,18 @@ target_link_libraries(host_launcher PRIVATE
   $<$<PLATFORM_ID:Linux>:${CMAKE_DL_LIBS}>
 )
 
+# ---------------------------------------------------------------- studio (graphical entry point)
+add_executable(myx_studio studio/myx_studio.cpp)
+target_include_directories(myx_studio PRIVATE
+  ${CMAKE_SOURCE_DIR}/studio
+  ${CMAKE_SOURCE_DIR}/game_api
+  ${CMAKE_SOURCE_DIR}/platform/core
+  ${CMAKE_SOURCE_DIR}/platform/host/posix
+)
+target_link_libraries(myx_studio PRIVATE
+  myx_platform myx_runtime myx_character myx_2d
+)
+
 # ---------------------------------------------------------------- tests
 if(MYX_BUILD_TESTS)
   enable_testing()
@@ -191,6 +203,6 @@ if(MYX_BUILD_TESTS)
 endif()
 
 # ---------------------------------------------------------------- install (host convenience)
-install(TARGETS host_launcher hello_character
+install(TARGETS host_launcher hello_character myx_studio
         RUNTIME DESTINATION bin
         LIBRARY DESTINATION lib)

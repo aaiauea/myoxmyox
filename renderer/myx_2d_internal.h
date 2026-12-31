@@ -25,7 +25,7 @@ struct State {
     Transform transform;
     int layer;
 };
-enum class Shape { Fill, Outline, Line, Circle, Sprite };
+enum class Shape { Fill, Outline, Line, Circle, Sprite, Gradient, Rounded, Ring };
 struct Command {
     State state;
     Shape shape;
@@ -35,6 +35,8 @@ struct Command {
     std::shared_ptr<const Texture> image;
     myx_2d_uv uv;
     int filter;
+    myx_2d_color color2 = 0; // gradient bottom color
+    double aux = 0;          // rounded corner radius
 };
 void rasterize(Target target, const Command &cmd);
 } // namespace myx2d

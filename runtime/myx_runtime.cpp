@@ -28,6 +28,7 @@ extern "C" {
 #include "myx_physics.h"
 #include "myx_physics_scene.h"
 #include "myx_raycast.h"
+#include "myx_png.h"
 
 #include "myx_platform_services.h"
 
@@ -194,6 +195,10 @@ struct myx_runtime {
      * double so the value delivered to on_update(dt) is bit-identical to the
      * caller's dt whenever it is inside the accepted range. */
     double frame_delta = 0.0;
+    /* last frame timing / present result for get_frame_stats() */
+    float last_update_ms = 0.0f;
+    float last_render_ms = 0.0f;
+    int last_visible = -1;
 };
 
 /* Monotonic time from the installed platform clock. */
@@ -213,6 +218,29 @@ static void api_node_set_material(myx_node n, myx_material mat);
 static myx_mesh api_mesh_box(float w, float h, float d);
 static myx_mesh api_mesh_cube(float side);
 static myx_mesh api_mesh_plane(float w, float d);
+static myx_mesh api_mesh_sphere(float radius, int segments, int rings);
+static myx_mesh api_mesh_cylinder(float radius, float height, int segments);
+static myx_mesh api_mesh_cone(float base_radius, float height, int segments);
+static myx_mesh api_mesh_torus(float major_radius, float minor_radius, int major_segments, int minor_segments);
+static myx_material api_material_create_ex(float r, float g, float b, int shading_mode, float opacity);
+static int api_material_set_opacity(myx_material m, float opacity);
+static int api_material_set_blend(myx_material m, int alpha_blend);
+static myx_texture api_texture_create_png(const void *bytes, size_t length);
+static int api_texture_size(const myx_texture t, int *w, int *h);
+static void api_node_set_position(myx_node n, float x, float y, float z);
+static void api_node_get_position(const myx_node n, float out_xyz[3]);
+static void api_node_set_scale(myx_node n, float sx, float sy, float sz);
+static void api_node_set_euler(myx_node n, float pitch, float yaw, float roll);
+static int api_node_set_parent(myx_node n, myx_node parent);
+static myx_node api_world_find_node(myx_world *w, const char *name);
+static void api_camera_set_position(float x, float y, float z);
+static void api_camera_get_position(float out_xyz[3]);
+static void api_camera_set_fov(float fov_y_deg);
+static void api_camera_orbit(float tx, float ty, float tz, float distance, float yaw, float pitch);
+static int api_get_frame_stats(myx_frame_stats *out);
+static int api_lighting_set_point(myx_world *w, int index, float x, float y, float z, float r, float g, float b);
+static int api_lighting_set_directional(myx_world *w, int index, float dx, float dy, float dz, float r, float g, float b);
+static int api_lighting_counts(myx_world *w, int *directional, int *point);
 static myx_material api_material_create(float r, float g, float b, int gouraud);
 static void api_material_set_texture(myx_material m, myx_texture t);
 static myx_texture api_texture_create(const uint8_t *rgba, int w, int h);
@@ -574,6 +602,36 @@ static void api_node_set_material(myx_node n, myx_material mat) {
     if (!n) return;
     m3_node_set_drawable((m3_node*)n, m3_node_mesh((m3_node*)n), (m3_material*)mat);
 }
+static void api_node_set_position(myx_node n, float x, float y, float z) {
+    if (n) m3_node_set_position((m3_node *)n, M3_VEC3(x, y, z));
+}
+static void api_node_get_position(const myx_node n, float out_xyz[3]) {
+    if (!out_xyz) return;
+    m3_vec3 p = M3_VEC3(0.0f, 0.0f, 0.0f);
+    if (n) m3_node_get_transform((const m3_node *)n, &p, nullptr, nullptr);
+    out_xyz[0] = p.x; out_xyz[1] = p.y; out_xyz[2] = p.z;
+}
+static void api_node_set_scale(myx_node n, float sx, float sy, float sz) {
+    if (!n) return;
+    m3_vec3 pos, scale; m3_quat rot;
+    m3_node_get_transform((m3_node *)n, &pos, &rot, &scale);
+    (void)scale;
+    m3_node_set_transform((m3_node *)n, pos, rot, M3_VEC3(sx, sy, sz));
+}
+static void api_node_set_euler(myx_node n, float pitch, float yaw, float roll) {
+    if (n) m3_node_set_rotation_euler((m3_node *)n, pitch, yaw, roll);
+}
+static int api_node_set_parent(myx_node n, myx_node parent) {
+    if (!n || !g_rt || !g_rt->world.scene) return 0;
+    m3_node *p = parent ? (m3_node *)parent : m3_scene_root(g_rt->world.scene);
+    if (!p) return 0;
+    /* m3_node_add_child detaches from the previous parent and returns parent. */
+    return m3_node_add_child(p, (m3_node *)n) ? 1 : 0;
+}
+static myx_node api_world_find_node(myx_world *w, const char *name) {
+    if (!w || !w->scene || !name || !*name) return nullptr;
+    return (myx_node)m3_scene_find(w->scene, name);
+}
 
 static myx_mesh api_mesh_box(float w, float h, float d) {
     if (!g_rt) return nullptr;
@@ -587,6 +645,193 @@ static myx_mesh api_mesh_plane(float w, float d) {
     m3_mesh *m = m3_mesh_plane(w, d);
     if (m) g_rt->world.meshes.push_back(m);
     return (myx_mesh)m;
+}
+
+/* ------------------------- procedural primitives ------------------------- */
+/* All builders create positions, outward normals, UVs and CCW triangles and
+ * are centred at the origin with +Y up. Segment counts are clamped. */
+struct PrimVerts {
+    std::vector<m3_vec3> pos, nrm;
+    std::vector<float> uv;
+    std::vector<uint32_t> idx;
+    uint32_t add(float px, float py, float pz, float nx, float ny, float nz, float u, float v) {
+        pos.push_back(M3_VEC3(px, py, pz));
+        nrm.push_back(M3_VEC3(nx, ny, nz));
+        uv.push_back(u); uv.push_back(v);
+        return (uint32_t)pos.size() - 1;
+    }
+};
+static m3_mesh *finish_prim(PrimVerts &p) {
+    if (p.pos.empty() || p.pos.size() != p.nrm.size() || p.uv.size() != p.pos.size() * 2 ||
+        p.idx.empty() || (p.idx.size() % 3) != 0)
+        return nullptr;
+    m3_mesh_desc desc = {};
+    desc.positions = p.pos.data();
+    desc.normals = p.nrm.data();
+    desc.uvs = p.uv.data();
+    desc.indices = p.idx.data();
+    desc.vertex_count = p.pos.size();
+    desc.index_count = p.idx.size();
+    return m3_mesh_create_with_uvs(&desc);
+}
+static int clamp_int(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+static m3_mesh *build_sphere_mesh(float radius, int segments, int rings) {
+    if (!(radius > 0.0f) || !std::isfinite(radius)) return nullptr;
+    int S = clamp_int(segments, 3, 170), R = clamp_int(rings, 2, 128);
+    PrimVerts p;
+    for (int i = 0; i <= R; i++) {
+        float theta = 3.14159265358979f * (float)i / (float)R;
+        float y = std::cos(theta), rr = std::sin(theta);
+        for (int j = 0; j <= S; j++) {
+            float phi = 6.28318530717959f * (float)j / (float)S;
+            float nx = rr * std::cos(phi), ny = y, nz = rr * std::sin(phi);
+            p.add(radius * nx, radius * ny, radius * nz, nx, ny, nz,
+                  (float)j / (float)S, (float)i / (float)R);
+        }
+    }
+    for (int i = 0; i < R; i++)
+        for (int j = 0; j < S; j++) {
+            uint32_t a = (uint32_t)(i * (S + 1) + j), b = a + (uint32_t)(S + 1);
+            p.idx.push_back(a); p.idx.push_back(a + 1); p.idx.push_back(b);
+            p.idx.push_back(a + 1); p.idx.push_back(b + 1); p.idx.push_back(b);
+        }
+    return finish_prim(p);
+}
+
+static m3_mesh *build_cylinder_mesh(float radius, float height, int segments) {
+    if (!(radius > 0.0f) || !(height > 0.0f) || !std::isfinite(radius) || !std::isfinite(height))
+        return nullptr;
+    int S = clamp_int(segments, 3, 256);
+    float hy = height * 0.5f;
+    PrimVerts p;
+    /* side (smooth normals) */
+    for (int j = 0; j <= S; j++) {
+        float phi = 6.28318530717959f * (float)j / (float)S;
+        float cx = std::cos(phi), cz = std::sin(phi);
+        p.add(radius * cx, hy, radius * cz, cx, 0.0f, cz, (float)j / (float)S, 0.0f);
+        p.add(radius * cx, -hy, radius * cz, cx, 0.0f, cz, (float)j / (float)S, 1.0f);
+    }
+    for (int j = 0; j < S; j++) {
+        uint32_t top = (uint32_t)(j * 2), bot = top + 1;
+        uint32_t top2 = top + 2, bot2 = bot + 2;
+        p.idx.push_back(top); p.idx.push_back(top2); p.idx.push_back(bot);
+        p.idx.push_back(top2); p.idx.push_back(bot2); p.idx.push_back(bot);
+    }
+    /* top cap (+Y) and bottom cap (-Y), each with its own vertices */
+    uint32_t tc = p.add(0.0f, hy, 0.0f, 0.0f, 1.0f, 0.0f, 0.5f, 0.5f);
+    uint32_t tb = (uint32_t)p.pos.size();
+    for (int j = 0; j <= S; j++) {
+        float phi = 6.28318530717959f * (float)j / (float)S;
+        float cx = std::cos(phi), cz = std::sin(phi);
+        p.add(radius * cx, hy, radius * cz, 0.0f, 1.0f, 0.0f, 0.5f + 0.5f * cx, 0.5f + 0.5f * cz);
+    }
+    for (int j = 0; j < S; j++) {
+        p.idx.push_back(tc); p.idx.push_back(tb + (uint32_t)j + 1); p.idx.push_back(tb + (uint32_t)j);
+    }
+    uint32_t bc = p.add(0.0f, -hy, 0.0f, 0.0f, -1.0f, 0.0f, 0.5f, 0.5f);
+    uint32_t bb = (uint32_t)p.pos.size();
+    for (int j = 0; j <= S; j++) {
+        float phi = 6.28318530717959f * (float)j / (float)S;
+        float cx = std::cos(phi), cz = std::sin(phi);
+        p.add(radius * cx, -hy, radius * cz, 0.0f, -1.0f, 0.0f, 0.5f + 0.5f * cx, 0.5f - 0.5f * cz);
+    }
+    for (int j = 0; j < S; j++) {
+        p.idx.push_back(bc); p.idx.push_back(bb + (uint32_t)j); p.idx.push_back(bb + (uint32_t)j + 1);
+    }
+    return finish_prim(p);
+}
+
+static m3_mesh *build_cone_mesh(float base_radius, float height, int segments) {
+    if (!(base_radius > 0.0f) || !(height > 0.0f) || !std::isfinite(base_radius) ||
+        !std::isfinite(height))
+        return nullptr;
+    int S = clamp_int(segments, 3, 256);
+    float hy = height * 0.5f;
+    float slope_len = std::sqrt(height * height + base_radius * base_radius);
+    PrimVerts p;
+    /* side: one triangle per segment; apex gets the mid-angle normal */
+    for (int j = 0; j < S; j++) {
+        float p0 = 6.28318530717959f * (float)j / (float)S;
+        float p1 = 6.28318530717959f * (float)(j + 1) / (float)S;
+        float pm = (p0 + p1) * 0.5f;
+        float c0 = std::cos(p0), s0 = std::sin(p0);
+        float c1 = std::cos(p1), s1 = std::sin(p1);
+        float cm = std::cos(pm), sm = std::sin(pm);
+        uint32_t a = p.add(base_radius * c0, -hy, base_radius * s0,
+                            c0 * height / slope_len, base_radius / slope_len, s0 * height / slope_len,
+                            (float)j / (float)S, 1.0f);
+        p.add(0.0f, hy, 0.0f,
+              cm * height / slope_len, base_radius / slope_len, sm * height / slope_len,
+              ((float)j + 0.5f) / (float)S, 0.0f);
+        uint32_t b = p.add(base_radius * c1, -hy, base_radius * s1,
+                           c1 * height / slope_len, base_radius / slope_len, s1 * height / slope_len,
+                           (float)(j + 1) / (float)S, 1.0f);
+        p.idx.push_back(a); p.idx.push_back(a + 1); p.idx.push_back(b);
+    }
+    /* base cap (-Y) */
+    uint32_t bc = p.add(0.0f, -hy, 0.0f, 0.0f, -1.0f, 0.0f, 0.5f, 0.5f);
+    uint32_t ring = (uint32_t)p.pos.size();
+    for (int j = 0; j <= S; j++) {
+        float phi = 6.28318530717959f * (float)j / (float)S;
+        float cx = std::cos(phi), cz = std::sin(phi);
+        p.add(base_radius * cx, -hy, base_radius * cz, 0.0f, -1.0f, 0.0f,
+              0.5f + 0.5f * cx, 0.5f - 0.5f * cz);
+    }
+    for (int j = 0; j < S; j++) {
+        p.idx.push_back(bc); p.idx.push_back(ring + (uint32_t)j); p.idx.push_back(ring + (uint32_t)j + 1);
+    }
+    return finish_prim(p);
+}
+
+static m3_mesh *build_torus_mesh(float major_radius, float minor_radius,
+                                 int major_segments, int minor_segments) {
+    if (!(major_radius > 0.0f) || !(minor_radius > 0.0f) || !std::isfinite(major_radius) ||
+        !std::isfinite(minor_radius))
+        return nullptr;
+    int M = clamp_int(major_segments, 3, 256), N = clamp_int(minor_segments, 3, 128);
+    PrimVerts p;
+    for (int i = 0; i <= M; i++) {
+        float u = 6.28318530717959f * (float)i / (float)M;
+        float cu = std::cos(u), su = std::sin(u);
+        for (int j = 0; j <= N; j++) {
+            float v = 6.28318530717959f * (float)j / (float)N;
+            float cv = std::cos(v), sv = std::sin(v);
+            float nx = cv * cu, ny = sv, nz = cv * su;
+            p.add((major_radius + minor_radius * cv) * cu, minor_radius * sv,
+                  (major_radius + minor_radius * cv) * su,
+                  nx, ny, nz, (float)i / (float)M, (float)j / (float)N);
+        }
+    }
+    for (int i = 0; i < M; i++)
+        for (int j = 0; j < N; j++) {
+            uint32_t a = (uint32_t)(i * (N + 1) + j), b = a + (uint32_t)(N + 1);
+            p.idx.push_back(a); p.idx.push_back(a + 1); p.idx.push_back(b);
+            p.idx.push_back(b); p.idx.push_back(a + 1); p.idx.push_back(b + 1);
+        }
+    return finish_prim(p);
+}
+
+static myx_mesh finish_world_mesh(m3_mesh *m) {
+    if (!m || !g_rt) { if (m) m3_mesh_destroy(m); return nullptr; }
+    g_rt->world.meshes.push_back(m);
+    return (myx_mesh)m;
+}
+static myx_mesh api_mesh_sphere(float radius, int segments, int rings) {
+    if (!g_rt) return nullptr;
+    return finish_world_mesh(build_sphere_mesh(radius, segments, rings));
+}
+static myx_mesh api_mesh_cylinder(float radius, float height, int segments) {
+    if (!g_rt) return nullptr;
+    return finish_world_mesh(build_cylinder_mesh(radius, height, segments));
+}
+static myx_mesh api_mesh_cone(float base_radius, float height, int segments) {
+    if (!g_rt) return nullptr;
+    return finish_world_mesh(build_cone_mesh(base_radius, height, segments));
+}
+static myx_mesh api_mesh_torus(float major_radius, float minor_radius, int major_segments, int minor_segments) {
+    if (!g_rt) return nullptr;
+    return finish_world_mesh(build_torus_mesh(major_radius, minor_radius, major_segments, minor_segments));
 }
 
 static myx_material api_material_create(float r, float g, float b, int gouraud) {
@@ -609,6 +854,32 @@ static void api_material_set_texture(myx_material m, myx_texture t) {
         return; /* keep the previous binding if bookkeeping cannot grow */
     }
     m3_material_set_texture(material, texture->tex);
+}
+static myx_material api_material_create_ex(float r, float g, float b, int shading_mode, float opacity) {
+    if (!g_rt) return nullptr;
+    m3_shading_mode mode = M3_SHADING_FLAT;
+    if (shading_mode == MYX_SHADING_GOURAUD) mode = M3_SHADING_GOURAUD;
+    else if (shading_mode == MYX_SHADING_UNLIT) mode = M3_SHADING_UNLIT;
+    m3_material *m = m3_material_create(M3_VEC3(r, g, b), mode);
+    if (!m) return nullptr;
+    if (std::isfinite(opacity) && opacity < 1.0f) {
+        float o = opacity < 0.0f ? 0.0f : opacity;
+        if (m3_material_set_opacity(m, o)) m3_material_set_blend_mode(m, M3_BLEND_ALPHA);
+    }
+    g_rt->world.materials.push_back(m);
+    return (myx_material)m;
+}
+static int api_material_set_opacity(myx_material m, float opacity) {
+    if (!m || !std::isfinite(opacity) || opacity < 0.0f || opacity > 1.0f) return 0;
+    m3_material *material = (m3_material *)m;
+    if (!m3_material_set_opacity(material, opacity)) return 0;
+    m3_material_set_blend_mode(material, opacity < 1.0f ? M3_BLEND_ALPHA : M3_BLEND_OPAQUE);
+    return 1;
+}
+static int api_material_set_blend(myx_material m, int alpha_blend) {
+    if (!m) return 0;
+    m3_material_set_blend_mode((m3_material *)m, alpha_blend ? M3_BLEND_ALPHA : M3_BLEND_OPAQUE);
+    return 1;
 }
 static bool rgba_byte_size(int w, int h, size_t *out_size) {
     if (w <= 0 || h <= 0 || !out_size) return false;
@@ -668,6 +939,23 @@ static void api_texture_update(myx_texture t, const uint8_t *rgba, int w, int h)
         if (b.second == tw) m3_material_set_texture(b.first, tw->tex);
 }
 
+static myx_texture api_texture_create_png(const void *bytes, size_t length) {
+    if (!g_rt || !bytes || length == 0) return nullptr;
+    int w = 0, h = 0;
+    uint8_t *rgba = myx_png_decode(bytes, length, &w, &h);
+    if (!rgba) return nullptr;
+    myx_texture t = api_texture_create(rgba, w, h);
+    free(rgba);
+    return t;
+}
+static int api_texture_size(const myx_texture t, int *w, int *h) {
+    if (!t || !g_rt) return 0;
+    TextureWrap *tw = (TextureWrap *)t;
+    if (w) *w = tw->w;
+    if (h) *h = tw->h;
+    return 1;
+}
+
 static void api_camera_perspective(float fov_y_deg, float aspect, float near, float far) {
     if (!g_rt || !g_rt->world.camera) return;
     m3_camera_set_fov(g_rt->world.camera, fov_y_deg);
@@ -679,6 +967,39 @@ static void api_camera_look_at(float ex,float ey,float ez, float tx,float ty,flo
     m3_camera_look_at(g_rt->world.camera, M3_VEC3(ex,ey,ez), M3_VEC3(tx,ty,tz), M3_VEC3(ux,uy,uz));
     m3_vec3 p=m3_camera_position(g_rt->world.camera); m3_quat q=m3_camera_rotation(g_rt->world.camera);
     myx::CameraState c; c.position={p.x,p.y,p.z}; c.rotation_xyzw[0]=q.x;c.rotation_xyzw[1]=q.y;c.rotation_xyzw[2]=q.z;c.rotation_xyzw[3]=q.w;c.valid=true;
+    g_rt->input.set_camera(c);
+}
+
+static void api_camera_set_position(float x, float y, float z) {
+    if (!g_rt || !g_rt->world.camera) return;
+    m3_camera_set_position(g_rt->world.camera, M3_VEC3(x, y, z));
+}
+static void api_camera_get_position(float out_xyz[3]) {
+    if (!out_xyz) return;
+    if (!g_rt || !g_rt->world.camera) { out_xyz[0] = out_xyz[1] = out_xyz[2] = 0.0f; return; }
+    m3_vec3 p = m3_camera_position(g_rt->world.camera);
+    out_xyz[0] = p.x; out_xyz[1] = p.y; out_xyz[2] = p.z;
+}
+static void api_camera_set_fov(float fov_y_deg) {
+    if (g_rt && g_rt->world.camera) m3_camera_set_fov(g_rt->world.camera, fov_y_deg);
+}
+static void api_camera_orbit(float tx, float ty, float tz, float distance, float yaw, float pitch) {
+    if (!g_rt || !g_rt->world.camera) return;
+    if (!std::isfinite(distance) || distance < 0.01f) distance = 0.01f;
+    if (pitch > 1.55f) pitch = 1.55f;
+    if (pitch < -1.55f) pitch = -1.55f;
+    if (!std::isfinite(yaw)) yaw = 0.0f;
+    float cp = std::cos(pitch);
+    float ex = tx + distance * std::sin(yaw) * cp;
+    float ey = ty + distance * std::sin(pitch);
+    float ez = tz + distance * std::cos(yaw) * cp;
+    m3_camera_look_at(g_rt->world.camera, M3_VEC3(ex, ey, ez), M3_VEC3(tx, ty, tz),
+                      M3_VEC3(0.0f, 1.0f, 0.0f));
+    m3_vec3 p = m3_camera_position(g_rt->world.camera);
+    m3_quat q = m3_camera_rotation(g_rt->world.camera);
+    myx::CameraState c; c.position = {p.x, p.y, p.z};
+    c.rotation_xyzw[0] = q.x; c.rotation_xyzw[1] = q.y;
+    c.rotation_xyzw[2] = q.z; c.rotation_xyzw[3] = q.w; c.valid = true;
     g_rt->input.set_camera(c);
 }
 
@@ -1444,6 +1765,45 @@ static int api_decal_count(myx_world *w) {
 }
 
 
+static int api_lighting_set_point(myx_world *w, int index, float x, float y, float z, float r, float g, float b) {
+    if (!w || index < 0 || (size_t)index >= w->light.point_count) return 0;
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
+        !std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b)) return 0;
+    m3_point_light &l = w->light.point[index];
+    l.position = M3_VEC3(x, y, z);
+    l.color = M3_VEC3(r, g, b);
+    return 1;
+}
+static int api_lighting_set_directional(myx_world *w, int index, float dx, float dy, float dz, float r, float g, float b) {
+    if (!w || index < 0 || (size_t)index >= w->light.directional_count) return 0;
+    if (!std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(dz) ||
+        !std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b)) return 0;
+    m3_vec3 dir = M3_VEC3(0.0f, 0.0f, 0.0f);
+    if (!m3_vec3_normalize(M3_VEC3(dx, dy, dz), &dir)) return 0;
+    if (!std::isfinite(dir.x) || !std::isfinite(dir.y) || !std::isfinite(dir.z) ||
+        (dir.x == 0.0f && dir.y == 0.0f && dir.z == 0.0f)) return 0;
+    w->light.directional[index].direction = dir;
+    w->light.directional[index].color = M3_VEC3(r, g, b);
+    return 1;
+}
+static int api_lighting_counts(myx_world *w, int *directional, int *point) {
+    if (!w) return 0;
+    if (directional) *directional = (int)w->light.directional_count;
+    if (point) *point = (int)w->light.point_count;
+    return 1;
+}
+
+static int api_get_frame_stats(myx_frame_stats *out) {
+    if (!g_rt || !out || out->struct_size != sizeof(myx_frame_stats)) return 0;
+    out->frame_number = g_rt->frame_number;
+    out->elapsed_seconds = runtime_monotonic(g_rt) - g_rt->start_time;
+    out->delta_seconds = (float)g_rt->frame_delta;
+    out->update_ms = g_rt->last_update_ms;
+    out->render_ms = g_rt->last_render_ms;
+    out->visible_pixels = g_rt->last_visible;
+    return 1;
+}
+
 static int api_present(void) {
     if (!g_rt || !g_rt->renderer) return -1;
     g_rt->renderer->set_scene(g_rt->world.scene);
@@ -1451,7 +1811,9 @@ static int api_present(void) {
     g_rt->renderer->set_lighting(&g_rt->world.light);
     g_rt->renderer->set_skybox(g_rt->world.skybox);
     if (g_rt->world.scene) g_rt->renderer->decals().set_scene(g_rt->world.scene);
-    return g_rt->renderer->render();
+    int visible = g_rt->renderer->render();
+    g_rt->last_visible = visible;
+    return visible;
 }
 static double api_get_time(void) {
     if (!g_rt) return 0.0;
@@ -1500,6 +1862,29 @@ myx_runtime *myx_runtime_create(const char *save_root, const char *active_char_d
     a.get_part_skin = api_get_part_skin;
     a.character_get_body_shape = api_character_get_body_shape;
     a.character_set_body_shape = api_character_set_body_shape;
+    a.material_create_ex = api_material_create_ex;
+    a.material_set_opacity = api_material_set_opacity;
+    a.material_set_blend = api_material_set_blend;
+    a.mesh_sphere = api_mesh_sphere;
+    a.mesh_cylinder = api_mesh_cylinder;
+    a.mesh_cone = api_mesh_cone;
+    a.mesh_torus = api_mesh_torus;
+    a.texture_create_png = api_texture_create_png;
+    a.texture_size = api_texture_size;
+    a.node_set_position = api_node_set_position;
+    a.node_get_position = api_node_get_position;
+    a.node_set_scale = api_node_set_scale;
+    a.node_set_euler = api_node_set_euler;
+    a.node_set_parent = api_node_set_parent;
+    a.world_find_node = api_world_find_node;
+    a.camera_set_position = api_camera_set_position;
+    a.camera_get_position = api_camera_get_position;
+    a.camera_set_fov = api_camera_set_fov;
+    a.camera_orbit = api_camera_orbit;
+    a.get_frame_stats = api_get_frame_stats;
+    a.lighting_set_point = api_lighting_set_point;
+    a.lighting_set_directional = api_lighting_set_directional;
+    a.lighting_counts = api_lighting_counts;
     a.input_get_move = api_input_get_move;
     a.input_is_down = api_input_is_down;
     a.save_open = api_save_open;
@@ -1718,6 +2103,7 @@ int myx_runtime_tick(myx_runtime *rt, myx_game_entry_info *entry, void *user, do
         m3_vec3 p=m3_camera_position(rt->world.camera); m3_quat q=m3_camera_rotation(rt->world.camera);
         myx::CameraState c; c.position={p.x,p.y,p.z}; c.rotation_xyzw[0]=q.x;c.rotation_xyzw[1]=q.y;c.rotation_xyzw[2]=q.z;c.rotation_xyzw[3]=q.w;c.valid=true; rt->input.set_camera(c);
     }
+    double t0 = runtime_monotonic(rt);
     if (entry->on_update) entry->on_update(user, &rt->api, rt->frame_delta);
     /* Automatic physics: after gameplay mutations, before anything renders, so
      * the whole frame (rendering, raycasts in on_render) sees current transforms. */
@@ -1728,8 +2114,13 @@ int myx_runtime_tick(myx_runtime *rt, myx_game_entry_info *entry, void *user, do
     if (rt->renderer && rt->world.effects_manual_frame != rt->frame_number)
         rt->renderer->update_effects((float)rt->frame_delta);
     rt->world.effects_manual_frame = 0;
+    double t1 = runtime_monotonic(rt);
     if (entry->on_render) entry->on_render(user, &rt->api);
-    return api_present();
+    int visible = api_present();
+    double t2 = runtime_monotonic(rt);
+    rt->last_update_ms = (float)((t1 - t0) * 1000.0);
+    rt->last_render_ms = (float)((t2 - t1) * 1000.0);
+    return visible;
 }
 
 int myx_runtime_present(myx_runtime *rt) { (void)rt; return api_present(); }

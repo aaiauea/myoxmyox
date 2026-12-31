@@ -87,7 +87,8 @@ int submit(myx_2d *r, Shape shape, myx_2d_rect b, float thickness, uint32_t colo
            std::shared_ptr<const Texture> image = {}, myx_2d_uv uv = {}, int filter = 0) {
     if (!active(r) || !std::isfinite(b.x) || !std::isfinite(b.y) || !std::isfinite(b.w) ||
         !std::isfinite(b.h) ||
-        (shape != Shape::Line && shape != Shape::Circle && (b.w <= 0 || b.h <= 0)) ||
+        (shape != Shape::Line && shape != Shape::Circle && shape != Shape::Ring &&
+         (b.w <= 0 || b.h <= 0)) ||
         !std::isfinite(thickness) || thickness <= 0)
         return -1;
     try {
@@ -106,6 +107,23 @@ int line(myx_2d *r, float x, float y, float u, float v, float t, uint32_t c) {
 }
 int circle(myx_2d *r, float x, float y, float radius, uint32_t c) {
     return submit(r, Shape::Circle, {x, y, 0, 0}, radius, c);
+}
+int gradient(myx_2d *r, myx_2d_rect b, uint32_t top, uint32_t bottom) {
+    int rc = submit(r, Shape::Gradient, b, 1, top);
+    if (rc == 0) r->commands.back().color2 = bottom;
+    return rc;
+}
+int rounded(myx_2d *r, myx_2d_rect b, float radius, uint32_t c) {
+    if (!std::isfinite(radius) || radius < 0)
+        return -1;
+    int rc = submit(r, Shape::Rounded, b, 1, c);
+    if (rc == 0) r->commands.back().aux = radius;
+    return rc;
+}
+int ring(myx_2d *r, float x, float y, float radius, float thickness, uint32_t c) {
+    if (!std::isfinite(radius) || !std::isfinite(thickness) || radius <= 0 || thickness <= 0)
+        return -1;
+    return submit(r, Shape::Ring, {x, y, radius, 0}, thickness, c);
 }
 uint32_t texture_create(myx_2d *r, const uint8_t *p, int w, int h) {
     if (!r || !p || !r->next || w <= 0 || h <= 0 || w > 8192 || h > 8192)
@@ -204,6 +222,9 @@ const myx_2d_api *myx_2d_get_api() {
                                    release,
                                    sprite,
                                    measure,
-                                   text};
+                                   text,
+                                   gradient,
+                                   rounded,
+                                   ring};
     return &api;
 }
