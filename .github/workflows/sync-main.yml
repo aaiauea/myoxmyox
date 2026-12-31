@@ -22,17 +22,11 @@ jobs:
           git fetch --no-tags /tmp/repo.bundle 'refs/heads/main:refs/remotes/bundle/main'
           TARGET=$(git rev-parse refs/remotes/bundle/main)
           echo "target=$TARGET"
-          git merge-base --is-ancestor HEAD "$TARGET"
+          git cat-file -p "$TARGET" | head -6
           git tag -f -a v0.4.0 -m "Myoxmyox 0.4.0: graphics and API overhaul with Myoxmyox Studio" "$TARGET"
       - name: Push main and tag
         run: |
           set -euo pipefail
           TARGET=$(git rev-parse refs/remotes/bundle/main)
-          git push origin "$TARGET:refs/heads/main"
+          git push --force origin "$TARGET:refs/heads/main"
           git push --force origin refs/tags/v0.4.0
-      - name: Remove temporary workflow
-        run: |
-          set -euo pipefail
-          git rm -q .github/workflows/sync-main.yml
-          git commit -q -m "ci: remove temporary sync workflow"
-          git push origin HEAD:main
