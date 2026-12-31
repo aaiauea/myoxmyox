@@ -350,31 +350,61 @@ static m3_mesh *build_box_mesh(float w, float h, float d) {
 }
 
 /* ----------------------------- character model ----------------------------- */
-/* Build a six-part humanoid + hat into the world's scene. Returns the root node. */
+/* Build a six-part humanoid + hat into the world's scene. Returns the root node.
+ * The character's body shape (height, width, depth, head, arms, legs) scales
+ * the parts around a ground point at y=0; `scale` is the height in world
+ * units for a body with height=1.0. */
 static myx_node api_build_character_model(myx_world *w, const myx_character *c, float scale) {
     if (!g_rt || !w || !w->scene || !c) return nullptr;
     myx_world *world = &g_rt->world;
     float s = scale / 1.8f; /* base humanoid is ~1.8 units tall */
+    if (!(s > 0.0f)) return nullptr;
+
+    myx_body_shape body;
+    myx_character_get_body_shape(c, &body);
+    const float H = body.height;
+    const float W = body.width;
+    const float D = body.depth;
+    const float HD = body.head;
+
+    /* Vertical stack from the ground up: legs -> torso -> head. */
+    const float leg_h   = 0.70f * s * H * body.legs;
+    const float torso_h = 0.70f * s * H;
+    const float arm_h   = 0.60f * s * H * body.arms;
+    const float head_sz = 0.42f * s * H * HD;
+    const float torso_w = 0.60f * s * W;
+    const float torso_d = 0.30f * s * D;
+    const float arm_w   = 0.18f * s * W;
+    const float arm_d   = 0.18f * s * D;
+    const float leg_w   = 0.22f * s * W;
+    const float leg_d   = 0.22f * s * D;
+    const float torso_y = leg_h + torso_h * 0.5f;
+    const float head_y  = leg_h + torso_h + head_sz * 0.5f;
+    const float head_top = leg_h + torso_h + head_sz;
+    const float arm_y   = leg_h + torso_h - arm_h * 0.5f; /* hangs from shoulder */
+    const float arm_x   = torso_w * 0.5f + arm_w * 0.5f + 0.03f * s * W;
+    const float leg_y   = leg_h * 0.5f;
+    const float leg_x   = 0.15f * s * W;
 
     m3_node *root = m3_scene_add_node(w->scene, "character");
     if (!root) return nullptr;
 
     const char *part_names[6] = { "head","torso","left_arm","right_arm","left_leg","right_leg" };
     float part_pos[6][3] = {
-        {0.0f,        1.50f*s, 0.0f},  /* head */
-        {0.0f,        0.90f*s, 0.0f},  /* torso */
-        {-0.42f*s,    0.95f*s, 0.0f},  /* left arm */
-        { 0.42f*s,    0.95f*s, 0.0f},  /* right arm */
-        {-0.15f*s,    0.35f*s, 0.0f},  /* left leg */
-        { 0.15f*s,    0.35f*s, 0.0f},  /* right leg */
+        {0.0f,       head_y, 0.0f},   /* head */
+        {0.0f,       torso_y, 0.0f},  /* torso */
+        {-arm_x,     arm_y, 0.0f},    /* left arm */
+        { arm_x,     arm_y, 0.0f},    /* right arm */
+        {-leg_x,     leg_y, 0.0f},    /* left leg */
+        { leg_x,     leg_y, 0.0f},    /* right leg */
     };
     float part_size[6][3] = {
-        {0.42f*s,0.42f*s,0.42f*s},
-        {0.60f*s,0.70f*s,0.30f*s},
-        {0.18f*s,0.60f*s,0.18f*s},
-        {0.18f*s,0.60f*s,0.18f*s},
-        {0.22f*s,0.70f*s,0.22f*s},
-        {0.22f*s,0.70f*s,0.22f*s},
+        {head_sz, head_sz, head_sz},
+        {torso_w, torso_h, torso_d},
+        {arm_w, arm_h, arm_d},
+        {arm_w, arm_h, arm_d},
+        {leg_w, leg_h, leg_d},
+        {leg_w, leg_h, leg_d},
     };
 
     for (int p = 0; p < 6; p++) {
@@ -402,33 +432,92 @@ static myx_node api_build_character_model(myx_world *w, const myx_character *c, 
         m3_node_set_drawable(node, mesh, mat);
     }
 
-    /* hat */
+    /* Hat: scales with the head (height x head size) and sits on its top. */
     myx_hat hat = myx_character_hat(c);
     float tint[3]; myx_character_hat_tint(c, tint);
+    const float hs = s * H * HD; /* head size factor, 0.42*hs = head edge */
     if (hat == MYX_HAT_COWBOY) {
         m3_material *mat = m3_material_create(M3_VEC3(0.55f*tint[0],0.36f*tint[1],0.18f*tint[2]), M3_SHADING_FLAT);
         world->materials.push_back(mat);
-        m3_mesh *crown = build_box_mesh(0.42f*s, 0.30f*s, 0.42f*s);
-        m3_mesh *brim  = build_box_mesh(0.72f*s, 0.06f*s, 0.72f*s);
+        m3_mesh *crown = build_box_mesh(0.42f*hs, 0.30f*hs, 0.42f*hs);
+        m3_mesh *brim  = build_box_mesh(0.72f*hs, 0.06f*hs, 0.72f*hs);
         world->meshes.push_back(crown); world->meshes.push_back(brim);
         m3_node *n1 = m3_scene_add_node(w->scene, "hat_crown");
         m3_node_add_child(root, n1);
-        m3_node_set_position(n1, M3_VEC3(0, 1.71f*s + 0.15f*s, 0));
+        m3_node_set_position(n1, M3_VEC3(0, head_top + 0.15f*hs, 0));
         m3_node_set_drawable(n1, crown, mat);
         m3_node *n2 = m3_scene_add_node(w->scene, "hat_brim");
         m3_node_add_child(root, n2);
-        m3_node_set_position(n2, M3_VEC3(0, 1.71f*s, 0));
+        m3_node_set_position(n2, M3_VEC3(0, head_top, 0));
         m3_node_set_drawable(n2, brim, mat);
     } else if (hat == MYX_HAT_HEAD_CUBE) {
         /* Plain cube sitting on/around the head; tinted; overlaps the head skin. */
         m3_material *mat = m3_material_create(M3_VEC3(0.7f*tint[0],0.7f*tint[1],0.7f*tint[2]), M3_SHADING_FLAT);
         world->materials.push_back(mat);
-        m3_mesh *cube = build_box_mesh(0.46f*s, 0.46f*s, 0.46f*s);
+        m3_mesh *cube = build_box_mesh(0.46f*hs, 0.46f*hs, 0.46f*hs);
         world->meshes.push_back(cube);
         m3_node *n = m3_scene_add_node(w->scene, "hat_cube");
         m3_node_add_child(root, n);
-        m3_node_set_position(n, M3_VEC3(0, 1.50f*s, 0));
+        m3_node_set_position(n, M3_VEC3(0, head_y, 0));
         m3_node_set_drawable(n, cube, mat);
+    } else if (hat == MYX_HAT_TOP_HAT) {
+        /* Tall brimmed hat: dark crown + brim, tinted. */
+        m3_material *mat = m3_material_create(M3_VEC3(0.14f*tint[0],0.14f*tint[1],0.16f*tint[2]), M3_SHADING_FLAT);
+        world->materials.push_back(mat);
+        m3_mesh *crown = build_box_mesh(0.36f*hs, 0.52f*hs, 0.36f*hs);
+        m3_mesh *brim  = build_box_mesh(0.58f*hs, 0.06f*hs, 0.58f*hs);
+        m3_mesh *band  = build_box_mesh(0.38f*hs, 0.10f*hs, 0.38f*hs);
+        world->meshes.push_back(crown); world->meshes.push_back(brim); world->meshes.push_back(band);
+        m3_material *band_mat = m3_material_create(M3_VEC3(0.75f*tint[0],0.15f*tint[1],0.18f*tint[2]), M3_SHADING_FLAT);
+        world->materials.push_back(band_mat);
+        m3_node *n1 = m3_scene_add_node(w->scene, "hat_crown");
+        m3_node_add_child(root, n1);
+        m3_node_set_position(n1, M3_VEC3(0, head_top + 0.26f*hs, 0));
+        m3_node_set_drawable(n1, crown, mat);
+        m3_node *n2 = m3_scene_add_node(w->scene, "hat_brim");
+        m3_node_add_child(root, n2);
+        m3_node_set_position(n2, M3_VEC3(0, head_top + 0.03f*hs, 0));
+        m3_node_set_drawable(n2, brim, mat);
+        m3_node *n3 = m3_scene_add_node(w->scene, "hat_band");
+        m3_node_add_child(root, n3);
+        m3_node_set_position(n3, M3_VEC3(0, head_top + 0.08f*hs, 0));
+        m3_node_set_drawable(n3, band, band_mat);
+    } else if (hat == MYX_HAT_CAP) {
+        /* Baseball-style cap: dome on the head + visor in front (-Z is front). */
+        m3_material *mat = m3_material_create(M3_VEC3(0.85f*tint[0],0.20f*tint[1],0.20f*tint[2]), M3_SHADING_FLAT);
+        world->materials.push_back(mat);
+        m3_mesh *dome  = build_box_mesh(0.40f*hs, 0.16f*hs, 0.40f*hs);
+        m3_mesh *visor = build_box_mesh(0.34f*hs, 0.04f*hs, 0.22f*hs);
+        world->meshes.push_back(dome); world->meshes.push_back(visor);
+        m3_node *n1 = m3_scene_add_node(w->scene, "hat_dome");
+        m3_node_add_child(root, n1);
+        m3_node_set_position(n1, M3_VEC3(0, head_top + 0.08f*hs, 0));
+        m3_node_set_drawable(n1, dome, mat);
+        m3_node *n2 = m3_scene_add_node(w->scene, "hat_visor");
+        m3_node_add_child(root, n2);
+        m3_node_set_position(n2, M3_VEC3(0, head_top + 0.02f*hs, -0.27f*hs));
+        m3_node_set_drawable(n2, visor, mat);
+    } else if (hat == MYX_HAT_CROWN) {
+        /* Golden crown: a band plus four corner points, tinted gold. */
+        m3_material *mat = m3_material_create(M3_VEC3(0.95f*tint[0],0.78f*tint[1],0.20f*tint[2]), M3_SHADING_FLAT);
+        world->materials.push_back(mat);
+        m3_mesh *band = build_box_mesh(0.38f*hs, 0.14f*hs, 0.38f*hs);
+        world->meshes.push_back(band);
+        m3_node *nb = m3_scene_add_node(w->scene, "hat_band");
+        m3_node_add_child(root, nb);
+        m3_node_set_position(nb, M3_VEC3(0, head_top + 0.07f*hs, 0));
+        m3_node_set_drawable(nb, band, mat);
+        m3_mesh *point = build_box_mesh(0.10f*hs, 0.14f*hs, 0.10f*hs);
+        world->meshes.push_back(point);
+        const float px[4] = { -0.14f, 0.14f, -0.14f, 0.14f };
+        const float pz[4] = { -0.14f, -0.14f, 0.14f, 0.14f };
+        const char *pn[4] = { "hat_point_fl", "hat_point_fr", "hat_point_bl", "hat_point_br" };
+        for (int i = 0; i < 4; i++) {
+            m3_node *np = m3_scene_add_node(w->scene, pn[i]);
+            m3_node_add_child(root, np);
+            m3_node_set_position(np, M3_VEC3(px[i]*hs, head_top + 0.19f*hs, pz[i]*hs));
+            m3_node_set_drawable(np, point, mat);
+        }
     }
     return (myx_node)root;
 }
@@ -603,6 +692,21 @@ static int api_get_part_skin(const myx_character *c, int part, const uint8_t **o
     if (out_rgba) *out_rgba = skin;
     if (w) *w = MYX_SKIN_W;
     if (h) *h = MYX_SKIN_H;
+    return 1;
+}
+/* Body shape accessors for games. The setter edits the runtime-owned active
+ * character in place (clamped, undoable) and applies on the next
+ * build_character_model call. */
+static int api_character_get_body_shape(const myx_character *c, float out_shape[MYX_BODY_FIELDS]) {
+    if (!c || !out_shape) return 0;
+    myx_character_get_body_fields(c, out_shape);
+    return 1;
+}
+static int api_character_set_body_shape(const myx_character *c, float height, float width,
+                                        float depth, float head, float arms, float legs) {
+    if (!c) return 0;
+    float fields[MYX_BODY_FIELDS] = { height, width, depth, head, arms, legs };
+    myx_character_set_body_fields(const_cast<myx_character *>(c), fields);
     return 1;
 }
 
@@ -1394,6 +1498,8 @@ myx_runtime *myx_runtime_create(const char *save_root, const char *active_char_d
     a.get_active_character = api_get_active_character;
     a.build_character_model = api_build_character_model;
     a.get_part_skin = api_get_part_skin;
+    a.character_get_body_shape = api_character_get_body_shape;
+    a.character_set_body_shape = api_character_set_body_shape;
     a.input_get_move = api_input_get_move;
     a.input_is_down = api_input_is_down;
     a.save_open = api_save_open;

@@ -4,6 +4,7 @@
 /* test_display_specular.cpp - Myoxmyox runtime display/DPI, runtime resize and
  * specular material integration through the Game API -> Mini3 frame pipeline. */
 #include "myx_runtime.h"
+#include "myx_character.h"
 
 #include <cassert>
 #include <cmath>
@@ -130,6 +131,38 @@ int main() {
      * camera aspect for the new physical size (portrait). */
     assert(myx_runtime_resize(rt, 256, 512) == 0);
     assert(api->present() >= 0);
+
+    /* ---- character body-shape customization through the Game API ---- */
+    {
+        assert(api->character_get_body_shape && api->character_set_body_shape);
+        assert(myx_runtime_load_active_character(rt) == 0);
+        const myx_character *ch = api->get_active_character();
+        assert(ch);
+        float shape[6] = {0};
+        assert(api->character_get_body_shape(ch, shape) == 1);
+        assert(shape[0] == 1.0f && shape[1] == 1.0f && shape[5] == 1.0f); /* defaults */
+        assert(api->character_set_body_shape(ch, 1.6f, 0.8f, 1.1f, 1.3f, 0.9f, 1.2f) == 1);
+        assert(api->character_get_body_shape(ch, shape) == 1);
+        assert(shape[0] == 1.6f && shape[1] == 0.8f && shape[2] == 1.1f &&
+               shape[3] == 1.3f && shape[4] == 0.9f && shape[5] == 1.2f);
+        /* Out-of-range values clamp instead of failing. */
+        assert(api->character_set_body_shape(ch, 99.0f, -3.0f, 99.0f, 99.0f, 0.0f, 0.0f) == 1);
+        assert(api->character_get_body_shape(ch, shape) == 1);
+        assert(shape[0] == 2.0f && shape[1] == 0.5f && shape[2] == 1.8f &&
+               shape[3] == 2.0f && shape[4] == 0.5f && shape[5] == 0.5f);
+        assert(api->character_get_body_shape(nullptr, shape) == 0);
+        assert(api->character_set_body_shape(nullptr, 1, 1, 1, 1, 1, 1) == 0);
+        /* Short and tall models can be built from the same world. */
+        myx_world *cw = api->world_create();
+        assert(cw);
+        api->character_set_body_shape(ch, 0.5f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f);
+        myx_node short_model = api->build_character_model(cw, ch, 1.8f);
+        assert(short_model);
+        api->character_set_body_shape(ch, 2.0f, 1.3f, 1.2f, 1.5f, 1.4f, 1.3f);
+        myx_node tall_model = api->build_character_model(cw, ch, 1.8f);
+        assert(tall_model);
+        assert(api->present() >= 0);
+    }
 
     api->world_create(); /* replaces the previous world */
     myx_runtime_destroy(rt);

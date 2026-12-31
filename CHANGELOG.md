@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.1 (unreleased)
+
+- Character customization, Roblox-style: avatar body shape (`height`, `width`,
+  `depth`, `head`, `arms`, `legs`; defaults 1.0, clamped) stored on the
+  character, undoable, saved in character format v2 (v1 still loads), applied
+  by `build_character_model` so parts and hats scale from the ground up.
+- New hats: top hat, cap, crown (with the existing cowboy and head cube).
+- Game API tail: `character_get_body_shape`, `character_set_body_shape`.
+- Character C API: `myx_character_set_body_shape`, `_get_body_shape`,
+  `_set_body_fields`, `_get_body_fields`, `_set_height`,
+  `_default_body_shape`.
+- Host launcher: `--char-height/--char-width/--char-depth/--char-head/
+  --char-arms/--char-legs/--char-hat` overrides and a `Character:` printout.
+- Docs: `docs/character-customization.md`.
+
 ## 0.3.0
 
 - Mini3 dependency migrated from `45e4569` (0.1.0, 8 local patches) to

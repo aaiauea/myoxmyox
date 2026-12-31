@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <cmath>
 
 static int failures = 0;
 
@@ -199,12 +200,125 @@ int main(void) {
     /* future version */
     l = nullptr;
     buf[0] = 'M'; buf[1] = 'Y'; buf[2] = 'X'; buf[3] = 'C';
-    buf[4] = 2; buf[5] = 0;
+    buf[4] = 3; buf[5] = 0;
     rc = myx_character_load(buf, out_len, &l);
     CHECK(rc != 0 && l != nullptr, "future version rejected with default");
     if (l) myx_character_destroy(l);
     free(buf);
     myx_character_destroy(s);
+
+    /* --- body shape customization (Roblox-style avatar scaling) --- */
+    {
+        myx_character *b = myx_character_create("Body");
+        myx_body_shape def;
+        myx_character_default_body_shape(&def);
+        CHECK(def.height == 1.0f && def.width == 1.0f && def.depth == 1.0f &&
+              def.head == 1.0f && def.arms == 1.0f && def.legs == 1.0f, "body default all 1");
+        myx_body_shape bs;
+        myx_character_get_body_shape(b, &bs);
+        CHECK(bs.height == 1.0f && bs.head == 1.0f, "new character has default body");
+
+        myx_body_shape in = { 1.5f, 0.8f, 1.2f, 1.3f, 0.7f, 1.1f };
+        myx_character_set_body_shape(b, &in);
+        myx_character_get_body_shape(b, &bs);
+        CHECK(bs.height == 1.5f && bs.width == 0.8f && bs.depth == 1.2f &&
+              bs.head == 1.3f && bs.arms == 0.7f && bs.legs == 1.1f, "body shape set");
+
+        /* Clamping: too tall/short/wide are limited to the documented range. */
+        myx_body_shape wildbody = { 9.0f, -2.0f, 0.01f, 5.0f, 0.0f, 100.0f };
+        myx_character_set_body_shape(b, &wildbody);
+        myx_character_get_body_shape(b, &bs);
+        CHECK(bs.height == 2.0f && bs.width == 0.5f && bs.depth == 0.5f &&
+              bs.head == 2.0f && bs.arms == 0.5f && bs.legs == 2.0f, "body shape clamped");
+        float nan_body[MYX_BODY_FIELDS] = { NAN, 1.2f, 1.0f, 1.0f, 1.0f, 1.0f };
+        myx_character_set_body_fields(b, nan_body);
+        myx_character_get_body_fields(b, nan_body);
+        CHECK(nan_body[MYX_BODY_HEIGHT] == 1.0f && nan_body[MYX_BODY_WIDTH] == 1.2f,
+              "NaN body field falls back to default");
+
+        /* set_height convenience + undo/redo */
+        myx_character_set_height(b, 0.6f);
+        myx_character_get_body_shape(b, &bs);
+        CHECK(bs.height == 0.6f && bs.width == 1.2f, "set_height changes only height");
+        myx_character_undo(b);
+        myx_character_get_body_shape(b, &bs);
+        CHECK(bs.height == 1.0f, "undo restores body height");
+        myx_character_redo(b);
+        myx_character_get_body_shape(b, &bs);
+        CHECK(bs.height == 0.6f, "redo re-applies body height");
+
+        /* Reset returns the shape to default. */
+        myx_character_reset_all(b);
+        myx_character_get_body_shape(b, &bs);
+        CHECK(bs.height == 1.0f && bs.width == 1.0f && bs.legs == 1.0f, "reset restores body shape");
+
+        /* Round-trip body + new hats through serialization. */
+        myx_body_shape save_body = { 1.8f, 0.9f, 1.1f, 1.4f, 0.8f, 1.2f };
+        myx_character_set_body_shape(b, &save_body);
+        myx_character_set_hat(b, MYX_HAT_CROWN);
+        uint8_t *bb = (uint8_t *)malloc(myx_character_serialized_size());
+        size_t blen = 0;
+        CHECK(myx_character_save(b, bb, myx_character_serialized_size(), &blen) == 0, "save body");
+        myx_character *bl = nullptr;
+        CHECK(myx_character_load(bb, blen, &bl) == 0 && bl != nullptr, "load body");
+        if (bl) {
+            myx_character_get_body_shape(bl, &bs);
+            CHECK(bs.height == 1.8f && bs.width == 0.9f && bs.depth == 1.1f &&
+                  bs.head == 1.4f && bs.arms == 0.8f && bs.legs == 1.2f, "body round-trip");
+            CHECK(myx_character_hat(bl) == MYX_HAT_CROWN, "new hat round-trip");
+            myx_character_destroy(bl);
+        }
+        /* Every hat id is accepted by load (values 0..MYX_HAT_COUNT-1). */
+        for (int h = 0; h < MYX_HAT_COUNT; h++) {
+            myx_character_set_hat(b, (myx_hat)h);
+            CHECK(myx_character_save(b, bb, myx_character_serialized_size(), &blen) == 0, "save hat");
+            bl = nullptr;
+            CHECK(myx_character_load(bb, blen, &bl) == 0 && bl && myx_character_hat(bl) == (myx_hat)h,
+                  "hat id round-trip");
+            if (bl) myx_character_destroy(bl);
+        }
+        free(bb);
+
+        /* Version 1 payloads (no body shape) still load, with default body. */
+        myx_character *v1c = myx_character_create("Old");
+        myx_character_set_hat(v1c, MYX_HAT_COWBOY);
+        uint8_t *v2buf = (uint8_t *)malloc(myx_character_serialized_size());
+        size_t v2len = 0;
+        CHECK(myx_character_save(v1c, v2buf, myx_character_serialized_size(), &v2len) == 0, "save v2 for v1 test");
+        /* Build v1: header version=1, drop the 24-byte body, recompute CRC. */
+        size_t v1len = v2len - MYX_BODY_FIELDS * sizeof(float);
+        uint8_t *v1buf = (uint8_t *)malloc(v1len);
+        memcpy(v1buf, v2buf, 8 + 4 + 1 + 12 + MYX_PART_COUNT * MYX_SKIN_BYTES); /* header+name+hat+tint+skins */
+        v1buf[4] = 1; v1buf[5] = 0;
+        uint32_t crc = 0xFFFFFFFFu;
+        for (size_t i = 0; i < v1len - 4; i++) {
+            crc ^= v1buf[i];
+            for (int k = 0; k < 8; k++) crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+        }
+        crc = ~crc;
+        v1buf[v1len - 4] = (uint8_t)(crc & 0xFF);
+        v1buf[v1len - 3] = (uint8_t)((crc >> 8) & 0xFF);
+        v1buf[v1len - 2] = (uint8_t)((crc >> 16) & 0xFF);
+        v1buf[v1len - 1] = (uint8_t)((crc >> 24) & 0xFF);
+        myx_character *old = nullptr;
+        CHECK(myx_character_load(v1buf, v1len, &old) == 0 && old != nullptr, "v1 payload still loads");
+        if (old) {
+            CHECK(strcmp(myx_character_name(old), "Old") == 0, "v1 name");
+            CHECK(myx_character_hat(old) == MYX_HAT_COWBOY, "v1 hat");
+            myx_character_get_body_shape(old, &bs);
+            CHECK(bs.height == 1.0f && bs.width == 1.0f && bs.head == 1.0f, "v1 gets default body");
+            myx_character_destroy(old);
+        }
+        /* A v2 payload cut short by the body size is rejected (length mismatch). */
+        old = nullptr;
+        CHECK(myx_character_load(v2buf, v2len - MYX_BODY_FIELDS * sizeof(float), &old) != 0,
+              "short v2 payload rejected");
+        if (old) myx_character_destroy(old);
+        free(v1buf);
+        free(v2buf);
+        myx_character_destroy(v1c);
+        myx_character_destroy(b);
+    }
 
     /* --- clear_part --- */
     myx_character *cp = myx_character_create("CP");

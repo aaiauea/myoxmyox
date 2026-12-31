@@ -174,13 +174,49 @@ static bool extract_dependencies(const myx_package *pkg, const char *save_root,
     return true;
 }
 
+/* Character customization overrides for this run (harness/testing aid): the
+ * avatar body shape and hat are changed on the active character loaded from
+ * the character store. Not persisted. */
+struct char_options {
+    int body_set = 0;
+    myx_body_shape body = { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
+    int hat = -1; /* -1 keeps the stored hat */
+};
+
+static int parse_hat_name(const char *name) {
+    if (!name) return -1;
+    if (strcmp(name, "none") == 0) return MYX_HAT_NONE;
+    if (strcmp(name, "cowboy") == 0) return MYX_HAT_COWBOY;
+    if (strcmp(name, "head_cube") == 0) return MYX_HAT_HEAD_CUBE;
+    if (strcmp(name, "top_hat") == 0) return MYX_HAT_TOP_HAT;
+    if (strcmp(name, "cap") == 0) return MYX_HAT_CAP;
+    if (strcmp(name, "crown") == 0) return MYX_HAT_CROWN;
+    return -1;
+}
+
+static void apply_char_options(myx_runtime *rt, const char_options &co) {
+    if (!rt) return;
+    const myx_game_api *api = myx_runtime_api(rt);
+    if (!api || !api->get_active_character) return;
+    const myx_character *c = api->get_active_character();
+    if (!c) return;
+    if (co.body_set) myx_character_set_body_shape(const_cast<myx_character *>(c), &co.body);
+    if (co.hat >= 0) myx_character_set_hat(const_cast<myx_character *>(c), (myx_hat)co.hat);
+    myx_body_shape cur;
+    myx_character_get_body_shape(c, &cur);
+    printf("Character: hat=%d body h=%.2f w=%.2f d=%.2f head=%.2f arms=%.2f legs=%.2f\n",
+           (int)myx_character_hat(c), (double)cur.height, (double)cur.width,
+           (double)cur.depth, (double)cur.head, (double)cur.arms, (double)cur.legs);
+}
+
 /* Runs INSIDE the forked child: dlopen the game, drive the loop, exit.
  * Returns the child exit code (0 on success). */
 static int run_game_child(const char *lib_path, int frames, const char *out_png,
                           const char *save_root, const char *char_dir,
                           const char *game_id_for_log,
                           const std::vector<dep_load> &deps,
-                          int width, int height, float density) {
+                          int width, int height, float density,
+                          const char_options &co) {
     myx_runtime_install_crash_handler(game_id_for_log,
                                      (std::string(save_root) + "/crash.log").c_str());
 
@@ -218,6 +254,7 @@ static int run_game_child(const char *lib_path, int frames, const char *out_png,
     myx_runtime *rt = myx_runtime_create(save_root, char_dir);
     if (!rt) { dlclose(handle); return 4; }
     myx_runtime_load_active_character(rt);
+    apply_char_options(rt, co);
     myx_runtime_set_game_id(rt, entry->game_id ? entry->game_id : "game");
     if (width > 0 && height > 0) {
         if (myx_runtime_resize(rt, width, height) != 0)
@@ -280,7 +317,7 @@ static int run_game_child(const char *lib_path, int frames, const char *out_png,
 /* Parent side: validate + extract the package, fork, supervise the child. */
 static int run_game(const char *myxm_path, int frames, const char *out_png,
                     const char *save_root, const char *char_dir,
-                    int width, int height, float density) {
+                    int width, int height, float density, const char_options &co) {
     mkdir_one(save_root);
     mkdir_one(char_dir);
 
@@ -341,7 +378,7 @@ static int run_game(const char *myxm_path, int frames, const char *out_png,
         /* child: _exit so atexit handlers/destructors of the parent state are
          * not run twice */
         int rc = run_game_child(tmp.c_str(), frames, out_png, save_root, char_dir,
-                                game_id.c_str(), deps, width, height, density);
+                                game_id.c_str(), deps, width, height, density, co);
         _exit(rc);
     }
     int status = 0;
@@ -391,6 +428,8 @@ int main(int argc, char **argv) {
     int frames = 120, abi = MYX_HOST_ABI;
     int width = 0, height = 0;
     float density = 0.0f;
+    char_options co;
+    auto set_body_field = [&](int idx, float v) { co.body_set = 1; ((float *)&co.body)[idx] = v; };
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--run" && i + 1 < argc) { mode = "run"; target = argv[++i]; }
@@ -403,11 +442,25 @@ int main(int argc, char **argv) {
         else if (a == "--width" && i + 1 < argc) { width = atoi(argv[++i]); }
         else if (a == "--height" && i + 1 < argc) { height = atoi(argv[++i]); }
         else if (a == "--density" && i + 1 < argc) { density = (float)atof(argv[++i]); }
+        else if (a == "--char-height" && i + 1 < argc) { set_body_field(MYX_BODY_HEIGHT, (float)atof(argv[++i])); }
+        else if (a == "--char-width" && i + 1 < argc) { set_body_field(MYX_BODY_WIDTH, (float)atof(argv[++i])); }
+        else if (a == "--char-depth" && i + 1 < argc) { set_body_field(MYX_BODY_DEPTH, (float)atof(argv[++i])); }
+        else if (a == "--char-head" && i + 1 < argc) { set_body_field(MYX_BODY_HEAD, (float)atof(argv[++i])); }
+        else if (a == "--char-arms" && i + 1 < argc) { set_body_field(MYX_BODY_ARMS, (float)atof(argv[++i])); }
+        else if (a == "--char-legs" && i + 1 < argc) { set_body_field(MYX_BODY_LEGS, (float)atof(argv[++i])); }
+        else if (a == "--char-hat" && i + 1 < argc) {
+            int h = parse_hat_name(argv[++i]);
+            if (h < 0) { fprintf(stderr, "unknown hat name: %s\n", argv[i]); return 1; }
+            co.hat = h;
+        }
     }
-    if (mode == "run")    return run_game(target.c_str(), frames, out.c_str(), save_root.c_str(), char_dir.c_str(), width, height, density);
+    if (mode == "run")    return run_game(target.c_str(), frames, out.c_str(), save_root.c_str(), char_dir.c_str(), width, height, density, co);
     if (mode == "check")  return check_package(target.c_str(), abi);
     fprintf(stderr, "usage: host_launcher --run <game.myxm> [--frames N] [--out shot.png] [--save-root D] [--char-dir D]\n"
                     "                            [--width W --height H] [--density F]\n"
+                    "                            [--char-height H --char-width W --char-depth D]\n"
+                    "                            [--char-head S --char-arms A --char-legs L]\n"
+                    "                            [--char-hat none|cowboy|head_cube|top_hat|cap|crown]\n"
                     "       host_launcher --check <game.myxm> [--abi N]\n"
                     "exit codes: 0 ok, 1 usage, 2 io, 3 package rejected, 4 launch failure, 5 crashed, 6 game error\n");
     return 1;

@@ -444,6 +444,18 @@ struct myx_game_api {
     void (*material_set_specular)(myx_material m, float r, float g, float b);
     void (*material_set_specular_strength)(myx_material m, float strength);
     void (*material_set_shininess)(myx_material m, float shininess);
+
+    /* ---- character customization tail (check struct_size; Myoxmyox 0.3.1)
+     * Roblox-style avatar body shape. Each value is a multiplier around 1.0:
+     * height (overall, 0.5..2.0), width (0.5..1.8), depth (0.5..1.8),
+     * head (all axes, 0.5..2.0), arms (length, 0.5..2.0), legs (length,
+     * 0.5..2.0). Out-of-range values are clamped. The setter edits the
+     * runtime-owned active character (the pointer from get_active_character)
+     * and is undoable; call build_character_model again to rebuild the model.
+     * get_body_shape writes { height, width, depth, head, arms, legs }. */
+    int (*character_get_body_shape)(const myx_character *c, float out_shape[6]);
+    int (*character_set_body_shape)(const myx_character *c, float height, float width,
+                                    float depth, float head, float arms, float legs);
 };
 
 /* ---- game entry point ----

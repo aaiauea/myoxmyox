@@ -18,7 +18,7 @@
 # into myxmini3 and compile upstream regression tests selectively under tests/.
 
 cmake_minimum_required(VERSION 3.20)
-project(myoxmyox VERSION 0.3.0 LANGUAGES C CXX
+project(myoxmyox VERSION 0.3.1 LANGUAGES C CXX
         DESCRIPTION "Myoxmyox V0.1 - blocky-character game platform")
 
 set(CMAKE_C_STANDARD 11)

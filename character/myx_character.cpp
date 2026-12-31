@@ -11,7 +11,7 @@ namespace {
 
 constexpr uint16_t MYX_CHAR_MAGIC = 0x4D59; /* 'MY' */
 constexpr uint16_t MYX_CHAR_MAGIC2 = 0x5843; /* 'XC' -> "MYXC" */
-constexpr uint16_t MYX_CHAR_VERSION = 1;
+constexpr uint16_t MYX_CHAR_VERSION = 2; /* v2 adds body shape (6 floats) */
 constexpr int UNDO_DEPTH = 32;
 constexpr size_t MAX_NAME = 63;
 
@@ -42,8 +42,46 @@ struct Snapshot {
     uint8_t skins[MYX_PART_COUNT][MYX_SKIN_BYTES];
     myx_hat hat;
     float tint[3];
+    myx_body_shape body;
     char name[MAX_NAME + 1];
 };
+
+float clampf(float v, float lo, float hi) {
+    if (!(v == v)) return 1.0f; /* NaN -> default */
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+const float BODY_MIN[MYX_BODY_FIELDS] = { 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f };
+const float BODY_MAX[MYX_BODY_FIELDS] = { 2.0f, 1.8f, 1.8f, 2.0f, 2.0f, 2.0f };
+
+myx_body_shape clamp_body(const myx_body_shape &in) {
+    myx_body_shape out;
+    out.height = clampf(in.height, BODY_MIN[0], BODY_MAX[0]);
+    out.width  = clampf(in.width,  BODY_MIN[1], BODY_MAX[1]);
+    out.depth  = clampf(in.depth,  BODY_MIN[2], BODY_MAX[2]);
+    out.head   = clampf(in.head,   BODY_MIN[3], BODY_MAX[3]);
+    out.arms   = clampf(in.arms,   BODY_MIN[4], BODY_MAX[4]);
+    out.legs   = clampf(in.legs,   BODY_MIN[5], BODY_MAX[5]);
+    return out;
+}
+
+myx_body_shape default_body() {
+    return { MYX_BODY_DEFAULT, MYX_BODY_DEFAULT, MYX_BODY_DEFAULT,
+             MYX_BODY_DEFAULT, MYX_BODY_DEFAULT, MYX_BODY_DEFAULT };
+}
+
+void body_to_fields(const myx_body_shape &b, float out[MYX_BODY_FIELDS]) {
+    out[MYX_BODY_HEIGHT] = b.height; out[MYX_BODY_WIDTH] = b.width;
+    out[MYX_BODY_DEPTH] = b.depth; out[MYX_BODY_HEAD] = b.head;
+    out[MYX_BODY_ARMS] = b.arms; out[MYX_BODY_LEGS] = b.legs;
+}
+
+myx_body_shape body_from_fields(const float in[MYX_BODY_FIELDS]) {
+    return clamp_body({ in[MYX_BODY_HEIGHT], in[MYX_BODY_WIDTH], in[MYX_BODY_DEPTH],
+                        in[MYX_BODY_HEAD], in[MYX_BODY_ARMS], in[MYX_BODY_LEGS] });
+}
 
 /* CRC32 (IEEE 802.3, poly 0xEDB88320). */
 uint32_t crc32(const uint8_t *data, size_t len) {
@@ -81,6 +119,7 @@ struct myx_character {
     uint8_t skins[MYX_PART_COUNT][MYX_SKIN_BYTES];
     myx_hat hat;
     float hat_tint[3];
+    myx_body_shape body;
 
     /* undo/redo stacks of full skin snapshots + hat/tint/name */
     Snapshot undo[UNDO_DEPTH];
@@ -99,6 +138,7 @@ static void push_undo(myx_character *c) {
     clone_skins(c->skins, s.skins);
     s.hat = c->hat;
     s.tint[0] = c->hat_tint[0]; s.tint[1] = c->hat_tint[1]; s.tint[2] = c->hat_tint[2];
+    s.body = c->body;
     std::memcpy(s.name, c->display_name, sizeof(s.name));
     c->redo_head = 0; /* any new edit invalidates redo */
 }
@@ -107,6 +147,7 @@ static void apply_snapshot(myx_character *c, const Snapshot &s) {
     clone_skins(s.skins, c->skins);
     c->hat = s.hat;
     c->hat_tint[0] = s.tint[0]; c->hat_tint[1] = s.tint[1]; c->hat_tint[2] = s.tint[2];
+    c->body = s.body;
     std::memcpy(c->display_name, s.name, sizeof(c->display_name));
 }
 
@@ -121,6 +162,7 @@ myx_character *myx_character_create(const char *display_name) {
     fill_default_skins(c->skins);
     c->hat = MYX_HAT_NONE;
     c->hat_tint[0] = c->hat_tint[1] = c->hat_tint[2] = 1.0f;
+    c->body = default_body();
     c->undo_head = 0; c->redo_head = 0;
     myx_character_set_name(c, display_name ? display_name : "Player");
     return c;
@@ -144,6 +186,45 @@ void myx_character_set_name(myx_character *c, const char *name) {
 
 myx_hat myx_character_hat(const myx_character *c) { return c->hat; }
 void myx_character_set_hat(myx_character *c, myx_hat hat) { c->hat = hat; }
+
+void myx_character_default_body_shape(myx_body_shape *out) {
+    if (out) *out = default_body();
+}
+
+void myx_character_get_body_shape(const myx_character *c, myx_body_shape *out) {
+    if (!out) return;
+    *out = c ? c->body : default_body();
+}
+
+void myx_character_set_body_shape(myx_character *c, const myx_body_shape *in) {
+    if (!c || !in) return;
+    myx_body_shape b = clamp_body(*in);
+    if (std::memcmp(&b, &c->body, sizeof(b)) == 0) return;
+    push_undo(c);
+    c->body = b;
+}
+
+void myx_character_get_body_fields(const myx_character *c, float out[MYX_BODY_FIELDS]) {
+    if (!out) return;
+    body_to_fields(c ? c->body : default_body(), out);
+}
+
+void myx_character_set_body_fields(myx_character *c, const float in[MYX_BODY_FIELDS]) {
+    if (!c || !in) return;
+    myx_body_shape b = body_from_fields(in);
+    if (std::memcmp(&b, &c->body, sizeof(b)) == 0) return;
+    push_undo(c);
+    c->body = b;
+}
+
+void myx_character_set_height(myx_character *c, float height) {
+    if (!c) return;
+    myx_body_shape b = c->body;
+    b.height = clampf(height, BODY_MIN[0], BODY_MAX[0]);
+    if (b.height == c->body.height) return;
+    push_undo(c);
+    c->body = b;
+}
 
 void myx_character_hat_tint(const myx_character *c, float tint[3]) {
     tint[0] = c->hat_tint[0]; tint[1] = c->hat_tint[1]; tint[2] = c->hat_tint[2];
@@ -261,6 +342,7 @@ void myx_character_reset_all(myx_character *c) {
     fill_default_skins(c->skins);
     c->hat = MYX_HAT_NONE;
     c->hat_tint[0] = c->hat_tint[1] = c->hat_tint[2] = 1.0f;
+    c->body = default_body();
 }
 
 int myx_character_can_undo(const myx_character *c) { return c && c->undo_head > 0; }
@@ -272,6 +354,7 @@ void myx_character_undo(myx_character *c) {
     clone_skins(c->skins, cur.skins);
     cur.hat = c->hat;
     cur.tint[0] = c->hat_tint[0]; cur.tint[1] = c->hat_tint[1]; cur.tint[2] = c->hat_tint[2];
+    cur.body = c->body;
     std::memcpy(cur.name, c->display_name, sizeof(cur.name));
     apply_snapshot(c, c->undo[--c->undo_head]);
     c->redo[c->redo_head++] = cur;
@@ -284,6 +367,7 @@ void myx_character_redo(myx_character *c) {
     clone_skins(c->skins, cur.skins);
     cur.hat = c->hat;
     cur.tint[0] = c->hat_tint[0]; cur.tint[1] = c->hat_tint[1]; cur.tint[2] = c->hat_tint[2];
+    cur.body = c->body;
     std::memcpy(cur.name, c->display_name, sizeof(cur.name));
     apply_snapshot(c, c->redo[--c->redo_head]);
     c->undo[c->undo_head++] = cur;
@@ -294,8 +378,9 @@ void myx_character_redo(myx_character *c) {
 
 size_t myx_character_serialized_size(void) {
     /* magic(4) + version(2) + name_len(2) + name(MAX_NAME) + hat(1) +
-     * tint(12) + skins(6*MYX_SKIN_BYTES) + crc(4) */
-    return 4 + 2 + 2 + MAX_NAME + 1 + 12 + (size_t)MYX_PART_COUNT * MYX_SKIN_BYTES + 4;
+     * tint(12) + skins(6*MYX_SKIN_BYTES) + body(6 floats) + crc(4) */
+    return 4 + 2 + 2 + MAX_NAME + 1 + 12 + (size_t)MYX_PART_COUNT * MYX_SKIN_BYTES +
+           (size_t)MYX_BODY_FIELDS * sizeof(float) + 4;
 }
 
 int myx_character_save(const myx_character *c, uint8_t *buf, size_t buf_cap, size_t *out_len) {
@@ -316,6 +401,9 @@ int myx_character_save(const myx_character *c, uint8_t *buf, size_t buf_cap, siz
     buf[off++] = (uint8_t)c->hat;
     std::memcpy(buf + off, c->hat_tint, 3 * sizeof(float)); off += 3 * sizeof(float);
     std::memcpy(buf + off, c->skins, (size_t)MYX_PART_COUNT * MYX_SKIN_BYTES); off += (size_t)MYX_PART_COUNT * MYX_SKIN_BYTES;
+    float fields[MYX_BODY_FIELDS];
+    body_to_fields(c->body, fields);
+    std::memcpy(buf + off, fields, sizeof(fields)); off += sizeof(fields);
     uint32_t crc = crc32(buf, off);
     buf[off++] = (uint8_t)(crc & 0xFF);
     buf[off++] = (uint8_t)(crc >> 8);
@@ -327,19 +415,22 @@ int myx_character_save(const myx_character *c, uint8_t *buf, size_t buf_cap, siz
 
 int myx_character_load(const uint8_t *buf, size_t len, myx_character **out) {
     *out = nullptr;
-    /* Minimum size: header(8) + hat(1) + tint(12) + skins(6*SKIN_BYTES) + crc(4). */
-    size_t min_size = 8 + 1 + 12 + (size_t)MYX_PART_COUNT * MYX_SKIN_BYTES + 4;
+    /* Minimum (version 1) size: header(8) + hat(1) + tint(12) + skins(6*SKIN_BYTES) + crc(4). */
+    const size_t v1_tail = 1 + 12 + (size_t)MYX_PART_COUNT * MYX_SKIN_BYTES + 4;
+    const size_t v2_extra = (size_t)MYX_BODY_FIELDS * sizeof(float);
+    size_t min_size = 8 + v1_tail;
     if (!buf || len < min_size) { *out = myx_character_create_default(); return -1; }
     if (buf[0] != (uint8_t)(MYX_CHAR_MAGIC & 0xFF) || buf[1] != (uint8_t)(MYX_CHAR_MAGIC >> 8) ||
         buf[2] != (uint8_t)(MYX_CHAR_MAGIC2 & 0xFF) || buf[3] != (uint8_t)(MYX_CHAR_MAGIC2 >> 8)) {
         *out = myx_character_create_default(); return -2;
     }
     uint16_t version = (uint16_t)(buf[4] | (buf[5] << 8));
+    if (version == 0) { *out = myx_character_create_default(); return -3; }
     if (version > MYX_CHAR_VERSION) { *out = myx_character_create_default(); return -3; }
     uint16_t name_len = (uint16_t)(buf[6] | (buf[7] << 8));
     if (name_len > MAX_NAME) { *out = myx_character_create_default(); return -4; }
-    /* Full expected length (header(8) + name + hat(1) + tint(12) + skins + crc(4)). */
-    size_t expected = 8 + (size_t)name_len + 1 + 12 + (size_t)MYX_PART_COUNT * MYX_SKIN_BYTES + 4;
+    /* Full expected length: v1 has no body shape; v2 appends 6 floats. */
+    size_t expected = 8 + (size_t)name_len + v1_tail + (version >= 2 ? v2_extra : 0);
     if (len != expected) { *out = myx_character_create_default(); return -4; }
     size_t body_end = len - 4; /* before crc */
     uint32_t crc = crc32(buf, body_end);
@@ -353,9 +444,17 @@ int myx_character_load(const uint8_t *buf, size_t len, myx_character **out) {
     std::memcpy(c->display_name, buf + off, name_len); off += name_len;
     c->display_name[name_len] = '\0';
     c->hat = (myx_hat)buf[off++];
-    if (c->hat > MYX_HAT_HEAD_CUBE) c->hat = MYX_HAT_NONE;
+    if (c->hat < MYX_HAT_NONE || c->hat >= MYX_HAT_COUNT) c->hat = MYX_HAT_NONE;
     std::memcpy(c->hat_tint, buf + off, 3 * sizeof(float)); off += 3 * sizeof(float);
-    std::memcpy(c->skins, buf + off, (size_t)MYX_PART_COUNT * MYX_SKIN_BYTES);
+    for (int i = 0; i < 3; i++) c->hat_tint[i] = clampf(c->hat_tint[i], 0.0f, 1.0f);
+    std::memcpy(c->skins, buf + off, (size_t)MYX_PART_COUNT * MYX_SKIN_BYTES); off += (size_t)MYX_PART_COUNT * MYX_SKIN_BYTES;
+    if (version >= 2) {
+        float fields[MYX_BODY_FIELDS];
+        std::memcpy(fields, buf + off, sizeof(fields));
+        c->body = body_from_fields(fields);
+    } else {
+        c->body = default_body();
+    }
     *out = c;
     return 0;
 }
