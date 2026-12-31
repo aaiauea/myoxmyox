@@ -1,10 +1,13 @@
 /*
  * m3_material.h - Mini3 materials and shading modes
  *
- * A material is a tiny bundle of "look" parameters. Two modes are supported
- * (flat/faceted and Gouraud vertex-lit). Materials carry no shader source or
- * GPU-specific state -- the backend owns shading; the core only passes the
- * mode, diffuse color and borrowed texture through the renderer contract.
+ * A material is a tiny bundle of "look" parameters. Three modes are supported
+ * (flat/faceted, Gouraud vertex-lit, unlit). Materials carry no shader source
+ * or GPU-specific state -- the backend owns shading; the core only passes the
+ * mode, colors and borrowed texture through the renderer contract.
+ *
+ * Lighting terms: ambient + diffuse (per light), Blinn-Phong specular (per
+ * light, camera dependent), emissive (independent of lights).
  */
 #ifndef M3_MATERIAL_H
 #define M3_MATERIAL_H
@@ -45,6 +48,27 @@ m3_vec3 m3_material_emissive(const m3_material* material);
  * Destroying a material never destroys its texture. NULL detaches. */
 void m3_material_set_texture(m3_material* material, const m3_texture* texture);
 const m3_texture* m3_material_texture(const m3_material* material);
+
+/* ---- Blinn-Phong specular ----
+ * Specular is additive on top of the diffuse/ambient/emissive terms and is
+ * evaluated against each light's color and the camera view direction. It is
+ * off by default (strength 0) so materials created before this feature keep
+ * their exact diffuse look. The intent is: an environment where defaults
+ * produce no highlight, and a caller opts in with these setters.
+ *
+ *   specular_color : RGB tint of the highlight (default black)
+ *   strength       : scalar multiplier, >= 0 (default 0 = disabled)
+ *   shininess      : Blinn-Phong exponent, >= 1 (default 32)
+ *
+ * Setters clamp/validate: non-finite input is ignored. NULL materials are
+ * tolerated by every setter and getter. */
+#define M3_MATERIAL_DEFAULT_SHININESS 32.0f
+void    m3_material_set_specular(m3_material* material, m3_vec3 color);
+m3_vec3 m3_material_specular(const m3_material* material);
+void    m3_material_set_specular_strength(m3_material* material, float strength);
+float   m3_material_specular_strength(const m3_material* material);
+void    m3_material_set_shininess(m3_material* material, float shininess);
+float   m3_material_shininess(const m3_material* material);
 
 /* Alpha blending state. Defaults: M3_BLEND_OPAQUE, opacity 1.0 (legacy
  * behavior unchanged). Opacity multiplies per-vertex alpha and texture

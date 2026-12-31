@@ -6,12 +6,18 @@ Vulkan / WebGPU), browser (WebGL 2), or test doubles — without touching the
 core.
 
 - **Core:** math, scene graph, transforms, cameras, geometry, materials,
-  lighting (ambient, directional, point), skybox descriptions, frame builder —
-  portable C11, no browser APIs, no renderer dependency.
+  lighting (ambient, directional diffuse, point lights with attenuation,
+  Blinn-Phong specular, emissive), skybox descriptions, viewport/DPI helpers,
+  frame builder — portable C11, no browser APIs, no renderer dependency.
 - **One renderer interface** (`include/mini3/m3_renderer.h`): create/destroy,
-  viewport, geometry/shader resources, begin/submit/end frame.
-- **Flat + Gouraud shading only** — no shadows, PBR, post-processing, or
-  physics. Deliberately lightweight.
+  viewport/resize, geometry/shader resources, begin/submit/end frame.
+- **Flat, Gouraud and unlit shading**, optional alpha blending — no shadows,
+  PBR, post-processing, or physics. Deliberately lightweight.
+- **Any practical resolution and aspect ratio** — portrait, landscape, square,
+  ultrawide, runtime resize, and DPI/logical coordinate helpers
+  ([docs/RESOLUTION_DPI.md](docs/RESOLUTION_DPI.md)).
+- **Specular lighting** — material specular color/strength/shininess, light
+  attenuation, camera-dependent highlights ([docs/SPECULAR.md](docs/SPECULAR.md)).
 
 Lighting and software skybox APIs, usage examples, and upstream compatibility
 notes: [docs/LIGHTING_SKYBOX.md](docs/LIGHTING_SKYBOX.md).
@@ -25,6 +31,10 @@ make test
 # native demo: rotating, lit cube (software reference backend)
 make demo
 #   -> out/cube_frame_000.ppm, out/cube_frame_001.ppm, out/cube_frame_002.ppm
+
+# native demo: specular lighting at 640x360 with 2x DPI
+make specular-demo
+#   -> build/specular.ppm
 ```
 
 With CMake (optional):
@@ -57,6 +67,7 @@ backends/software/   CPU reference rasterizer (PPM export)
 backends/webgl2/     JavaScript WebGL 2 backend (browser demo)
 demo/webgl2/         static browser demo (rotating, lit cube + spheres)
 examples/cube_native/  native end-to-end demo (software backend)
+examples/specular_native/ specular lighting + arbitrary viewport demo
 tests/               per-module native test suites
 docs/                architecture + future-backend guide + demo docs
 ```

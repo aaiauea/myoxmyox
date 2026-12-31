@@ -2,6 +2,7 @@
  * m3_mock_backend.c - Mini3 mock/test backend (records calls, renders nothing).
  */
 #include "m3_mock_backend.h"
+#include "mini3/m3_viewport.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -24,6 +25,9 @@ static void mock_destroy(void* backend) { free(backend); }
 static bool mock_set_viewport(void* backend, int32_t x, int32_t y, int32_t w, int32_t h) {
     m3_mock_backend* b = (m3_mock_backend*)backend;
     if (!b) return false;
+    /* Mirror the real backends: reject invalid sizes without recording them. */
+    if (x < 0 || y < 0 || w <= 0 || h <= 0 || w > M3_MAX_VIEWPORT_DIMENSION ||
+        h > M3_MAX_VIEWPORT_DIMENSION) return false;
     b->set_viewport_count++;
     b->viewport_x = x; b->viewport_y = y;
     b->viewport_w = w; b->viewport_h = h;

@@ -53,6 +53,16 @@ object MyxNative {
      * during teardown or after a GPU frame failure. */
     external fun nativeGraphicsShutdown()
 
+    /** Queue a surface size/density change (physical pixels + display density).
+     *  Applied on the render thread at the next nativeTick. */
+    external fun nativeSurfaceChanged(width: Int, height: Int, density: Float)
+
+    /** Map a touch position in surface pixels to logical UI units [x, y]. */
+    external fun nativePointerToLogical(x: Float, y: Float): FloatArray
+
+    /** Map a touch position in surface pixels to NDC [x, y] ([-1,1], y up). */
+    external fun nativePointerToNdc(x: Float, y: Float): FloatArray
+
     /** True only while the direct EGL/GLES presentation path is active. */
     external fun nativeUsesGpu(): Boolean
 

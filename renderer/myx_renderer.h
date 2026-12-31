@@ -90,6 +90,14 @@ public:
     int width() const { return width_; }
     int height() const { return height_; }
 
+    /* Resize the render target (physical pixels) at runtime. Every installed
+     * backend receives the new viewport; the cached CPU composite buffer is
+     * dropped and rebuilt at the new size on the next render. Invalid sizes
+     * (zero/negative/absurd, or rejected by a backend) leave the renderer
+     * unchanged and return false. Camera aspect ratios are an application
+     * policy (see myx_runtime_resize / myx::MyxDisplay). */
+    bool resize(int width, int height);
+
     /* ---- particles & decals (owned by the renderer) ----
      * Systems are created lazily; the renderer drops stale backend geometry
      * automatically via each emitter/decal mesh callback. */

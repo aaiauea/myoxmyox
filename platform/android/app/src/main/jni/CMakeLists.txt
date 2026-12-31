@@ -55,6 +55,7 @@ add_library(myxandroid SHARED
   ${MYX_ROOT}/third_party/mini3/src/m3_camera.c
   ${MYX_ROOT}/third_party/mini3/src/m3_renderer.c
   ${MYX_ROOT}/third_party/mini3/src/m3_frame.c
+  ${MYX_ROOT}/third_party/mini3/src/m3_viewport.c
   ${MYX_ROOT}/third_party/mini3/backends/software/m3_software.c
 )
 

@@ -436,6 +436,14 @@ struct myx_game_api {
      * transform-feedback path). For CPU emitters this equals
      * particle_emitter_count. Never returns a fabricated zero. */
     int  (*particle_emitter_gpu_count)(myx_particle_emitter emitter);
+
+    /* ---- specular material tail (check struct_size; Mini3 0.2.0 Blinn-Phong)
+     * Additive highlight on top of lighting. Defaults: no specular (strength
+     * 0), black color, shininess 32. Set the color and a strength > 0 to opt
+     * in. Non-finite values are ignored by the runtime/Mini3. */
+    void (*material_set_specular)(myx_material m, float r, float g, float b);
+    void (*material_set_specular_strength)(myx_material m, float strength);
+    void (*material_set_shininess)(myx_material m, float shininess);
 };
 
 /* ---- game entry point ----

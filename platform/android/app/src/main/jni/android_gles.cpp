@@ -2,6 +2,7 @@
 /* Android EGL/GLES3 window adapter. This file is intentionally platform
  * specific; the shared renderer and Mini3 do not include EGL headers. */
 #include "android_gles.h"
+#include "mini3/m3_viewport.h"
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -263,6 +264,37 @@ MyxRendererBackend myx_android_gles_backend(MyxAndroidGles *g) {
     description = m3_gles_renderer_backend(&g->gl_config);
     description.present_frame = present_frame;
     return description;
+}
+
+/* Resize the offscreen render target to match a changed surface. Must run on
+ * the render thread while this adapter's EGL context is current. The GL
+ * framebuffer name is kept and only the renderbuffer storage is reallocated,
+ * so the GLES backend's cached framebuffer binding stays valid and no GPU
+ * object leaks. Returns 1 on success. */
+int myx_android_gles_resize(MyxAndroidGles *g, int width, int height) {
+    if (!g || width <= 0 || height <= 0) return 0;
+    if (!g->active) return 0;
+    if (width > M3_MAX_VIEWPORT_DIMENSION || height > M3_MAX_VIEWPORT_DIMENSION ||
+        (uint64_t)width * (uint64_t)height > (uint64_t)M3_MAX_VIEWPORT_PIXELS)
+        return 0;
+    if (width == g->width && height == g->height) return 1;
+    if (!g->current || !g->framebuffer || !g->color || !g->depth) return 0;
+    while (glGetError() != GL_NO_ERROR) { /* drain stale errors before resize */ }
+    glBindFramebuffer(GL_FRAMEBUFFER, g->framebuffer);
+    glBindRenderbuffer(GL_RENDERBUFFER, g->color);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, width, height);
+    glBindRenderbuffer(GL_RENDERBUFFER, g->depth);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, width, height);
+    glBindRenderbuffer(GL_RENDERBUFFER, 0);
+    GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (status != GL_FRAMEBUFFER_COMPLETE || glGetError() != GL_NO_ERROR) {
+        LOGE("GLES resize to %dx%d failed: status 0x%x", width, height, status);
+        return 0;
+    }
+    g->width = width;
+    g->height = height;
+    return 1;
 }
 
 int myx_android_gles_active(const MyxAndroidGles *g) {

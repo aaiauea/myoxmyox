@@ -13,6 +13,7 @@
 #include "mini3/m3_material.h"
 #include "mini3/m3_math.h"
 #include "mini3/m3_frame.h"
+#include "mini3/m3_viewport.h"
 
 #include <limits.h>
 #include <math.h>
@@ -52,7 +53,8 @@ typedef struct {
     int references;
     struct {
         MyxGLint model, view_proj, normal_mat;
-        MyxGLint diffuse, emissive, ambient;
+        MyxGLint diffuse, emissive, ambient, specular;
+        MyxGLint spec_strength, shininess, camera_pos;
         MyxGLint directional_count, point_count;
         MyxGLint directional_direction[GLES_MAX_DIRECTIONAL_LIGHTS];
         MyxGLint directional_color[GLES_MAX_DIRECTIONAL_LIGHTS];
@@ -79,6 +81,7 @@ struct m3_gles {
     int max_texture_size;
     MyxGLuint framebuffer;
     m3_mat4 view_proj;
+    m3_vec3 camera_pos; /* world-space camera position (inverse of frame.view) */
 
     gles_geometry *geometries;
     gles_texture *textures;
@@ -150,6 +153,10 @@ static const char gles_fragment_body[] =
     "uniform vec3 uDiffuse;\n"
     "uniform vec3 uEmissive;\n"
     "uniform vec3 uAmbient;\n"
+    "uniform vec3 uSpecular;\n"
+    "uniform float uSpecStrength;\n"
+    "uniform float uShininess;\n"
+    "uniform vec3 uCameraPos;\n"
     "uniform int uDirectionalCount;\n"
     "uniform int uPointCount;\n"
     "uniform vec3 uDirectionalDirection[4];\n"
@@ -177,20 +184,37 @@ static const char gles_fragment_body[] =
     "  return;\n"
     "#endif\n"
     "  vec3 lighting = uAmbient;\n"
+    "  vec3 specular = vec3(0.0);\n"
+    "  vec3 viewDelta = uCameraPos - vWorldPosition;\n"
+    "  vec3 viewDir = dot(viewDelta, viewDelta) > 1e-12 ? normalize(viewDelta) : vec3(0.0, 0.0, 1.0);\n"
     "  for (int i = 0; i < 4; ++i) {\n"
     "    if (i >= uDirectionalCount) break;\n"
-    "    float d = max(dot(n, uDirectionalDirection[i]), 0.0);\n"
+    "    vec3 L = uDirectionalDirection[i];\n"
+    "    float rawDot = dot(n, L);\n"
+    "    float d = max(rawDot, 0.0);\n"
     "    lighting += d * uDirectionalColor[i];\n"
+    "    if (rawDot > 0.0 && uSpecStrength > 0.0) {\n"
+    "      vec3 halfVector = normalize(L + viewDir);\n"
+    "      specular += pow(max(dot(n, halfVector), 0.0), uShininess) * uSpecStrength * uDirectionalColor[i];\n"
+    "    }\n"
     "  }\n"
     "  for (int i = 0; i < 8; ++i) {\n"
     "    if (i >= uPointCount) break;\n"
     "    vec3 delta = uPointPosition[i] - vWorldPosition;\n"
     "    float distanceToLight = length(delta);\n"
     "    if (distanceToLight <= 1e-6) continue;\n"
-    "    float d = max(dot(n, delta / distanceToLight), 0.0);\n"
+    "    vec3 L = delta / distanceToLight;\n"
+    "    float rawDot = dot(n, L);\n"
+    "    float d = max(rawDot, 0.0);\n"
     "    vec3 a = uPointAttenuation[i];\n"
     "    float denominator = a.x + a.y * distanceToLight + a.z * distanceToLight * distanceToLight;\n"
-    "    if (denominator > 1e-20) lighting += (d / denominator) * uPointColor[i];\n"
+    "    if (denominator > 1e-20) {\n"
+    "      lighting += (d / denominator) * uPointColor[i];\n"
+    "      if (rawDot > 0.0 && uSpecStrength > 0.0) {\n"
+    "        vec3 halfVector = normalize(L + viewDir);\n"
+    "        specular += pow(max(dot(n, halfVector), 0.0), uShininess) * uSpecStrength * (1.0 / denominator) * uPointColor[i];\n"
+    "      }\n"
+    "    }\n"
     "  }\n"
     "  vec3 vertexColor = vec3(1.0);\n"
     "#if MYX_FLAT_MODE\n"
@@ -198,7 +222,7 @@ static const char gles_fragment_body[] =
     "#else\n"
     "  vertexColor = vVertexColor;\n"
     "#endif\n"
-    "  vec3 color = uDiffuse * lighting * vertexColor + uEmissive;\n"
+    "  vec3 color = uDiffuse * lighting * vertexColor + specular * uSpecular + uEmissive;\n"
     "  float alpha = vAlpha * uOpacity;\n"
     "  if (uTextured != 0) { vec4 texel = texture(uTexture, vUV); color *= texel.rgb; alpha *= texel.a; }\n"
     "  outColor = vec4(clamp(color, 0.0, 1.0), clamp(alpha, 0.0, 1.0));\n"
@@ -458,7 +482,9 @@ static void gles_renderer_destroy(void *ptr) {
 static bool gles_renderer_set_viewport(void *ptr, int32_t x, int32_t y, int32_t w, int32_t h) {
     (void)x; (void)y;
     m3_gles *backend = (m3_gles *)ptr;
-    if (!backend || w <= 0 || h <= 0 || w > 8192 || h > 8192) return 0;
+    if (!backend || w <= 0 || h <= 0 ||
+        w > M3_MAX_VIEWPORT_DIMENSION || h > M3_MAX_VIEWPORT_DIMENSION ||
+        (uint64_t)w * (uint64_t)h > (uint64_t)M3_MAX_VIEWPORT_PIXELS) return 0;
     backend->width = w;
     backend->height = h;
     return 1;
@@ -800,6 +826,10 @@ static void gles_shader_uniforms(m3_gles *backend, gles_shader *shader) {
     MYX_GL_UNIFORM(diffuse, "uDiffuse");
     MYX_GL_UNIFORM(emissive, "uEmissive");
     MYX_GL_UNIFORM(ambient, "uAmbient");
+    MYX_GL_UNIFORM(specular, "uSpecular");
+    MYX_GL_UNIFORM(spec_strength, "uSpecStrength");
+    MYX_GL_UNIFORM(shininess, "uShininess");
+    MYX_GL_UNIFORM(camera_pos, "uCameraPos");
     MYX_GL_UNIFORM(directional_count, "uDirectionalCount");
     MYX_GL_UNIFORM(point_count, "uPointCount");
     MYX_GL_UNIFORM(texture, "uTexture");
@@ -1041,6 +1071,12 @@ static void gles_begin_frame(void *ptr, const m3_frame *frame) {
         return;
     }
     backend->view_proj = m3_mat4_multiply(frame->proj, frame->view);
+    backend->camera_pos = M3_VEC3(0.0f, 0.0f, 0.0f);
+    {
+        m3_mat4 inv_view;
+        if (m3_mat4_inverse(frame->view, &inv_view))
+            backend->camera_pos = m3_mat4_translation_of(inv_view);
+    }
     backend->gl.bind_framebuffer(MYX_GL_FRAMEBUFFER, backend->framebuffer);
     backend->gl.viewport(0, 0, backend->width, backend->height);
     backend->gl.enable(MYX_GL_DEPTH_TEST);
@@ -1095,6 +1131,15 @@ static void gles_submit(void *ptr, const m3_frame *frame, const m3_draw_item *dr
     backend->gl.uniform3f(shader->uniforms.emissive, emissive.x, emissive.y, emissive.z);
     backend->gl.uniform3f(shader->uniforms.ambient, frame->lights.ambient.x,
                           frame->lights.ambient.y, frame->lights.ambient.z);
+    m3_vec3 specular_color = m3_material_specular(draw->material);
+    backend->gl.uniform3f(shader->uniforms.specular, specular_color.x,
+                          specular_color.y, specular_color.z);
+    backend->gl.uniform1f(shader->uniforms.spec_strength,
+                          m3_material_specular_strength(draw->material));
+    backend->gl.uniform1f(shader->uniforms.shininess,
+                          m3_material_shininess(draw->material));
+    backend->gl.uniform3f(shader->uniforms.camera_pos, backend->camera_pos.x,
+                          backend->camera_pos.y, backend->camera_pos.z);
 
     size_t directional_count = frame->lights.directional_count;
     size_t point_count = frame->lights.point_count;

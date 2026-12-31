@@ -113,6 +113,43 @@ static std::mutex g_session_mu;
 static MyxAndroidGles *g_graphics = nullptr;
 static std::thread::id g_graphics_thread;
 
+/* Surface-change requests from the UI thread. They are queued here and applied
+ * on the render thread at the start of the next tick, because EGL/GLES work
+ * and the GLES backend's framebuffer live on that thread. */
+static int g_pending_width = 0;    /* 0 = no pending resize */
+static int g_pending_height = 0;
+static float g_pending_density = 0.0f; /* <= 0 = no pending density change */
+
+/* Apply queued surface changes on the render thread. Returns 0 on success. */
+static int apply_pending_surface_locked() {
+    int w = g_pending_width, h = g_pending_height;
+    float density = g_pending_density;
+    g_pending_width = g_pending_height = 0;
+    g_pending_density = 0.0f;
+    int result = 0;
+    if (!g_session.rt) return 0;
+    if (w > 0 && h > 0) {
+        if (myx_runtime_resize(g_session.rt, w, h) == 0) {
+            g_session.width = w;
+            g_session.height = h;
+            if (g_graphics && myx_android_gles_active(g_graphics)) {
+                if (myx_android_gles_resize(g_graphics, w, h))
+                    LOGI("GLES target resized to %dx%d", w, h);
+                else
+                    LOGI("GLES resize to %dx%d deferred/failed", w, h);
+            }
+        } else {
+            LOGE("Runtime resize to %dx%d failed", w, h);
+            result = -1;
+        }
+    }
+    if (density > 0.0f) {
+        if (myx_runtime_set_display_density(g_session.rt, density) != 0)
+            LOGE("Display density %.3f rejected", (double)density);
+    }
+    return result;
+}
+
 /* EGL can be current on only one thread. All GPU initialization, presentation
  * and teardown therefore happens on the render thread which owns g_graphics. */
 static int shutdown_graphics_locked() {
@@ -159,6 +196,8 @@ static int shutdown_session_locked() {
     g_session.width = 0;
     g_session.height = 0;
     g_session.paused = false;
+    g_pending_width = g_pending_height = 0;
+    g_pending_density = 0.0f;
     return 0;
 }
 
@@ -331,6 +370,9 @@ JNIEXPORT jint JNICALL
 Java_org_myoxmyox_launcher_MyxNative_nativeTick(JNIEnv *, jobject, jdouble dtSeconds) {
     std::lock_guard<std::mutex> lock(g_session_mu);
     if (!g_session.rt || !g_session.entry || g_session.paused) return -1;
+    /* Surface resizes/density changes queued by the UI thread take effect on
+     * the render thread, before the frame is rendered. */
+    apply_pending_surface_locked();
     int result = (jint)myx_runtime_tick(g_session.rt, g_session.entry, nullptr,
                                         (double)dtSeconds);
     if (result < 0 && g_graphics && myx_android_gles_active(g_graphics) &&
@@ -488,6 +530,54 @@ Java_org_myoxmyox_launcher_MyxNative_nativeResumeGame(JNIEnv *, jobject) {
     const myx_game_api *api = myx_runtime_api(g_session.rt);
     if (api && g_session.entry->on_resume) g_session.entry->on_resume(nullptr, api);
     LOGI("Game resumed");
+}
+
+/* Called from SurfaceHolder.Callback.surfaceChanged (UI thread). Only queues
+ * the request; the render thread applies it in nativeTick. `width`/`height`
+ * are the surface size in physical pixels, `density` is displayMetrics.density
+ * (physical pixels per logical dp). */
+JNIEXPORT void JNICALL
+Java_org_myoxmyox_launcher_MyxNative_nativeSurfaceChanged(JNIEnv *, jobject,
+                                                           jint width, jint height,
+                                                           jfloat density) {
+    std::lock_guard<std::mutex> lock(g_session_mu);
+    if (width > 0 && height > 0) {
+        g_pending_width = (int)width;
+        g_pending_height = (int)height;
+    }
+    if (density > 0.0f) g_pending_density = (float)density;
+    LOGI("Surface changed: %dx%d density %.2f (queued for render thread)",
+         (int)width, (int)height, (double)density);
+}
+
+/* Map a touch/pointer position (physical surface pixels, top-left origin) to
+ * the logical UI space or to NDC. The conversion uses the runtime display
+ * model, so UI scaling stays independent of the 3D render resolution. Returns
+ * a two-float array, or an empty array on failure. */
+JNIEXPORT jfloatArray JNICALL
+Java_org_myoxmyox_launcher_MyxNative_nativePointerToLogical(JNIEnv *env, jobject,
+                                                            jfloat x, jfloat y) {
+    std::lock_guard<std::mutex> lock(g_session_mu);
+    float lx = 0.0f, ly = 0.0f;
+    if (g_session.rt && myx_runtime_pointer_to_logical(g_session.rt, (float)x, (float)y, &lx, &ly) == 0) {
+        jfloatArray out = env->NewFloatArray(2);
+        if (out) { jfloat values[2] = {lx, ly}; env->SetFloatArrayRegion(out, 0, 2, values); }
+        return out;
+    }
+    return env->NewFloatArray(0);
+}
+
+JNIEXPORT jfloatArray JNICALL
+Java_org_myoxmyox_launcher_MyxNative_nativePointerToNdc(JNIEnv *env, jobject,
+                                                        jfloat x, jfloat y) {
+    std::lock_guard<std::mutex> lock(g_session_mu);
+    float nx = 0.0f, ny = 0.0f;
+    if (g_session.rt && myx_runtime_pointer_to_ndc(g_session.rt, (float)x, (float)y, &nx, &ny) == 0) {
+        jfloatArray out = env->NewFloatArray(2);
+        if (out) { jfloat values[2] = {nx, ny}; env->SetFloatArrayRegion(out, 0, 2, values); }
+        return out;
+    }
+    return env->NewFloatArray(0);
 }
 
 JNIEXPORT void JNICALL

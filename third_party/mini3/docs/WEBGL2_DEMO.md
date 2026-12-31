@@ -22,7 +22,9 @@ Requirements: a modern browser with WebGL 2 (Chrome, Edge, Firefox, Safari
 
 ## What it shows
 
-- Rotating, lit cube (flat + Gouraud shading)
+- Rotating, lit cube (flat + Gouraud shading; the backend also adds unlit)
+- Specular highlights, up to 4 directional and 8 attenuated point lights,
+  emissive and alpha-blended materials (see `docs/SPECULAR.md`)
 - Orbiting spheres (same pipeline, per-draw model matrices)
 - A fully self-contained implementation of the renderer contract in JS
   (`backends/webgl2/m3-webgl2-backend.js`)

@@ -9,10 +9,10 @@ working examples, and the WebGL 2 browser backend
 
 ## 1. What the core guarantees (you can rely on these)
 
-- `m3_frame` contains `view`, `proj`, `lights` (ambient + directional[4]),
+- `m3_frame` contains `view`, `proj`, `lights` (ambient + directional[4] + point[8]),
   and `draws` (an ordered list of `m3_draw_item { mesh, material, model }`).
 - Geometry resources are created once per `m3_mesh` (not per draw).
-- Shaders are created once per shading mode (flat / Gouraud).
+- Shaders are created once per shading mode (flat / Gouraud / unlit).
 - `begin_frame` → `submit` (per draw item) → `end_frame` is the exact order.
 - The core never includes any backend header. The backend never includes
   core headers beyond the public `mini3/m3_renderer.h` contract.
@@ -26,11 +26,11 @@ and fill every slot. The semantics are listed on that header; the rules:
 |---|---|
 | `create(user, caps)` | Return an opaque backend pointer, or NULL on failure. Never `global.pthread`-style; no side effects beyond resources |
 | `destroy(backend)` | Free everything; safe to call on a partially-created backend |
-| `set_viewport(x,y,w,h)` | Clamp and store; `begin_frame` may rely on this |
+| `set_viewport(x,y,w,h)` | Validate, store, resize resources as needed; must handle runtime resizes for any practical size. Core rejects invalid sizes before calling |
 | `create_geometry(mesh)` | Allocate a resource from `mesh`. MUST handle flat per-face normals and per-vertex normals |
 | `create_shader(mode)` | Return NULL if `mode` is unsupported. Cache by mode internally |
 | `begin_frame(frame)` | Set up the render pass: clear, depth test, viewport, pass `frame.view/proj` as uniforms (backend-private) |
-| `submit(frame, draw, geometry, shader)` | Draw ONE draw item. Upload model matrix + normal matrix + material + first directional light |
+| `submit(frame, draw, geometry, shader)` | Draw ONE draw item: model + normal matrix, material (diffuse/emissive/specular/blend/opacity), ambient, directional and point lights, alpha blending |
 | `end_frame(frame)` | Submit the frame (present, or for CPU backends: leave the buffer ready for `*_get_pixel`) |
 
 Return codes: `create*` return NULL on failure; `set_viewport` may return
@@ -44,8 +44,9 @@ for each draw: model (world matrix) ──> clip through proj * view * model
                 │ (vertex shader)
                 └── vertex position ──> rasterization
                 └── normal matrix (transpose(inverse(upper3x3(model))))
-                └── lighting: ambient + directional[0..N] · (color · (n·l))
-                          per-vertex or per-fragment (flat vs Gouraud)
+                └── lighting: ambient + diffuse (directional + attenuated point)
+                          + specular (Blinn-Phong, normalized L and V, H = L+V)
+                          per-vertex or per-fragment (Gouraud vs flat); unlit skips it
 ```
 
 Depth: `proj` maps near→-1, far→+1 (GL conventions).
@@ -67,8 +68,10 @@ Depth: `proj` maps near→-1, far→+1 (GL conventions).
 - [ ] Compiles against the core headers only
 - [ ] Implements every vtable slot with the semantics above
 - [ ] `create_geometry` handles meshes with re-tessellated normals
-- [ ] `create_shader` handles BOTH flat and Gouraud (or returns NULL for
-      one)
+- [ ] `create_shader` handles flat, Gouraud and unlit (or returns NULL for
+      an unsupported mode)
+- [ ] Specular, point lights, alpha blending and runtime resize behave like
+      the software and WebGL2 reference backends
 - [ ] No backend-specific code in the core (nothing in `src/` may reference
       this backend)
 - [ ] A test in `tests/` exercising the backend end-to-end

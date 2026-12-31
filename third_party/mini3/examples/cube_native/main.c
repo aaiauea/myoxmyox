@@ -27,6 +27,7 @@
 #include "mini3/m3_geometry.h"
 #include "mini3/m3_material.h"
 #include "mini3/m3_light.h"
+#include "mini3/m3_viewport.h"
 #include "backends/software/m3_software.h"
 
 static void print_usage(const char* argv0) {
@@ -51,7 +52,7 @@ int main(int argc, char** argv) {
     if (argc > opt_i) width = atoi(argv[opt_i++]);
     if (argc > opt_i) height = atoi(argv[opt_i++]);
     if (argc > opt_i) outdir = argv[opt_i++];
-    if (frames <= 0 || width <= 0 || height <= 0 || width > 8192 || height > 8192) {
+    if (frames <= 0 || width <= 0 || height <= 0 || width > 32768 || height > 32768) {
         print_usage(argv[0]);
         return 1;
     }

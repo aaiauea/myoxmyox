@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(mini3 VERSION 0.1.0 LANGUAGES C)
+project(mini3 VERSION 0.2.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -25,6 +25,7 @@ add_library(m3core STATIC
   src/m3_camera.c
   src/m3_renderer.c
   src/m3_frame.c
+  src/m3_viewport.c
 )
 target_include_directories(m3core PUBLIC ${CMAKE_SOURCE_DIR}/include)
 target_link_libraries(m3core PUBLIC m)
@@ -47,6 +48,10 @@ target_link_libraries(cube_native PRIVATE m3software m3core)
 add_executable(texture_native examples/texture_native/main.c)
 target_link_libraries(texture_native PRIVATE m3software m3core)
 
+add_executable(specular_native examples/specular_native/main.c)
+target_include_directories(specular_native PRIVATE ${CMAKE_SOURCE_DIR})
+target_link_libraries(specular_native PRIVATE m3software m3core)
+
 # ---------------------------------------------------------------- tests
 set(M3_TESTS
   test_math
@@ -59,9 +64,10 @@ set(M3_TESTS
   test_texture
   test_texture_render
   test_lighting_skybox
+  test_resolution_specular
 )
 
-install(TARGETS cube_native texture_native m3core m3mock m3software
+install(TARGETS cube_native texture_native specular_native m3core m3mock m3software
         ARCHIVE DESTINATION lib
         RUNTIME DESTINATION bin)
 

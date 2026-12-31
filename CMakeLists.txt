@@ -12,14 +12,13 @@
 # The Android app has its own Gradle/NDK build under platform/android (see
 # docs/building.md for its verification status).
 #
-# Note on mini3: third_party/mini3 uses upstream base
-# 45e4569653ac35c8ee864de38dbd7ba422d0a3da plus the local patches listed in
-# docs/mini3-integration.md (ADR 0006). We build the engine's core/software
-# sources into myxmini3 and compile upstream regression tests selectively
-# under tests/.
+# Note on mini3: third_party/mini3 is a verbatim sync of Mini3 v0.2.0
+# (commit 21f60e978a38bcaaf573472b6f9cd772c29feb24) with no local patches;
+# see docs/mini3-integration.md. We build the engine's core/software sources
+# into myxmini3 and compile upstream regression tests selectively under tests/.
 
 cmake_minimum_required(VERSION 3.20)
-project(myoxmyox VERSION 0.2.0 LANGUAGES C CXX
+project(myoxmyox VERSION 0.3.0 LANGUAGES C CXX
         DESCRIPTION "Myoxmyox V0.1 - blocky-character game platform")
 
 set(CMAKE_C_STANDARD 11)
@@ -57,6 +56,7 @@ add_library(myxmini3 STATIC
   third_party/mini3/src/m3_camera.c
   third_party/mini3/src/m3_renderer.c
   third_party/mini3/src/m3_frame.c
+  third_party/mini3/src/m3_viewport.c
   third_party/mini3/backends/software/m3_software.c
 )
 # -Wconversion etc. are upstream's business; keep vendored code warning-quiet.

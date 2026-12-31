@@ -79,10 +79,11 @@ try {
             draw(g,s);
             for (const [x,y,c] of [[16,16,0],[48,16,1],[16,48,2]]) {
                 const p=pixel(x,y); const d=[0.8,0.6,0.4];
-                for (let k=0;k<3;k++) near(p[k],k===c?255*d[k]*0.5*0.5:0,'texture*diffuse*vertex*light');
+                const factor=mode==='unlit'?0.5:0.25;
+                for (let k=0;k<3;k++) near(p[k],k===c?255*d[k]*factor:0,'texture*diffuse*vertex*light');
             }
             draw(g,s,null); const p=pixel(16,16);
-            near(p[0],255*0.8*0.5*(mode==='flat'?1:0.5),'untextured legacy');
+            near(p[0],255*0.8*(mode==='gouraud'?0.25:0.5),'untextured legacy');
             const noUV=r.createGeometry({...mesh,uvs:undefined}); draw(noUV,s);
             near(pixel(16,16)[0],p[0],'no UV fallback'); r.destroyGeometry(noUV);
         }

@@ -12,6 +12,7 @@
  *   - fixed coordinate space: clip -> ndc -> screen (OpenGL-style, ndc z in [-1,1])
  */
 #include "m3_software.h"
+#include "mini3/m3_viewport.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -122,13 +123,45 @@ static void sw_geometry_destroy(sw_geometry* g) {
 /* Shading                                                             */
 /* ------------------------------------------------------------------ */
 
-/* Diffuse illumination at a world-space position; loops have fixed bounded caps. */
-static void sw_light_rgb(const m3_lighting* lights, m3_vec3 n, m3_vec3 position, float* out) {
+/* Blinn-Phong highlight for one light. `l` is the unit vector from the
+ * surface toward the light, `view` the unit vector from the surface toward
+ * the camera, `attenuation` the light's distance falloff (1 for directional
+ * lights). Half vector H = normalize(L + V); highlight = pow(max(N.H, 0),
+ * shininess) * strength * light color * attenuation. A zero strength disables
+ * specular entirely, preserving the historical diffuse-only output. */
+static void sw_specular_add(m3_vec3 n, m3_vec3 l, m3_vec3 view, float shininess,
+                            float strength, m3_vec3 light_color, float attenuation,
+                            m3_vec3 spec_color, float* spec) {
+    if (!(strength > 0.0f)) return;
+    m3_vec3 half;
+    if (!m3_vec3_normalize(m3_vec3_add(l, view), &half)) return;
+    float ndh = m3_vec3_dot(n, half);
+    if (ndh <= 0.0f) return;
+    float base = ndh >= 1.0f ? 1.0f : ndh;
+    float k = powf(base, shininess) * strength * attenuation;
+    if (!isfinite(k)) return;
+    spec[0] += k * light_color.x * spec_color.x;
+    spec[1] += k * light_color.y * spec_color.y;
+    spec[2] += k * light_color.z * spec_color.z;
+}
+
+/* Illumination at a world-space position; loops have fixed bounded caps.
+ * out_diffuse receives ambient + Lambert diffuse; out_specular receives the
+ * additive Blinn-Phong highlights (all zero when strength is 0). */
+static void sw_light_rgb(const m3_lighting* lights, m3_vec3 n, m3_vec3 position,
+                         m3_vec3 view, m3_vec3 spec_color, float spec_strength,
+                         float shininess, float* out_diffuse, float* out_specular) {
     float r=lights->ambient.x,g=lights->ambient.y,b=lights->ambient.z;
+    float sr=0.0f, sg=0.0f, sb=0.0f;
     size_t nd=lights->directional_count<M3_MAX_DIRECTIONAL_LIGHTS?lights->directional_count:M3_MAX_DIRECTIONAL_LIGHTS;
     for(size_t i=0;i<nd;i++) {
-        float ndl=m3_vec3_dot(n,lights->directional[i].direction);
-        if(ndl>0){r+=ndl*lights->directional[i].color.x;g+=ndl*lights->directional[i].color.y;b+=ndl*lights->directional[i].color.z;}
+        const m3_vec3 d=lights->directional[i].direction;
+        const m3_vec3 c=lights->directional[i].color;
+        float ndl=m3_vec3_dot(n,d);
+        if(ndl>0){r+=ndl*c.x;g+=ndl*c.y;b+=ndl*c.z;}
+        float spec[3]={0,0,0};
+        sw_specular_add(n,d,view,shininess,ndl>0?spec_strength:0.0f,c,1.0f,spec_color,spec);
+        sr+=spec[0];sg+=spec[1];sb+=spec[2];
     }
     size_t np=lights->point_count<M3_MAX_POINT_LIGHTS?lights->point_count:M3_MAX_POINT_LIGHTS;
     for(size_t i=0;i<np;i++) {
@@ -137,9 +170,14 @@ static void sw_light_rgb(const m3_lighting* lights, m3_vec3 n, m3_vec3 position,
         float ndl=m3_vec3_dot(n,l); if(ndl<=0) continue;
         float den=p->constant_attenuation+p->linear_attenuation*d+p->quadratic_attenuation*d*d;
         if(den<=1e-20f || !isfinite(den)) continue;
-        float k=ndl/den; r+=k*p->color.x;g+=k*p->color.y;b+=k*p->color.z;
+        float atten=1.0f/den;
+        float k=ndl*atten; r+=k*p->color.x;g+=k*p->color.y;b+=k*p->color.z;
+        float spec[3]={0,0,0};
+        sw_specular_add(n,l,view,shininess,spec_strength,p->color,atten,spec_color,spec);
+        sr+=spec[0];sg+=spec[1];sb+=spec[2];
     }
-    out[0]=r;out[1]=g;out[2]=b;
+    out_diffuse[0]=r;out_diffuse[1]=g;out_diffuse[2]=b;
+    out_specular[0]=sr;out_specular[1]=sg;out_specular[2]=sb;
 }
 
 /* Clamp to [0,1]. */
@@ -491,6 +529,15 @@ static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_it
     m3_mat4 composite = m3_mat4_multiply(frame->proj, view_model);
     m3_mat4 normal_mat = m3_mat4_normal_matrix(draw->model);
 
+    /* Camera world position (translation of inverse(view)) for specular. */
+    m3_vec3 camera_pos = M3_VEC3(0.0f, 0.0f, 0.0f);
+    m3_mat4 inv_view;
+    if (m3_mat4_inverse(frame->view, &inv_view))
+        camera_pos = m3_mat4_translation_of(inv_view);
+    const m3_vec3 spec_color = m3_material_specular(material);
+    const float spec_strength = m3_material_specular_strength(material);
+    const float shininess = m3_material_shininess(material);
+
     int width = backend->width, height = backend->height;
     if (width <= 0 || height <= 0) return;
 
@@ -554,12 +601,14 @@ static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_it
                                      (local_pos[0].y+local_pos[1].y+local_pos[2].y)/3.0f,
                                      (local_pos[0].z+local_pos[1].z+local_pos[2].z)/3.0f);
             m3_vec3 world_pos=m3_mat4_transform_point(draw->model,centroid);
-            float intensity[3];
-            sw_light_rgb(&frame->lights,n,world_pos,intensity);
+            m3_vec3 view_dir;
+            if(!m3_vec3_normalize(m3_vec3_sub(camera_pos,world_pos),&view_dir)) view_dir=M3_VEC3(0,0,1);
+            float intensity[3], specular[3];
+            sw_light_rgb(&frame->lights,n,world_pos,view_dir,spec_color,spec_strength,shininess,intensity,specular);
             for(int k=0;k<3;k++) {
-                triangle[k].color[0]=diffuse.x*intensity[0]+emissive.x;
-                triangle[k].color[1]=diffuse.y*intensity[1]+emissive.y;
-                triangle[k].color[2]=diffuse.z*intensity[2]+emissive.z;
+                triangle[k].color[0]=diffuse.x*intensity[0]+specular[0]+emissive.x;
+                triangle[k].color[1]=diffuse.y*intensity[1]+specular[1]+emissive.y;
+                triangle[k].color[2]=diffuse.z*intensity[2]+specular[2]+emissive.z;
             }
         } else {
             for (int k = 0; k < 3; k++) {
@@ -579,17 +628,19 @@ static void sw_submit(void* backend_ptr, const m3_frame* frame, const m3_draw_it
                 m3_vec3 n;
                 if (!m3_vec3_normalize(world_normal, &n)) n = M3_VEC3(0.0f, 1.0f, 0.0f);
                 m3_vec3 world_pos=m3_mat4_transform_point(draw->model,geometry->positions[index]);
-                float intensity[3];
-                sw_light_rgb(&frame->lights,n,world_pos,intensity);
+                m3_vec3 view_dir;
+                if(!m3_vec3_normalize(m3_vec3_sub(camera_pos,world_pos),&view_dir)) view_dir=M3_VEC3(0,0,1);
+                float intensity[3], specular[3];
+                sw_light_rgb(&frame->lights,n,world_pos,view_dir,spec_color,spec_strength,shininess,intensity,specular);
                 float vertex_color[3] = {1.0f, 1.0f, 1.0f};
                 if (geometry->colors) {
                     vertex_color[0] = geometry->colors[(size_t)index * 3];
                     vertex_color[1] = geometry->colors[(size_t)index * 3 + 1];
                     vertex_color[2] = geometry->colors[(size_t)index * 3 + 2];
                 }
-                triangle[k].color[0] = diffuse.x * intensity[0] * vertex_color[0] + emissive.x;
-                triangle[k].color[1] = diffuse.y * intensity[1] * vertex_color[1] + emissive.y;
-                triangle[k].color[2] = diffuse.z * intensity[2] * vertex_color[2] + emissive.z;
+                triangle[k].color[0] = diffuse.x * intensity[0] * vertex_color[0] + specular[0] + emissive.x;
+                triangle[k].color[1] = diffuse.y * intensity[1] * vertex_color[1] + specular[1] + emissive.y;
+                triangle[k].color[2] = diffuse.z * intensity[2] * vertex_color[2] + specular[2] + emissive.z;
             }
         }
 
@@ -657,9 +708,15 @@ static void sw_destroy(void* backend_ptr) {
 
 static bool sw_set_viewport(void* backend_ptr, int32_t x, int32_t y, int32_t w, int32_t h) {
     (void)x; (void)y;
-    if (w <= 0 || h <= 0 || w > 8192 || h > 8192) return false;
     m3_software* backend = (m3_software*)backend_ptr;
     if (!backend) return false;
+    if (w <= 0 || h <= 0 ||
+        w > M3_MAX_VIEWPORT_DIMENSION || h > M3_MAX_VIEWPORT_DIMENSION ||
+        (uint64_t)w * (uint64_t)h > (uint64_t)M3_MAX_VIEWPORT_PIXELS) return false;
+    /* Runtime resize to the same size keeps the existing buffers and
+     * contents: no allocation, no flicker. */
+    if (w == backend->width && h == backend->height && backend->buffer && backend->zbuffer)
+        return true;
     int n = w * h;
     float* buffer = malloc(sizeof(float) * 3 * n);
     float* zbuffer = malloc(sizeof(float) * n);

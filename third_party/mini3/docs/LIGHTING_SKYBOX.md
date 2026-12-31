@@ -3,9 +3,11 @@
 Mini3 adds backend-independent scene-light and skybox descriptions; the native
 software rasterizer evaluates them without a GPU or additional dependency.
 The renderer vtable is unchanged. A backend that consumes `m3_frame` can read
-`frame->lights` and `frame->skybox`; this change implements the new rendering
-behavior in the software backend. The standalone WebGL2 demo is not updated and
-continues to render its pre-existing ambient/directional subset.
+`frame->lights` and `frame->skybox`; the software backend implements all of it,
+and the standalone WebGL2 backend (0.2.0) now also evaluates multiple
+directional lights, attenuated point lights, specular, emissive and unlit
+shading. The WebGL2 backend still does not render skyboxes. Specular details
+are in [SPECULAR.md](SPECULAR.md).
 
 ## Lighting
 
@@ -32,9 +34,9 @@ m3_lighting_add_point(&lights, M3_VEC3(1, 2, 0), M3_VEC3(2, 1.5f, 1),
 Point intensity uses `1 / (constant + linear*d + quadratic*d*d)`, with `d`
 the world-space distance from the shaded point to the light. Coefficients must
 be finite, nonnegative, and not all zero. Add functions return zero on success
-and -1 for invalid input or a full fixed-capacity array. Contributions use
-Lambert diffuse `max(dot(normal, lightDirection), 0)`; there are no specular
-terms or shadows. Flat mode evaluates at the face centroid; Gouraud evaluates
+and -1 for invalid input or a full fixed-capacity array. Contributions use Lambert diffuse `max(dot(normal, lightDirection), 0)` plus
+optional Blinn-Phong specular (material specular color/strength/shininess,
+camera-dependent; disabled by default) — there are no shadows. Flat mode evaluates at the face centroid; Gouraud evaluates
 at each vertex and interpolates as before. Positions use the model transform
 and normals use its inverse-transpose normal matrix, then normalize.
 
@@ -79,7 +81,7 @@ structs through `m3_lighting_init`, `{0}`, or `m3_frame_build`. However,
 binary ABI-compatible with prebuilt code. Code that manually initialized only
 the old fields of `m3_lighting` must initialize the full value before use.
 Directional and point light positions/directions are world-space; there are no
-scene-attached light nodes. The current browser WebGL2 sample does not implement
-point lights, emission, or skyboxes. Those are backend-specific follow-up work;
-other custom backends can retain their old behavior or implement these frame
+scene-attached light nodes. As of 0.2.0 the WebGL2 backend implements point
+lights, specular, emissive and unlit shading; skyboxes remain software-only.
+Other custom backends can retain their old behavior or implement these frame
 fields independently.

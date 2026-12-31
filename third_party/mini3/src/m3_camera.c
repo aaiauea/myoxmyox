@@ -41,13 +41,22 @@ m3_camera* m3_camera_create(float fov_y_deg, float aspect, float near, float far
 void m3_camera_destroy(m3_camera* camera) { free(camera); }
 
 void m3_camera_set_fov(m3_camera* camera, float fov_y_deg) {
-    if (camera) camera->fov_y_deg = fov_y_deg;
+    if (camera && isfinite(fov_y_deg) && fov_y_deg > 0.0f && fov_y_deg < 180.0f)
+        camera->fov_y_deg = fov_y_deg;
 }
 void m3_camera_set_aspect(m3_camera* camera, float aspect) {
-    if (camera) camera->aspect = aspect;
+    if (camera && isfinite(aspect) && aspect > 0.0f) camera->aspect = aspect;
+}
+int m3_camera_set_viewport_size(m3_camera* camera, int32_t width, int32_t height) {
+    if (!camera || width <= 0 || height <= 0) return 0;
+    camera->aspect = (float)width / (float)height;
+    return 1;
 }
 void m3_camera_set_near_far(m3_camera* camera, float near, float far) {
-    if (camera) { camera->near = near; camera->far = far; }
+    if (camera && isfinite(near) && isfinite(far) && near > 0.0f && far > near) {
+        camera->near = near;
+        camera->far = far;
+    }
 }
 void m3_camera_set_position(m3_camera* camera, m3_vec3 position) {
     if (camera) camera->position = position;

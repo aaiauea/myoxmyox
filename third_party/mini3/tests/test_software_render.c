@@ -780,7 +780,7 @@ TEST(software_render_ppm_export) {
     m3_software_viewport_size(backend, &w, &h);
     CHECK(w == REF_W && h == REF_H);
 
-    const char* path = "/tmp/mini3_test_render.ppm";
+    const char* path = "mini3_test_render.ppm";
     CHECK(m3_software_write_ppm(backend, path) == 1);
     destroy_backend(backend);
 

@@ -97,9 +97,54 @@ int  myx_runtime_write_screenshot(myx_runtime *rt, const char *path);
  * Returns 0 on success, -1 on failure. */
 int  myx_runtime_read_pixels(myx_runtime *rt, uint8_t *out_rgba, int buf_w, int buf_h);
 
-/* Render target dimensions in pixels (0 if unavailable). */
+/* Render target dimensions in pixels (0 if unavailable). These are physical
+ * pixels, i.e. the real framebuffer size. */
 int  myx_runtime_width(const myx_runtime *rt);
 int  myx_runtime_height(const myx_runtime *rt);
+
+/* ---- display, DPI and runtime resolution ----
+ * Physical pixels are the 3D render target; logical units are device-independent
+ * UI coordinates. Density (physical pixels per logical unit) never changes the
+ * render resolution. See runtime/myx_display.h. */
+typedef struct myx_display_info {
+    int physical_width;
+    int physical_height;
+    int logical_width;
+    int logical_height;
+    float density;
+    float aspect;
+} myx_display_info;
+
+/* Resize the render target (physical pixels) at runtime. Updates every
+ * backend viewport, the display model, and the current world camera's aspect
+ * ratio (a custom projection override is retained by the camera). Returns 0 on
+ * success, -1 for invalid dimensions or a backend rejection (nothing changes).
+ * Call on the thread that renders (the Android render thread applies surface
+ * changes this way). */
+int  myx_runtime_resize(myx_runtime *rt, int width, int height);
+
+/* Set display density (physical pixels per logical unit, e.g. Android
+ * displayMetrics.density or a desktop DPI scale). Logical size is recomputed;
+ * the render resolution is unchanged. Returns 0 on success, -1 on invalid
+ * input. */
+int  myx_runtime_set_display_density(myx_runtime *rt, float density);
+
+/* Optional explicit logical UI size, independent of density. */
+int  myx_runtime_set_logical_size(myx_runtime *rt, int width, int height);
+
+/* Query the current display model. Returns 0 on success, -1 on failure. */
+int  myx_runtime_display_info_get(const myx_runtime *rt, myx_display_info *out);
+
+/* Pointer/touch input mapping. `physical_x/physical_y` are framebuffer pixels
+ * with a top-left origin (for example Android MotionEvent.getX/getY on a
+ * surface view, or a browser clientX * devicePixelRatio). The output is a
+ * logical UI position or a normalized device coordinate ([-1,1], y up) using
+ * logical coordinates, so picking is independent of the render resolution.
+ * Returns 0 on success, -1 on failure. */
+int  myx_runtime_pointer_to_logical(const myx_runtime *rt, float physical_x,
+                                    float physical_y, float *logical_x, float *logical_y);
+int  myx_runtime_pointer_to_ndc(const myx_runtime *rt, float physical_x,
+                                float physical_y, float *ndc_x, float *ndc_y);
 
 /* Pause/resume the runtime state (does not call game callbacks; the caller is
  * responsible for invoking entry->on_pause/on_resume). Ticking a paused runtime

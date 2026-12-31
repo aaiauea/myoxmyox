@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #include "myx_runtime.h"
 #include "myx_game_api.h"
+#include "myx_display.h"
 #include "myx_character.h"
 #include "myx_character_store.h"
 
@@ -182,6 +183,9 @@ struct myx_runtime {
      * The core never calls a host OS API directly. */
     myx::PlatformClock *clock = nullptr;
     myx::PlatformStorage *storage = nullptr;
+
+    /* Physical render target vs logical UI coordinates (see myx_display.h). */
+    myx::MyxDisplay display;
 
     double start_time = 0.0;
     uint64_t frame_number = 0;
@@ -449,7 +453,8 @@ static myx_world *api_world_create(void) {
      * textures (no leaks on repeated world_create) */
     world_reset(w, g_rt ? g_rt->renderer : nullptr);
     w->scene = m3_scene_create();
-    w->camera = m3_camera_create(50.0f, 1.0f, 0.1f, 100.0f);
+    float aspect = g_rt->display.valid() ? g_rt->display.aspect() : 1.0f;
+    w->camera = m3_camera_create(50.0f, aspect, 0.1f, 100.0f);
     m3_lighting_init(&w->light);
     m3_lighting_set_ambient(&w->light, M3_VEC3(0.35f,0.35f,0.4f));
     m3_lighting_add_directional(&w->light, M3_VEC3(0.4f,1.0f,0.6f), M3_VEC3(1.0f,0.95f,0.9f));
@@ -757,6 +762,15 @@ static int api_lighting_add_point(myx_world *w,float x,float y,float z,float r,f
 }
 static void api_material_set_emissive(myx_material m,float r,float g,float b) {
     if(m) m3_material_set_emissive((m3_material*)m,M3_VEC3(r,g,b));
+}
+static void api_material_set_specular(myx_material m,float r,float g,float b) {
+    if(m) m3_material_set_specular((m3_material*)m,M3_VEC3(r,g,b));
+}
+static void api_material_set_specular_strength(myx_material m,float strength) {
+    if(m) m3_material_set_specular_strength((m3_material*)m,strength);
+}
+static void api_material_set_shininess(myx_material m,float shininess) {
+    if(m) m3_material_set_shininess((m3_material*)m,shininess);
 }
 static myx_skybox api_skybox_create_solid(float r,float g,float b) {
     if(!g_rt) return nullptr;
@@ -1355,6 +1369,8 @@ myx_runtime *myx_runtime_create(const char *save_root, const char *active_char_d
     if (!rt->renderer || !rt->renderer->valid()) {
         delete rt->renderer; rt->renderer = nullptr;
         /* still allow construction; present() will fail gracefully */
+    } else {
+        rt->display.init(rt->renderer->width(), rt->renderer->height(), 1.0f);
     }
     /* populate API table */
     myx_game_api &a = rt->api;
@@ -1392,6 +1408,9 @@ myx_runtime *myx_runtime_create(const char *save_root, const char *active_char_d
     a.lighting_add_directional = api_lighting_add_directional;
     a.lighting_add_point = api_lighting_add_point;
     a.material_set_emissive = api_material_set_emissive;
+    a.material_set_specular = api_material_set_specular;
+    a.material_set_specular_strength = api_material_set_specular_strength;
+    a.material_set_shininess = api_material_set_shininess;
     a.skybox_create_solid = api_skybox_create_solid;
     a.skybox_create_gradient = api_skybox_create_gradient;
     a.skybox_destroy = api_skybox_destroy;
@@ -1627,6 +1646,61 @@ int myx_runtime_height(const myx_runtime *rt) {
     return (rt && rt->renderer) ? rt->renderer->height() : 0;
 }
 
+int myx_runtime_resize(myx_runtime *rt, int width, int height) {
+    if (!rt || !rt->renderer) return -1;
+    if (!rt->renderer->resize(width, height)) return -1;
+    if (!rt->display.valid())
+        rt->display.init(width, height, 1.0f);
+    else if (!rt->display.resize(width, height))
+        return -1;
+    /* The 3D projection follows the physical framebuffer size. A game may
+     * still override the aspect through camera_perspective afterwards. */
+    if (rt->world.camera) m3_viewport_apply_camera(&rt->display.viewport(), rt->world.camera);
+    return 0;
+}
+
+int myx_runtime_set_display_density(myx_runtime *rt, float density) {
+    if (!rt) return -1;
+    if (!rt->display.valid()) {
+        int w = myx_runtime_width(rt), h = myx_runtime_height(rt);
+        if (w <= 0 || h <= 0) return -1;
+        if (!rt->display.init(w, h, density)) return -1;
+        return 0;
+    }
+    return rt->display.set_density(density) ? 0 : -1;
+}
+
+int myx_runtime_set_logical_size(myx_runtime *rt, int width, int height) {
+    if (!rt || !rt->display.valid()) return -1;
+    return rt->display.set_logical(width, height) ? 0 : -1;
+}
+
+int myx_runtime_display_info_get(const myx_runtime *rt, myx_display_info *out) {
+    if (!rt || !out || !rt->display.valid()) return -1;
+    myx::DisplayInfo info = rt->display.info();
+    out->physical_width = info.physical_width;
+    out->physical_height = info.physical_height;
+    out->logical_width = info.logical_width;
+    out->logical_height = info.logical_height;
+    out->density = info.density;
+    out->aspect = info.aspect;
+    return 0;
+}
+
+int myx_runtime_pointer_to_logical(const myx_runtime *rt, float physical_x,
+                                   float physical_y, float *logical_x, float *logical_y) {
+    if (!rt || !logical_x || !logical_y || !rt->display.valid()) return -1;
+    return rt->display.physical_to_logical(physical_x, physical_y, *logical_x, *logical_y)
+               ? 0 : -1;
+}
+
+int myx_runtime_pointer_to_ndc(const myx_runtime *rt, float physical_x,
+                               float physical_y, float *ndc_x, float *ndc_y) {
+    if (!rt || !ndc_x || !ndc_y || !rt->display.valid()) return -1;
+    return rt->display.physical_to_ndc(physical_x, physical_y, *ndc_x, *ndc_y)
+               ? 0 : -1;
+}
+
 void myx_runtime_pause(myx_runtime *rt) {
     if (!rt) return;
     if (rt->state == MYX_RT_RUNNING) {
@@ -1652,14 +1726,17 @@ char *myx_runtime_diagnostics(myx_runtime *rt) {
     const char *active = rt ? myx_runtime_backend_name(rt) : "unavailable";
     const char *format =
         "Myoxmyox runtime diagnostics:\n"
-        "  mini3 version: 0.1.0 (vendored base 45e4569)\n"
+        "  mini3 version: 0.2.0 (vendored commit 21f60e9, no local patches)\n"
         "  backends available: mock, software, GLES3 (platform supplied)\n"
         "  active backend: %s\n"
         "  native GPU backend: optional GLES3 with software fallback\n"
-        "  shading modes: flat, gouraud\n"
+        "  shading modes: flat, gouraud, unlit\n"
         "  max directional lights: 4, max point lights: 8\n"
         "  skyboxes: solid, gradient, cubemap (backend dependent)\n"
         "  material emission: supported\n"
+        "  material specular: Blinn-Phong (color, strength, shininess; off by default)\n"
+        "  display: physical framebuffer vs logical UI units, density scale,\n"
+        "           runtime resize, pointer coordinate mapping\n"
         "  smoothing: m3_mesh_compute_smooth_normals, custom camera matrices\n"
         "  physics: rigidbodies (box/sphere), ropes, scene raycasting\n"
         "  physics stepping: automatic per frame (fixed 1/60 s substeps, "

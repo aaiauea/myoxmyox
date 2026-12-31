@@ -121,7 +121,7 @@ target_include_directories(myxmini3_mock PUBLIC
   ${CMAKE_SOURCE_DIR}/third_party/mini3/include
   ${CMAKE_SOURCE_DIR}/third_party/mini3)
 target_link_libraries(myxmini3_mock PUBLIC myxmini3)
-set(MINI3_UPSTREAM_TESTS math scene geometry_material camera frame mock_backend texture texture_render lighting_skybox)
+set(MINI3_UPSTREAM_TESTS math scene geometry_material camera frame mock_backend texture texture_render lighting_skybox resolution_specular)
 foreach(test_name IN LISTS MINI3_UPSTREAM_TESTS)
   add_executable(test_mini3_${test_name} ../third_party/mini3/tests/test_${test_name}.c)
   target_include_directories(test_mini3_${test_name} PRIVATE
@@ -135,6 +135,15 @@ foreach(test_name IN LISTS MINI3_UPSTREAM_TESTS)
   endif()
   add_test(NAME mini3_${test_name} COMMAND test_mini3_${test_name})
 endforeach()
+
+# ---------------------------------------------------------------- display/DPI + specular integration
+add_executable(test_display_specular test_display_specular.cpp)
+target_link_libraries(test_display_specular PRIVATE myx_runtime myx_character myx_platform)
+target_include_directories(test_display_specular PRIVATE
+  ${CMAKE_SOURCE_DIR}/game_api ${CMAKE_SOURCE_DIR}/character
+  ${CMAKE_SOURCE_DIR}/platform/core
+  ${CMAKE_SOURCE_DIR}/platform/host/posix)
+add_test(NAME display_specular COMMAND test_display_specular)
 
 # ---------------------------------------------------------------- physics
 add_executable(test_physics test_physics.cpp)

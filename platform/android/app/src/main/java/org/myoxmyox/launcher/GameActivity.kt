@@ -342,8 +342,18 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        // Nothing to do: both the EGL target and software framebuffer have a
-        // fixed size and are scaled to fit while preserving aspect ratio.
+        // Physical surface size + display density. The native side queues this
+        // and applies it on the render thread (resizes the framebuffer and GLES
+        // target, updates the camera aspect, and keeps logical UI coordinates
+        // density-scaled), so rotation and window resizes work at runtime.
+        if (width > 0 && height > 0) {
+            val density = resources.displayMetrics.density
+            try {
+                MyxNative.nativeSurfaceChanged(width, height, density)
+            } catch (_: Throwable) {
+                // Native library not ready yet; the initial size will be applied.
+            }
+        }
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
@@ -629,7 +639,23 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
 
     // ---------------- Touch input -> virtual joystick ----------------
 
+    /* Last primary pointer in mapped spaces (logical UI units and NDC). */
+    @Volatile private var touchLogicalX = 0f
+    @Volatile private var touchLogicalY = 0f
+    @Volatile private var touchNdcX = 0f
+    @Volatile private var touchNdcY = 0f
+
     private fun handleTouch(event: MotionEvent): Boolean {
+        // Publish the primary pointer in logical/NDC space for UI picking.
+        // MotionEvent coordinates are physical surface pixels; the native
+        // display model converts them using the display density and logical
+        // size (kept separate from the 3D render resolution).
+        try {
+            val ndc = MyxNative.nativePointerToNdc(event.x, event.y)
+            if (ndc.size == 2) { touchNdcX = ndc[0]; touchNdcY = ndc[1] }
+            val logical = MyxNative.nativePointerToLogical(event.x, event.y)
+            if (logical.size == 2) { touchLogicalX = logical[0]; touchLogicalY = logical[1] }
+        } catch (_: Throwable) { /* native not ready */ }
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 joystickPointerId = event.getPointerId(0)

@@ -37,11 +37,14 @@ int m3_vec3_equals(m3_vec3 a, m3_vec3 b, float eps) {
 m3_quat m3_quat_identity(void) { return M3_QUAT_IDENTITY; }
 
 m3_quat m3_quat_mul(m3_quat a, m3_quat b) {
-    /* a * b: b applied first. */
+    /* Hamilton product a * b: b applied first. Mirrors the matrix convention:
+     * m3_mat4_rotation_quat(m3_quat_mul(a, b)) ==
+     * m3_mat4_multiply(m3_mat4_rotation_quat(a), m3_mat4_rotation_quat(b)),
+     * and the product of two unit quaternions is a unit quaternion. */
     return M3_QUAT(
-        b.x * a.w + a.x * b.w + b.y * a.z - a.y * b.z,
-        a.y * b.w + b.y * a.w + a.z * b.x - b.z * a.x,
-        a.z * b.w + b.z * a.w + a.x * b.y - b.x * a.y,
+        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
         a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z);
 }
 

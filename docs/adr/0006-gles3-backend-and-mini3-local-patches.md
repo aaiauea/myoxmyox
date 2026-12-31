@@ -49,3 +49,11 @@ vendored tree is read-only no longer describes that tree.
 - `renderer/myx_render_backend.h`
 - `renderer/gles/m3_gles_backend.c`
 - `platform/android/README.md`
+
+
+## Update: Mini3 0.2.0 (December 2026)
+
+The local Mini3 patches described above were contributed upstream in Mini3
+v0.2.0 (commit `21f60e978a38bcaaf573472b6f9cd772c29feb24`), together with
+resolution/DPI foundations and Blinn-Phong specular. `third_party/mini3` is
+now a verbatim sync with no local patches; see `docs/mini3-integration.md`.

@@ -11,7 +11,6 @@
  * then confirmed by mapping the solution forward again.
  */
 #include "myx_physics_scene.h"
-#include "myx_quat_math.h"
 
 #include <cmath>
 
@@ -45,7 +44,7 @@ m3_quat node_world_rotation(const m3_node* node) {
     local = m3_quat_normalize(local);
     const m3_node* parent = m3_node_parent(node);
     if (!parent) return local;
-    return m3_quat_normalize(quat_mul(node_world_rotation(parent), local));
+    return m3_quat_normalize(m3_quat_mul(node_world_rotation(parent), local));
 }
 
 /* True when the matrix's upper 3x3 is a rotation times a single uniform scale:
@@ -193,7 +192,7 @@ NodeLocalPose body_world_pose_to_node_local(const RigidBody& body, const m3_node
     pose.rotation_exact = basis_is_conformal(parent_world_matrix(node));
     const m3_quat parent_rotation = node_world_rotation(m3_node_parent(node));
     pose.rotation = m3_quat_normalize(
-        quat_mul(m3_quat_conj(parent_rotation), body.rotation()));
+        m3_quat_mul(m3_quat_conj(parent_rotation), body.rotation()));
     return pose;
 }
 

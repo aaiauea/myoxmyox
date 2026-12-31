@@ -16,7 +16,6 @@
  * there is no sleeping/warm starting. See docs/physics.md for the limits.
  */
 #include "myx_physics.h"
-#include "myx_quat_math.h"
 
 #include <cfloat>
 #include <cmath>
@@ -52,7 +51,7 @@ m3_quat integrate_rotation(m3_quat q, m3_vec3 omega, float dt) {
     if (wlen < 1e-7f) return q;
     /* q' = q + 0.5 * dt * (omega as quat) * q, world-space omega. */
     m3_quat wq = M3_QUAT(omega.x, omega.y, omega.z, 0.0f);
-    m3_quat dq = quat_mul(wq, q);
+    m3_quat dq = m3_quat_mul(wq, q);
     float h = 0.5f * dt;
     return m3_quat_normalize(M3_QUAT(q.x + h * dq.x, q.y + h * dq.y,
                                      q.z + h * dq.z, q.w + h * dq.w));

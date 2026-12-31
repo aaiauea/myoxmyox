@@ -16,6 +16,7 @@ extern "C" {
 #include "mini3/m3_material.h"
 #include "mini3/m3_geometry.h"
 #include "mini3/m3_texture.h"
+#include "mini3/m3_viewport.h"
 #include "backends/software/m3_software.h"
 #ifdef __cplusplus
 }
@@ -212,6 +213,40 @@ bool MyxRenderer::set_backend(const MyxRendererBackend &description) {
 
 bool MyxRenderer::set_software_backend() {
     return set_backend(software_description());
+}
+
+bool MyxRenderer::resize(int width, int height) {
+    if (width <= 0 || height <= 0) return false;
+    if (width > M3_MAX_VIEWPORT_DIMENSION || height > M3_MAX_VIEWPORT_DIMENSION) return false;
+    if ((uint64_t)width * (uint64_t)height > (uint64_t)M3_MAX_VIEWPORT_PIXELS) return false;
+    if ((size_t)width > SIZE_MAX / ((size_t)height * 4)) return false;
+    if (width == width_ && height == height_ && width_ > 0 && height_ > 0) return true;
+
+    BackendState *states[2] = { primary_, fallback_ };
+    int resized = 0;
+    for (int i = 0; i < 2; ++i) {
+        BackendState *state = states[i];
+        if (!state || !state->ri || !state->instance) continue;
+        bool ok = state->ri->set_viewport &&
+                  state->ri->set_viewport(state->instance, 0, 0, width, height);
+        if (!ok) {
+            /* Roll back the states already resized so no backend is left with
+             * a viewport that disagrees with width_/height_. */
+            for (int j = 0; j < i; ++j) {
+                if (states[j] && states[j]->ri && states[j]->instance && states[j]->ri->set_viewport)
+                    states[j]->ri->set_viewport(states[j]->instance, 0, 0, width_, height_);
+            }
+            return false;
+        }
+        ++resized;
+    }
+    (void)resized;
+    width_ = width;
+    height_ = height;
+    free(composite_);
+    composite_ = nullptr;
+    composed_ = false;
+    return true;
 }
 
 const char *MyxRenderer::backend_name() const {

@@ -35,9 +35,20 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+/* Capability bits reported or requested through m3_renderer_caps::flags. */
+#define M3_RENDERER_CAP_SPECULAR      (1u << 0) /* Blinn-Phong specular supported */
+#define M3_RENDERER_CAP_POINT_LIGHTS  (1u << 1) /* attenuated point lights supported */
+#define M3_RENDERER_CAP_UNLIT         (1u << 2) /* M3_SHADING_UNLIT supported */
+#define M3_RENDERER_CAP_ALPHA_BLEND   (1u << 3) /* M3_BLEND_ALPHA supported */
+#define M3_RENDERER_CAP_ARBITRARY_RES (1u << 4) /* any practical viewport size supported */
+#define M3_RENDERER_CAP_RUNTIME_RESIZE (1u << 5) /* set_viewport may change size at runtime */
+
 typedef struct {
-    /* requested shading modes; backends report support via create_shader(NULL) */
-    uint32_t flags;          /* future flags; 0 for now */
+    /* Capabilities. The creator (or backend) fills `flags` with
+     * M3_RENDERER_CAP_* bits it honors; `create` may inspect the requested
+     * value. All maintained backends support every flag they can physically
+     * implement and document any exception (see docs/NATIVE_BACKENDS.md). */
+    uint32_t flags;
     int      max_lights;     /* directional lights it will honor; >= 1 */
 } m3_renderer_caps;
 
@@ -94,5 +105,12 @@ void  m3_renderer_submit(const m3_renderer_interface *renderer, void *backend,
                          void *geometry, void *shader);
 void  m3_renderer_end_frame(const m3_renderer_interface *renderer, void *backend,
                              const m3_frame *frame);
+/* Resize the render target to width x height pixels (viewport origin 0,0).
+ * Uses the backend's set_viewport and rejects non-positive or absurd sizes
+ * before calling it. Returns true when the backend accepted the new size. */
+bool  m3_renderer_resize(const m3_renderer_interface *renderer, void *backend,
+                         int32_t width, int32_t height);
+/* Capability bits advertised in caps.flags; 0 for invalid input. */
+uint32_t m3_renderer_capabilities(const m3_renderer_caps *caps);
 
 #endif /* M3_RENDERER_H */

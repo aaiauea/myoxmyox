@@ -19,6 +19,7 @@
 #define M3_CAMERA_H
 
 #include "mini3/m3_math.h"
+#include <stdint.h>
 
 typedef struct m3_camera m3_camera;
 
@@ -26,7 +27,15 @@ m3_camera* m3_camera_create(float fov_y_deg, float aspect, float near, float far
 void       m3_camera_destroy(m3_camera* camera);
 
 void  m3_camera_set_fov(m3_camera* camera, float fov_y_deg);
+/* Aspect ratio = width / height. Only finite positive values are accepted;
+ * invalid input is ignored (the previous aspect stays active). */
 void  m3_camera_set_aspect(m3_camera* camera, float aspect);
+/* Set the aspect ratio directly from a framebuffer or viewport size in
+ * pixels. Works for any positive width/height: portrait, landscape, square
+ * and ultrawide. Returns 1 on success and 0 for invalid dimensions, leaving
+ * the camera unchanged. The custom projection override, if any, is retained
+ * (the new aspect takes effect when the override is reset). */
+int   m3_camera_set_viewport_size(m3_camera* camera, int32_t width, int32_t height);
 void  m3_camera_set_near_far(m3_camera* camera, float near, float far);
 void  m3_camera_set_position(m3_camera* camera, m3_vec3 position);
 void  m3_camera_set_rotation(m3_camera* camera, m3_quat rotation);

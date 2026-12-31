@@ -20,6 +20,10 @@ int myx_android_gles_initialize(MyxAndroidGles *graphics, JNIEnv *env,
                                 jobject surface, int width, int height);
 MyxRendererBackend myx_android_gles_backend(MyxAndroidGles *graphics);
 int myx_android_gles_active(const MyxAndroidGles *graphics);
+/* Resize the offscreen GLES target to new physical pixel dimensions. Render
+ * thread only, with the EGL context current. The framebuffer name is reused;
+ * only renderbuffer storage is reallocated. Returns 1 on success. */
+int myx_android_gles_resize(MyxAndroidGles *graphics, int width, int height);
 
 /* When a renderer is installed, the caller must select software before this
  * function destroys EGL and its GL resources. Initialization failures may call

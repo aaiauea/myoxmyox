@@ -30,18 +30,74 @@ export const TEXTURE_FORMAT = Object.freeze({ RGB8: 'rgb8', RGBA8: 'rgba8' });
 export const TEXTURE_FILTER = Object.freeze({ NEAREST: 'nearest', LINEAR: 'linear' });
 export const TEXTURE_WRAP = Object.freeze({ REPEAT: 'repeat', CLAMP: 'clamp' });
 
-export const SHADING = Object.freeze({ FLAT: 'flat', GOURAUD: 'gouraud' });
+export const SHADING = Object.freeze({ FLAT: 'flat', GOURAUD: 'gouraud', UNLIT: 'unlit' });
+export const BLEND = Object.freeze({ OPAQUE: 0, ALPHA: 1 });
 
 /* ================================================================== */
 /* Shaders (GLSL ES 3.00)                                              */
 /* ================================================================== */
 
+const MAX_DIRECTIONAL = 4;
+const MAX_POINT = 8;
+
+/* Shared lighting GLSL. Evaluates ambient + Lambert diffuse + Blinn-Phong
+ * specular for up to 4 directional and 8 attenuated point lights. Mirrors the
+ * software backend's terms; a zero specular strength preserves the legacy
+ * diffuse-only output exactly. */
+const LIGHTING_GLSL = `
+uniform vec3 uAmbient;
+uniform int uDirCount;
+uniform vec3 uDirDir[${MAX_DIRECTIONAL}];
+uniform vec3 uDirColor[${MAX_DIRECTIONAL}];
+uniform int uPointCount;
+uniform vec3 uPointPos[${MAX_POINT}];
+uniform vec3 uPointColor[${MAX_POINT}];
+uniform vec3 uPointAtten[${MAX_POINT}];
+uniform vec3 uSpecular;
+uniform float uSpecStrength;
+uniform float uShininess;
+
+void accumulateLight(vec3 n, vec3 worldPos, vec3 cameraPos, vec3 l, vec3 color, float attenuation,
+                     inout vec3 diffuse, inout vec3 specular) {
+    float ndl = dot(n, l);
+    if (ndl > 0.0) {
+        diffuse += ndl * color * attenuation;
+        if (uSpecStrength > 0.0) {
+            vec3 v = normalize(cameraPos - worldPos);
+            vec3 h = normalize(l + v);
+            float ndh = max(dot(n, h), 0.0);
+            specular += pow(ndh, uShininess) * uSpecStrength * attenuation * color * uSpecular;
+        }
+    }
+}
+
+void computeLighting(vec3 n, vec3 worldPos, vec3 cameraPos, out vec3 diffuse, out vec3 specular) {
+    diffuse = uAmbient;
+    specular = vec3(0.0);
+    for (int i = 0; i < ${MAX_DIRECTIONAL}; i++) {
+        if (i >= uDirCount) break;
+        accumulateLight(n, worldPos, cameraPos, uDirDir[i], uDirColor[i], 1.0, diffuse, specular);
+    }
+    for (int i = 0; i < ${MAX_POINT}; i++) {
+        if (i >= uPointCount) break;
+        vec3 delta = uPointPos[i] - worldPos;
+        float dist = length(delta);
+        if (dist <= 0.0) continue;
+        vec3 l = delta / dist;
+        vec3 a = uPointAtten[i];
+        float den = a.x + a.y * dist + a.z * dist * dist;
+        if (den <= 1e-20) continue;
+        accumulateLight(n, worldPos, cameraPos, l, uPointColor[i], 1.0 / den, diffuse, specular);
+    }
+}
+`;
+
 const FLAT_VERTEX = `#version 300 es
 layout(location=3) in vec2 aUV;
-out highp vec2 vUV;
 layout(location=0) in vec3 aPos;
 layout(location=1) in vec3 aNormal;
 layout(location=2) in vec3 aColor;
+out highp vec2 vUV;
 out vec3 vVertexColor;
 out vec3 vWorldPos;
 uniform mat4 uModel;
@@ -55,60 +111,102 @@ void main() {
 }`;
 
 const FLAT_FRAGMENT = `#version 300 es
-precision mediump float;
+precision highp float;
 in highp vec2 vUV;
-uniform sampler2D uTexture;
-uniform bool uTextured;
 in vec3 vWorldPos;
 in vec3 vVertexColor;
+uniform sampler2D uTexture;
+uniform bool uTextured;
 uniform vec3 uDiffuse;
-uniform vec3 uAmbient;
-uniform vec3 uLightDir;
-uniform vec3 uLightColor;
+uniform vec3 uEmissive;
+uniform vec3 uCameraPos;
+uniform float uOpacity;
+${LIGHTING_GLSL}
 out vec4 outColor;
 void main() {
     vec3 fdx = dFdx(vWorldPos);
     vec3 fdy = dFdy(vWorldPos);
     vec3 n = normalize(cross(fdx, fdy));
-    float d = dot(n, uLightDir);
-    vec3 I = uAmbient;
-    if (d > 0.0) I += d * uLightColor;
-    outColor = vec4(uDiffuse * I * (uTextured ? vVertexColor * texture(uTexture, vUV).rgb : vec3(1.0)), 1.0);
+    vec3 diffuseLight, specular;
+    computeLighting(n, vWorldPos, uCameraPos, diffuseLight, specular);
+    vec4 texel = uTextured ? texture(uTexture, vUV) : vec4(1.0);
+    /* Legacy flat shading uses vertex colors only when textured. */
+    vec3 vc = uTextured ? vVertexColor : vec3(1.0);
+    vec3 color = uDiffuse * diffuseLight * vc * texel.rgb + specular + uEmissive;
+    outColor = vec4(color, texel.a * uOpacity);
 }`;
 
 const GOURAUD_VERTEX = `#version 300 es
 layout(location=3) in vec2 aUV;
-out highp vec2 vUV;
 layout(location=0) in vec3 aPos;
 layout(location=1) in vec3 aNormal;
 layout(location=2) in vec3 aColor;
+out highp vec2 vUV;
 out vec3 vColor;
+out float vAlpha;
 uniform mat4 uModel;
 uniform mat4 uViewProj;
 uniform mat4 uNormalMat;
 uniform vec3 uDiffuse;
-uniform vec3 uAmbient;
-uniform vec3 uLightDir;
-uniform vec3 uLightColor;
+uniform vec3 uEmissive;
+uniform vec3 uCameraPos;
+uniform float uOpacity;
+${LIGHTING_GLSL}
 void main() {
     vUV = aUV;
-    gl_Position = uViewProj * uModel * vec4(aPos, 1.0);
+    vAlpha = uOpacity;
+    vec4 worldPos = uModel * vec4(aPos, 1.0);
+    gl_Position = uViewProj * worldPos;
     vec3 worldNormal = normalize((uNormalMat * vec4(aNormal, 0.0)).xyz);
-    float d = dot(worldNormal, uLightDir);
-    vec3 I = uAmbient;
-    if (d > 0.0) I += d * uLightColor;
-    vColor = uDiffuse * I * aColor;
+    vec3 diffuseLight, specular;
+    computeLighting(worldNormal, worldPos.xyz, uCameraPos, diffuseLight, specular);
+    vColor = uDiffuse * diffuseLight * aColor + specular + uEmissive;
 }`;
 
 const GOURAUD_FRAGMENT = `#version 300 es
-precision mediump float;
+precision highp float;
 in highp vec2 vUV;
+in vec3 vColor;
+in float vAlpha;
 uniform sampler2D uTexture;
 uniform bool uTextured;
-in vec3 vColor;
 out vec4 outColor;
 void main() {
-    outColor = vec4(vColor * (uTextured ? texture(uTexture, vUV).rgb : vec3(1.0)), 1.0);
+    vec4 texel = uTextured ? texture(uTexture, vUV) : vec4(1.0);
+    outColor = vec4(vColor * texel.rgb, texel.a * vAlpha);
+}`;
+
+const UNLIT_VERTEX = `#version 300 es
+layout(location=3) in vec2 aUV;
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNormal;
+layout(location=2) in vec3 aColor;
+out highp vec2 vUV;
+out vec3 vColor;
+out float vAlpha;
+uniform mat4 uModel;
+uniform mat4 uViewProj;
+uniform vec3 uDiffuse;
+uniform vec3 uEmissive;
+uniform float uOpacity;
+void main() {
+    vUV = aUV;
+    gl_Position = uViewProj * uModel * vec4(aPos, 1.0);
+    vColor = uDiffuse * aColor + uEmissive;
+    vAlpha = uOpacity;
+}`;
+
+const UNLIT_FRAGMENT = `#version 300 es
+precision highp float;
+in highp vec2 vUV;
+in vec3 vColor;
+in float vAlpha;
+uniform sampler2D uTexture;
+uniform bool uTextured;
+out vec4 outColor;
+void main() {
+    vec4 texel = uTextured ? texture(uTexture, vUV) : vec4(1.0);
+    outColor = vec4(vColor * texel.rgb, texel.a * vAlpha);
 }`;
 
 /* ================================================================== */
@@ -163,10 +261,11 @@ function mat4RotationEuler(pitch, yaw, roll) {
 }
 
 function quatMul(a, b) {
+    /* Hamilton product a * b (b applied first); matches the C core. */
     return {
-        x: b.x * a.w + a.x * b.w + b.y * a.z - a.y * b.z,
-        y: a.y * b.w + b.y * a.w + a.z * b.x - b.z * a.x,
-        z: a.z * b.w + b.z * a.w + a.x * b.y - b.x * a.y,
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
         w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
     };
 }
@@ -220,6 +319,41 @@ function mat4LookAt(eye, target, up) {
     m[14] = f[0] * eye[0] + f[1] * eye[1] + f[2] * eye[2];
     m[15] = 1;
     return m;
+}
+
+/* General 4x4 inverse (column-major). Returns null for singular matrices. */
+function mat4Inverse(m) {
+    const a00 = m[0], a01 = m[1], a02 = m[2], a03 = m[3];
+    const a10 = m[4], a11 = m[5], a12 = m[6], a13 = m[7];
+    const a20 = m[8], a21 = m[9], a22 = m[10], a23 = m[11];
+    const a30 = m[12], a31 = m[13], a32 = m[14], a33 = m[15];
+    const b00 = a00 * a11 - a01 * a10, b01 = a00 * a12 - a02 * a10;
+    const b02 = a00 * a13 - a03 * a10, b03 = a01 * a12 - a02 * a11;
+    const b04 = a01 * a13 - a03 * a11, b05 = a02 * a13 - a03 * a12;
+    const b06 = a20 * a31 - a21 * a30, b07 = a20 * a32 - a22 * a30;
+    const b08 = a20 * a33 - a23 * a30, b09 = a21 * a32 - a22 * a31;
+    const b10 = a21 * a33 - a23 * a31, b11 = a22 * a33 - a23 * a32;
+    const det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
+    if (!Number.isFinite(det) || Math.abs(det) < 1e-20) return null;
+    const id = 1.0 / det;
+    const out = new Float32Array(16);
+    out[0] = (a11 * b11 - a12 * b10 + a13 * b09) * id;
+    out[1] = (a02 * b10 - a01 * b11 - a03 * b09) * id;
+    out[2] = (a31 * b05 - a32 * b04 + a33 * b03) * id;
+    out[3] = (a22 * b04 - a21 * b05 - a23 * b03) * id;
+    out[4] = (a12 * b08 - a10 * b11 - a13 * b07) * id;
+    out[5] = (a00 * b11 - a02 * b08 + a03 * b07) * id;
+    out[6] = (a32 * b02 - a30 * b05 - a33 * b01) * id;
+    out[7] = (a20 * b05 - a22 * b02 + a23 * b01) * id;
+    out[8] = (a10 * b10 - a11 * b08 + a13 * b06) * id;
+    out[9] = (a01 * b08 - a00 * b10 - a03 * b06) * id;
+    out[10] = (a30 * b04 - a31 * b02 + a33 * b00) * id;
+    out[11] = (a21 * b02 - a20 * b04 - a23 * b00) * id;
+    out[12] = (a11 * b07 - a10 * b09 - a12 * b06) * id;
+    out[13] = (a00 * b09 - a01 * b07 + a02 * b06) * id;
+    out[14] = (a31 * b01 - a30 * b03 - a32 * b00) * id;
+    out[15] = (a20 * b03 - a21 * b01 + a22 * b00) * id;
+    return out;
 }
 
 /* Upper 3x3 of a mat4 assumed to carry TRS; we only need the normal matrix,
@@ -288,9 +422,21 @@ export class WebGL2Backend {
 
     /* --- contract: viewport --- */
     setViewport(x, y, width, height) {
+        /* Same validation as the C core: integer, non-negative origin, positive
+         * size, and no dimensions beyond practical framebuffer limits. */
+        if (![x, y, width, height].every(Number.isInteger)) return false;
+        if (x < 0 || y < 0 || width <= 0 || height <= 0) return false;
+        if (width > 32768 || height > 32768 || width * height > 64 * 1024 * 1024) return false;
         this.viewport = { x, y, width, height };
         this.gl.viewport(x, y, width, height);
         return true;
+    }
+
+    /* Runtime resize policy: the WebGL2 drawing buffer belongs to the canvas,
+     * so the caller sizes the canvas (physical pixels) and then calls
+     * setViewport(0, 0, width, height). This helper validates and applies it. */
+    resize(width, height) {
+        return this.setViewport(0, 0, width, height);
     }
 
     /* --- contract: geometry --- */
@@ -451,13 +597,14 @@ export class WebGL2Backend {
 
     /* --- contract: shaders --- */
     createShader(mode) {
-        if (mode !== SHADING.FLAT && mode !== SHADING.GOURAUD) return null;
+        if (mode !== SHADING.FLAT && mode !== SHADING.GOURAUD && mode !== SHADING.UNLIT) return null;
         if (this._shaders[mode]) return this._shaders[mode];
 
         const gl = this.gl;
-        const isFlat = mode === SHADING.FLAT;
-        const vs = isFlat ? FLAT_VERTEX : GOURAUD_VERTEX;
-        const fs = isFlat ? FLAT_FRAGMENT : GOURAUD_FRAGMENT;
+        const vs = mode === SHADING.FLAT ? FLAT_VERTEX
+                 : mode === SHADING.GOURAUD ? GOURAUD_VERTEX : UNLIT_VERTEX;
+        const fs = mode === SHADING.FLAT ? FLAT_FRAGMENT
+                 : mode === SHADING.GOURAUD ? GOURAUD_FRAGMENT : UNLIT_FRAGMENT;
 
         const vsSrc = vs;
         const fsSrc = fs;
@@ -494,9 +641,20 @@ export class WebGL2Backend {
                 uViewProj: gl.getUniformLocation(program, 'uViewProj'),
                 uNormalMat: gl.getUniformLocation(program, 'uNormalMat'),
                 uDiffuse: gl.getUniformLocation(program, 'uDiffuse'),
+                uEmissive: gl.getUniformLocation(program, 'uEmissive'),
+                uSpecular: gl.getUniformLocation(program, 'uSpecular'),
+                uSpecStrength: gl.getUniformLocation(program, 'uSpecStrength'),
+                uShininess: gl.getUniformLocation(program, 'uShininess'),
+                uCameraPos: gl.getUniformLocation(program, 'uCameraPos'),
+                uOpacity: gl.getUniformLocation(program, 'uOpacity'),
                 uAmbient: gl.getUniformLocation(program, 'uAmbient'),
-                uLightDir: gl.getUniformLocation(program, 'uLightDir'),
-                uLightColor: gl.getUniformLocation(program, 'uLightColor'),
+                uDirCount: gl.getUniformLocation(program, 'uDirCount'),
+                uDirDir: gl.getUniformLocation(program, 'uDirDir'),
+                uDirColor: gl.getUniformLocation(program, 'uDirColor'),
+                uPointCount: gl.getUniformLocation(program, 'uPointCount'),
+                uPointPos: gl.getUniformLocation(program, 'uPointPos'),
+                uPointColor: gl.getUniformLocation(program, 'uPointColor'),
+                uPointAtten: gl.getUniformLocation(program, 'uPointAtten'),
             },
         };
         this._shaders[mode] = shader;
@@ -541,7 +699,9 @@ export class WebGL2Backend {
         const gl = this.gl;
 
         const model = draw.model || mat4Identity();
-        const viewProj = mat4Multiply(frame.proj, frame.view);
+        const view = frame.view || mat4Identity();
+        const proj = frame.proj || mat4Identity();
+        const viewProj = mat4Multiply(proj, view);
         const normalMat3 = inverseTranspose3x3(upper3x3(model));
         /* normal matrix as mat4 (upper 3x3 + identity bottom-right) */
         const normalMat = [
@@ -550,7 +710,10 @@ export class WebGL2Backend {
             normalMat3[2], normalMat3[5], normalMat3[8], 0,
             0, 0, 0, 1,
         ];
+        const invView = mat4Inverse(view);
+        const cameraPos = invView ? [invView[12], invView[13], invView[14]] : [0, 0, 0];
 
+        const material = draw.material || {};
         const u = shader.uniforms || {};
         gl.useProgram(shader.program);
         this._currentProgram = shader.program;
@@ -560,35 +723,86 @@ export class WebGL2Backend {
         if (shader.mode === SHADING.GOURAUD) {
             gl.uniformMatrix4fv(u.uNormalMat, false, normalMat);
         }
-        const diffuse = draw.material && draw.material.diffuse ? draw.material.diffuse : { x: 1, y: 1, z: 1 };
-        gl.uniform3f(u.uDiffuse, diffuse.x ?? diffuse[0] ?? 1, diffuse.y ?? diffuse[1] ?? 1, diffuse.z ?? diffuse[2] ?? 1);
+        const diffuse = material.diffuse ? this._vec3(material.diffuse) : [1, 1, 1];
+        gl.uniform3f(u.uDiffuse, diffuse[0], diffuse[1], diffuse[2]);
+        const emissive = material.emissive ? this._vec3(material.emissive) : [0, 0, 0];
+        gl.uniform3f(u.uEmissive, emissive[0], emissive[1], emissive[2]);
+        const specular = material.specular ? this._vec3(material.specular) : [0, 0, 0];
+        gl.uniform3f(u.uSpecular, specular[0], specular[1], specular[2]);
+        const specStrength = Number.isFinite(material.specularStrength) ? Math.max(0, material.specularStrength) : 0;
+        const shininess = Number.isFinite(material.shininess) ? Math.max(1, material.shininess) : 32;
+        gl.uniform1f(u.uSpecStrength, specStrength);
+        gl.uniform1f(u.uShininess, shininess);
+        gl.uniform3f(u.uCameraPos, cameraPos[0], cameraPos[1], cameraPos[2]);
+        const opacity = Number.isFinite(material.opacity) ? Math.min(1, Math.max(0, material.opacity)) : 1;
+        gl.uniform1f(u.uOpacity, opacity);
 
-        const texture = draw.material && draw.material.texture;
+        const texture = material.texture;
         const textured = geometry.hasUVs && this._textures.has(texture);
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, textured ? texture.handle : null);
         gl.uniform1i(u.uTexture, 0);
         gl.uniform1i(u.uTextured, textured ? 1 : 0);
 
+        /* Lights: ambient + up to 4 directional and 8 attenuated point lights.
+         * With no frame lights the historical ambient/directional fallback is
+         * used so legacy demos keep their look. */
         const lights = frame.lights;
-        const ambient = lights ? lights.ambient : { x: 0.2, y: 0.2, z: 0.25 };
-        const ambientVec = this._vec3(ambient);
-        gl.uniform3f(u.uAmbient, ambientVec[0], ambientVec[1], ambientVec[2]);
+        const ambient = this._vec3(lights && lights.ambient ? lights.ambient : [0.2, 0.2, 0.25]);
+        gl.uniform3f(u.uAmbient, ambient[0], ambient[1], ambient[2]);
 
-        /* directional light: take the first directional light in the frame */
-        let dir = [0.4, 1.0, 0.6], col = lights ? [0, 0, 0] : [1.0, 0.95, 0.9];
-        if (lights && lights.directional && lights.directional.length > 0) {
-            const d = this._vec3(lights.directional[0].direction);
-            const len = Math.hypot(d[0], d[1], d[2]) || 1;
-            dir = [d[0] / len, d[1] / len, d[2] / len];
-            const c = this._vec3(lights.directional[0].color);
-            col = [c[0], c[1], c[2]];
+        const dirDirs = [];
+        const dirColors = [];
+        const pointPos = [];
+        const pointColors = [];
+        const pointAttens = [];
+        if (lights && Array.isArray(lights.directional)) {
+            for (const l of lights.directional.slice(0, MAX_DIRECTIONAL)) {
+                const d = this._vec3(l.direction);
+                const len = Math.hypot(d[0], d[1], d[2]) || 1;
+                dirDirs.push(d[0] / len, d[1] / len, d[2] / len);
+                const c = this._vec3(l.color);
+                dirColors.push(c[0], c[1], c[2]);
+            }
+        } else if (!lights) {
+            dirDirs.push(0.4 / 1.22477, 1.0 / 1.22477, 0.6 / 1.22477);
+            dirColors.push(1.0, 0.95, 0.9);
         }
-        gl.uniform3f(u.uLightDir, dir[0], dir[1], dir[2]);
-        gl.uniform3f(u.uLightColor, col[0], col[1], col[2]);
+        if (lights && Array.isArray(lights.point)) {
+            for (const p of lights.point.slice(0, MAX_POINT)) {
+                const pos = this._vec3(p.position);
+                const c = this._vec3(p.color);
+                const ca = Number.isFinite(p.constantAttenuation ?? p.constant_attenuation) ? (p.constantAttenuation ?? p.constant_attenuation) : 1;
+                const la = Number.isFinite(p.linearAttenuation ?? p.linear_attenuation) ? (p.linearAttenuation ?? p.linear_attenuation) : 0;
+                const qa = Number.isFinite(p.quadraticAttenuation ?? p.quadratic_attenuation) ? (p.quadraticAttenuation ?? p.quadratic_attenuation) : 0;
+                pointPos.push(pos[0], pos[1], pos[2]);
+                pointColors.push(c[0], c[1], c[2]);
+                pointAttens.push(Math.max(0, ca), Math.max(0, la), Math.max(0, qa));
+            }
+        }
+        gl.uniform1i(u.uDirCount, dirDirs.length / 3);
+        gl.uniform3fv(u.uDirDir, new Float32Array(dirDirs));
+        gl.uniform3fv(u.uDirColor, new Float32Array(dirColors));
+        gl.uniform1i(u.uPointCount, pointPos.length / 3);
+        gl.uniform3fv(u.uPointPos, new Float32Array(pointPos));
+        gl.uniform3fv(u.uPointColor, new Float32Array(pointColors));
+        gl.uniform3fv(u.uPointAtten, new Float32Array(pointAttens));
+
+        /* Alpha blending: alpha materials blend and do not write depth. */
+        const blended = material.blendMode === 'alpha' || material.blend_mode === BLEND.ALPHA || material.blend_mode === 1;
+        if (blended) {
+            gl.enable(gl.BLEND);
+            gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+            gl.depthMask(false);
+        } else {
+            gl.disable(gl.BLEND);
+            gl.depthMask(true);
+        }
 
         gl.drawElements(gl.TRIANGLES, geometry.indexCount, geometry.indexType, 0);
 
+        gl.depthMask(true);
+        gl.disable(gl.BLEND);
         gl.bindVertexArray(null);
         return true;
     }

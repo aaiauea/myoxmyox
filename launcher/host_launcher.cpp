@@ -179,7 +179,8 @@ static bool extract_dependencies(const myx_package *pkg, const char *save_root,
 static int run_game_child(const char *lib_path, int frames, const char *out_png,
                           const char *save_root, const char *char_dir,
                           const char *game_id_for_log,
-                          const std::vector<dep_load> &deps) {
+                          const std::vector<dep_load> &deps,
+                          int width, int height, float density) {
     myx_runtime_install_crash_handler(game_id_for_log,
                                      (std::string(save_root) + "/crash.log").c_str());
 
@@ -218,6 +219,22 @@ static int run_game_child(const char *lib_path, int frames, const char *out_png,
     if (!rt) { dlclose(handle); return 4; }
     myx_runtime_load_active_character(rt);
     myx_runtime_set_game_id(rt, entry->game_id ? entry->game_id : "game");
+    if (width > 0 && height > 0) {
+        if (myx_runtime_resize(rt, width, height) != 0)
+            fprintf(stderr, "warning: could not resize framebuffer to %dx%d; keeping %dx%d\n",
+                    width, height, myx_runtime_width(rt), myx_runtime_height(rt));
+    }
+    if (density > 0.0f) {
+        if (myx_runtime_set_display_density(rt, density) != 0)
+            fprintf(stderr, "warning: invalid display density %.3f ignored\n", (double)density);
+    }
+    {
+        myx_display_info info;
+        if (myx_runtime_display_info_get(rt, &info) == 0)
+            printf("Display: physical %dx%d, logical %dx%d, density %.2f, aspect %.4f\n",
+                   info.physical_width, info.physical_height, info.logical_width,
+                   info.logical_height, (double)info.density, (double)info.aspect);
+    }
 
     printf("Launching '%s' (%s) v%u.%u.%u\n",
            entry->display_name ? entry->display_name : "?",
@@ -262,7 +279,8 @@ static int run_game_child(const char *lib_path, int frames, const char *out_png,
 
 /* Parent side: validate + extract the package, fork, supervise the child. */
 static int run_game(const char *myxm_path, int frames, const char *out_png,
-                    const char *save_root, const char *char_dir) {
+                    const char *save_root, const char *char_dir,
+                    int width, int height, float density) {
     mkdir_one(save_root);
     mkdir_one(char_dir);
 
@@ -323,7 +341,7 @@ static int run_game(const char *myxm_path, int frames, const char *out_png,
         /* child: _exit so atexit handlers/destructors of the parent state are
          * not run twice */
         int rc = run_game_child(tmp.c_str(), frames, out_png, save_root, char_dir,
-                                game_id.c_str(), deps);
+                                game_id.c_str(), deps, width, height, density);
         _exit(rc);
     }
     int status = 0;
@@ -371,6 +389,8 @@ int main(int argc, char **argv) {
     myx::posix::install_platform_services();
     std::string mode, target, out, save_root = "/tmp/myox_saves", char_dir = "/tmp/myox_chars";
     int frames = 120, abi = MYX_HOST_ABI;
+    int width = 0, height = 0;
+    float density = 0.0f;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--run" && i + 1 < argc) { mode = "run"; target = argv[++i]; }
@@ -380,10 +400,14 @@ int main(int argc, char **argv) {
         else if (a == "--save-root" && i + 1 < argc) { save_root = argv[++i]; }
         else if (a == "--char-dir" && i + 1 < argc) { char_dir = argv[++i]; }
         else if (a == "--abi" && i + 1 < argc) { abi = atoi(argv[++i]); }
+        else if (a == "--width" && i + 1 < argc) { width = atoi(argv[++i]); }
+        else if (a == "--height" && i + 1 < argc) { height = atoi(argv[++i]); }
+        else if (a == "--density" && i + 1 < argc) { density = (float)atof(argv[++i]); }
     }
-    if (mode == "run")    return run_game(target.c_str(), frames, out.c_str(), save_root.c_str(), char_dir.c_str());
+    if (mode == "run")    return run_game(target.c_str(), frames, out.c_str(), save_root.c_str(), char_dir.c_str(), width, height, density);
     if (mode == "check")  return check_package(target.c_str(), abi);
     fprintf(stderr, "usage: host_launcher --run <game.myxm> [--frames N] [--out shot.png] [--save-root D] [--char-dir D]\n"
+                    "                            [--width W --height H] [--density F]\n"
                     "       host_launcher --check <game.myxm> [--abi N]\n"
                     "exit codes: 0 ok, 1 usage, 2 io, 3 package rejected, 4 launch failure, 5 crashed, 6 game error\n");
     return 1;
