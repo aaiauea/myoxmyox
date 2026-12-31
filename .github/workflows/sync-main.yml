@@ -22,7 +22,8 @@ jobs:
           git fetch --no-tags /tmp/repo.bundle 'refs/heads/main:refs/remotes/bundle/main'
           TARGET=$(git rev-parse refs/remotes/bundle/main)
           echo "target=$TARGET"
-          git cat-file -p "$TARGET" | head -6
+          git config user.name "Myoxmyox Sync"
+          git config user.email "sync@users.noreply.github.com"
           git tag -f -a v0.4.0 -m "Myoxmyox 0.4.0: graphics and API overhaul with Myoxmyox Studio" "$TARGET"
       - name: Push main and tag
         run: |
