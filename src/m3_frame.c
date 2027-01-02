@@ -138,32 +138,56 @@ int m3_frame_set_shadows(m3_frame* frame, const m3_shadow_settings* settings) {
     if ((size_t)light_index >= light_count) light_index = (int)light_count - 1;
     frame->shadows.light_index = light_index;
 
-    m3_vec3 mn, mx;
-    if (!frame_caster_bounds(frame, &mn, &mx)) return 0;
-    /* Expand bounds by a small margin to avoid clipping. */
-    float margin = 0.1f;
-    mn.x -= margin; mn.y -= margin; mn.z -= margin;
-    mx.x += margin; mx.y += margin; mx.z += margin;
+    m3_vec3 light_dir;
+    if (!m3_vec3_normalize(frame->lights.directional[light_index].direction, &light_dir))
+        return 0;
 
-    m3_vec3 center = M3_VEC3((mn.x + mx.x) * 0.5f, (mn.y + mx.y) * 0.5f, (mn.z + mx.z) * 0.5f);
-    m3_vec3 size = M3_VEC3(mx.x - mn.x, mx.y - mn.y, mx.z - mn.z);
-    float max_extent = size.x;
-    if (size.y > max_extent) max_extent = size.y;
-    if (size.z > max_extent) max_extent = size.z;
-    if (max_extent < 0.001f) max_extent = 0.001f;
+    m3_vec3 bmin, bmax;
+    if (!frame_caster_bounds(frame, &bmin, &bmax)) return 0;
 
-    m3_vec3 light_dir = frame->lights.directional[light_index].direction;
+    m3_vec3 center = M3_VEC3((bmin.x + bmax.x) * 0.5f, (bmin.y + bmax.y) * 0.5f,
+                             (bmin.z + bmax.z) * 0.5f);
+    m3_vec3 extent = m3_vec3_sub(bmax, bmin);
+    float radius = 0.5f * m3_vec3_len(extent);
+    if (!(radius > 1e-4f)) radius = 1e-4f;
+
+    /* Pick a stable up vector that is not parallel to the light direction. */
     m3_vec3 up = M3_VEC3(0.0f, 1.0f, 0.0f);
     if (fabsf(m3_vec3_dot(light_dir, up)) > 0.99f) up = M3_VEC3(0.0f, 0.0f, 1.0f);
-    m3_vec3 eye = M3_VEC3(center.x - light_dir.x * max_extent * 2.0f,
-                          center.y - light_dir.y * max_extent * 2.0f,
-                          center.z - light_dir.z * max_extent * 2.0f);
-    frame->shadow_view = m3_mat4_look_at(eye, center, up);
 
-    float ortho_size = max_extent * 1.5f;
-    frame->shadow_proj = m3_mat4_orthographic(-ortho_size, ortho_size,
-                                             -ortho_size, ortho_size,
-                                             0.1f, max_extent * 5.0f);
+    /* The light sits along its direction (surface -> light) beyond the scene. */
+    float light_distance = radius * 2.0f + 1.0f;
+    m3_vec3 eye = m3_vec3_add(center, m3_vec3_scale(light_dir, light_distance));
+    m3_mat4 view = m3_mat4_look_at(eye, center, up);
+
+    /* Fit the orthographic box to the caster AABB corners in light space. */
+    float min_x = FLT_MAX, max_x = -FLT_MAX;
+    float min_y = FLT_MAX, max_y = -FLT_MAX;
+    float min_z = FLT_MAX, max_z = -FLT_MAX;
+    for (int corner = 0; corner < 8; corner++) {
+        m3_vec3 p = M3_VEC3((corner & 1) ? bmax.x : bmin.x,
+                            (corner & 2) ? bmax.y : bmin.y,
+                            (corner & 4) ? bmax.z : bmin.z);
+        m3_vec3 lp = m3_mat4_transform_point(view, p);
+        if (lp.x < min_x) min_x = lp.x;
+        if (lp.x > max_x) max_x = lp.x
+        if (lp.y < min_y) min_y = lp.y;
+        if (lp.y > max_y) max_y = lp.y;
+        if (lp.z < min_z) min_z = lp.z ;
+        if (lp.z > max_z) max_z = lp.z;
+    }
+    float span_x = max_x - min_x, span_y = max_y - min_y;
+    float pad = 0.05f * fmaxf(span_x, span_y) + 1e-3f;
+    float margin = 0.1f * radius + 0.01f;
+    float near_plane = -max_z - margin;
+    float far_plane = -min_z + margin;
+    if (near_plane < 0.01f) near_plane = 0.01f;
+    if (far_plane <= near_plane) far_plane = near_plane + 1.0f;
+
+    frame->shadow_view = view;
+    frame->shadow_proj = m3_mat4_orthographic(min_x - pad, max_x + pad,
+                                               min_y - pad, max_y + pad,
+                                               near_plane, far_plane);
     frame->shadow_pass = 1;
     return 1;
 }
