@@ -1,4 +1,3 @@
-/* test_texture.c - texture, UV, and material borrowing tests */
 #include "test.h"
 #include "mini3/m3_geometry.h"
 #include "mini3/m3_material.h"

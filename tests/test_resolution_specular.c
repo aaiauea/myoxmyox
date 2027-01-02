@@ -291,7 +291,7 @@ TEST(specular_directional_camera_dependent) {
 
     /* higher shininess narrows the highlight */
     float sharp[3];
-    b = specular_render(&side, side, M3_VEC3(1, 1, 1), 0.5f, 64.0f, M3_SHADING_FLAT, sharp);
+    b = specular_render(&l, side, M3_VEC3(1, 1, 1), 0.5f, 64.0f, M3_SHADING_FLAT, sharp);
     m3_software_destroy(b);
     CHECK(sharp[0] < off_axis[0]);
 }

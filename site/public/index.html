@@ -1,1 +1,624 @@
-<!-- site index -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>MyoxMyox - Player Scene</title>
+<style>
+  :root { color-scheme: dark; --accent: #6cf; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #0a0c12; color: #e8e6e1; font-family: system-ui, -apple-system, sans-serif; }
+  #app { position: fixed; inset: 0; display: flex; flex-direction: column; }
+  #stage { position: relative; flex: 1; min-height: 0; }
+  canvas { width: 100%; height: 100%; display: block; touch-action: none; }
+  /* HUD */
+  #hud { position: absolute; top: max(8px, env(safe-area-inset-top)); left: 8px; right: 8px; display: flex; justify-content: space-between; pointer-events: none; font-size: clamp(11px, 2.6vw, 14px); color: #b8bccf; }
+  #hud .card { background: rgba(20,22,29,0.7); border: 1px solid #23262f; border-radius: 8px; padding: 4px 8px; }
+  /* Joystick movement bounding box (invisible touch zone, bottom-left) */
+  #joyZone { position: absolute; left: 0; bottom: 0; width: 60%; height: 65%; touch-action: none; }
+  /* Joystick: teleports to the touch point inside the zone, clamped to stay inside it */
+  #joystick { position: absolute; left: 0; top: 0; width: clamp(110px, 28vw, 160px); height: clamp(110px, 28vw, 160px); transform: translate(-50%, -50%); pointer-events: none; }
+  .joy-base { position: absolute; inset: 0; border-radius: 50%; background: rgba(26,29,38,0.6); border: 2px solid #2c3040; }
+  .joy-knob { position: absolute; left: 50%; top: 50%; width: 44%; height: 44%; transform: translate(-50%, -50%); border-radius: 50%; background: rgba(108,204,255,0.7); border: 2px solid #6cf; pointer-events: none; }
+  /* Jump button */
+  #jumpBtn { position: absolute; right: max(12px, env(safe-area-inset-right)); bottom: max(12px, env(safe-area-inset-bottom)); width: clamp(64px, 16vw, 90px); height: clamp(64px, 16vw, 90px); border-radius: 50%; background: rgba(26,29,38,0.7); border: 2px solid #2c3040; color: #e8e6e1; font-size: clamp(12px, 3vw, 16px); display: flex; align-items: center; justify-content: center; user-select: none; }
+  #jumpBtn:active { background: rgba(108,204,255,0.3); }
+  /* Desktop hint */
+  #hint { position: absolute; bottom: 6px; left: 50%; transform: translateX(-50%); font-size: 11px; color: #6b7080; pointer-events: none; text-align: center; }
+  @media (max-width: 600px) { #hint { display: none; } }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="stage">
+    <canvas id="gl"></canvas>
+    <div id="hud">
+      <div class="card" id="status">Loading…</div>
+      <div class="card" id="info">pos: 0,0,0</div>
+    </div>
+    <div id="joyZone"></div>
+    <div id="joystick"><div class="joy-base"></div><div class="joy-knob" id="knob"></div></div>
+    <div id="jumpBtn">JUMP</div>
+    <div id="hint">WASD move · Space jump · drag to look · mobile: joystick + drag + jump</div>
+  </div>
+</div>
+<script type="module">
+import { WebGL2Backend, SHADING, TEXTURE_FORMAT } from './backends/webgl2/m3-webgl2-backend.js?v=shadow2';
+
+const canvas = document.getElementById('gl');
+const gl = canvas.getContext('webgl2', { antialias: true, alpha: false });
+const statusEl = document.getElementById('status');
+const infoEl = document.getElementById('info');
+
+/* ---------- math helpers ---------- */
+function mat4Identity(){const m=new Float32Array(16);m[0]=1;m[5]=1;m[10]=1;m[15]=1;return m;}
+function mat4Multiply(a,b){const out=new Float32Array(16);for(let c=0;c<4;c++)for(let r=0;r<4;r++){out[4*c+r]=a[4*0+r]*b[4*c+0]+a[4*1+r]*b[4*c+1]+a[4*2+r]*b[4*c+2]+a[4*3+r]*b[4*c+3];}return out;}
+function mat4Translation(x,y,z){const m=mat4Identity();m[12]=x;m[13]=y;m[14]=z;return m;}
+function mat4RotationY(yaw){const c=Math.cos(yaw),s=Math.sin(yaw);const m=mat4Identity();m[0]=c;m[2]=-s;m[8]=s;m[10]=c;return m;}
+function mat4Scale(s){const m=mat4Identity();m[0]=s;m[5]=s;m[10]=s;return m;}
+function mat4ScaleXYZ(x,y,z){const m=mat4Identity();m[0]=x;m[5]=y;m[10]=z;return m;}
+function mat4Perspective(fovDeg,aspect,near,far){const f=1.0/Math.tan((fovDeg*Math.PI/180)*0.5);const m=new Float32Array(16);m[0]=f/aspect;m[5]=f;m[10]=(far+near)/(near-far);m[11]=-1;m[14]=2*far*near/(near-far);return m;}
+function mat4LookAt(eye,target,up){
+  let f=[target[0]-eye[0],target[1]-eye[1],target[2]-eye[2]];
+  const fl=Math.hypot(f[0],f[1],f[2]); if(fl<1e-12) f=[0,0,-1]; else f=[f[0]/fl,f[1]/fl,f[2]/fl];
+  let r=[f[1]*up[2]-f[2]*up[1], f[2]*up[0]-f[0]*up[2], f[0]*up[1]-f[1]*up[0]];
+  const rl=Math.hypot(r[0],r[1],r[2]); if(rl<1e-12) r=[1,0,0]; else r=[r[0]/rl,r[1]/rl,r[2]/rl];
+  const u=[r[1]*f[2]-r[2]*f[1], r[2]*f[0]-r[0]*f[2], r[0]*f[1]-r[1]*f[0]];
+  const m=new Float32Array(16);
+  m[0]=r[0];m[1]=u[0];m[2]=-f[0];
+  m[4]=r[1];m[5]=u[1];m[6]=-f[1];
+  m[8]=r[2];m[9]=u[2];m[10]=-f[2];
+  m[12]=-(r[0]*eye[0]+r[1]*eye[1]+r[2]*eye[2]);
+  m[13]=-(u[0]*eye[0]+u[1]*eye[1]+u[2]*eye[2]);
+  m[14]=f[0]*eye[0]+f[1]*eye[1]+f[2]*eye[2];
+  m[15]=1;
+  return m;
+}
+
+/* ---------- plane mesh ---------- */
+function makePlaneMesh(w,d){
+  const hw=w/2, hd=d/2;
+  const positions=[-hw,0,-hd, hw,0,-hd, hw,0,hd, -hw,0,hd];
+  const normals=[0,1,0,0,1,0,0,1,0,0,1,0];
+  const colors=[1,1,1, 1,1,1, 1,1,1, 1,1,1];
+  const uvs=[0,0, 1,0, 1,1, 0,1];
+  const indices=[0,1,2, 0,2,3];
+  return {positions,normals,colors,uvs,indices, vertexCount:4, indexCount:6};
+}
+
+function makeRampMesh(w,h,d){
+  // Wedge rising from y=0 on the left to y=h on the right.
+  const hw=w/2, hd=d/2;
+  const positions=[
+    -hw,0,-hd,  hw,0,-hd,  hw,0,hd,  -hw,0,hd,   // bottom 0..3
+    -hw,0,-hd,  hw,h,-hd,  hw,h,hd,  -hw,0,hd,     // top slope 4..7 (4=0,7=3)
+  ];
+  // duplicate bottom vertices for top? Use indices referencing duplicates not needed; reuse.
+  const normals=[
+    0,-1,0, 0,-1,0, 0,-1,0, 0,-1,0,
+    0,1,0, 0,1,0, 0,1,0, 0,1,0,
+  ];
+  const colors=new Array(8*3).fill(1);
+  const uvs=[0,0,1,0,1,1,0,1, 0,0,1,0,1,1,0,1];
+  const indices=[
+    // bottom
+    0,2,1, 0,3,2,
+    // top slope
+    4,5,6, 4,6,7,
+    // front face (x=+hw) vertical
+    1,2,5, 2,6,5,
+    // side z=-hd
+    0,1,5, 0,5,4,
+    // side z=+hd
+    3,7,6, 3,6,2,
+  ];
+  return {positions,normals,colors,uvs,indices,vertexCount:8,indexCount:indices.length};
+}
+
+/* Same procedural 64x64 checkerboard as the native game/world baseplate. */
+function makeCheckerTexture(size, cell){
+  const pixels = new Uint8Array(size*size*3);
+  const light=[115,158,90], dark=[92,132,72];
+  for(let y=0;y<size;y++){
+    for(let x=0;x<size;x++){
+      const c=(((x/cell|0)+(y/cell|0))&1)?light:dark;
+      const i=(y*size+x)*3;
+      pixels[i]=c[0]; pixels[i+1]=c[1]; pixels[i+2]=c[2];
+    }
+  }
+  return {pixels, width:size, height:size, format:TEXTURE_FORMAT.RGB8};
+}
+
+/* ---------- labeled cube mesh and atlas (mirror of the native game world) ---------- */
+const GLYPHS = {
+  A:[0x0E,0x11,0x11,0x1F,0x11,0x11,0x11], B:[0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E],
+  C:[0x0F,0x10,0x10,0x10,0x10,0x10,0x0F], E:[0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F],
+  F:[0x1F,0x10,0x10,0x1E,0x10,0x10,0x10], G:[0x0E,0x11,0x10,0x17,0x11,0x11,0x0E],
+  H:[0x11,0x11,0x11,0x1F,0x11,0x11,0x11], I:[0x1F,0x04,0x04,0x04,0x04,0x04,0x1F],
+  K:[0x11,0x12,0x14,0x18,0x14,0x12,0x11], L:[0x10,0x10,0x10,0x10,0x10,0x10,0x1F],
+  M:[0x11,0x1B,0x15,0x15,0x11,0x11,0x11], N:[0x11,0x19,0x15,0x13,0x11,0x11,0x11],
+  O:[0x0E,0x11,0x11,0x11,0x11,0x11,0x0E], P:[0x1E,0x11,0x11,0x1E,0x10,0x10,0x10],
+  R:[0x1E,0x11,0x11,0x1E,0x14,0x12,0x11], T:[0x1F,0x04,0x04,0x04,0x04,0x04,0x04],
+  U:[0x11,0x11,0x11,0x11,0x11,0x11,0x0E],
+};
+const ATLAS_TILE = 96;
+function makePlayerTextureDesc(){
+  const W = ATLAS_TILE*3, H = ATLAS_TILE*2, scale = 2;
+  const px = new Uint8Array(W*H*3);
+  const labels = ['FRONT','BACK','LEFT','RIGHT','TOP','BOTTOM'];
+  const bg = [[235,150,120],[130,170,235],[140,205,140],[240,215,110],[230,230,235],[195,150,220]];
+  const fg = [[40,20,15],[15,25,50],[15,40,15],[50,40,10],[30,30,35],[35,15,50]];
+  for(let t=0;t<6;t++){
+    const tx=(t%3)*ATLAS_TILE, ty=Math.floor(t/3)*ATLAS_TILE;
+    for(let y=0;y<ATLAS_TILE;y++) for(let x=0;x<ATLAS_TILE;x++){
+      const i=((ty+y)*W+(tx+x))*3;
+      px[i]=bg[t][0]; px[i+1]=bg[t][1]; px[i+2]=bg[t][2];
+    }
+    const text=labels[t];
+    const textW=(text.length*6-1)*scale, textH=7*scale;
+    const ox=tx+Math.floor((ATLAS_TILE-textW)/2), oy=ty+Math.floor((ATLAS_TILE-textH)/2);
+    for(let i=0;i<text.length;i++){
+      const g=GLYPHS[text[i]]; if(!g) continue;
+      const baseX=ox+i*6*scale;
+      for(let r=0;r<7;r++) for(let c=0;c<5;c++){
+        if(!(g[r] & (0x10>>c))) continue;
+        for(let sy=0;sy<scale;sy++) for(let sx=0;sx<scale;sx++){
+          const py=oy+r*scale+sy, pxx=baseX+c*scale+sx;
+          const idx=(py*W+pxx)*3;
+          px[idx]=fg[t][0]; px[idx+1]=fg[t][1]; px[idx+2]=fg[t][2];
+        }
+      }
+    }
+  }
+  return {pixels:px, width:W, height:H, format:TEXTURE_FORMAT.RGB8};
+}
+function makeLabeledCubeMesh(side){
+  const s=side/2;
+  const faces=[
+    [[ s,-s, s],[ s,-s,-s],[ s, s,-s],[ s, s, s]], /* +X RIGHT */
+    [[-s,-s,-s],[-s,-s, s],[-s, s, s],[-s, s,-s]], /* -X LEFT */
+    [[-s, s, s],[ s, s, s],[ s, s,-s],[-s, s,-s]], /* +Y TOP */
+    [[-s,-s,-s],[ s,-s,-s],[ s,-s, s],[-s,-s, s]], /* -Y BOTTOM */
+    [[-s,-s, s],[ s,-s, s],[ s, s, s],[-s, s, s]], /* +Z FRONT */
+    [[ s,-s,-s],[-s,-s,-s],[-s, s,-s],[ s, s,-s]], /* -Z BACK */
+  ];
+  const faceNormals=[[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]];
+  const tileCol=[0,2,1,2,0,1], tileRow=[1,0,1,1,0,0];
+  const cornerUV=[[0,0],[1,0],[1,1],[0,1]];
+  const positions=[], normals=[], colors=[], uvs=[], indices=[];
+  for(let f=0;f<6;f++){
+    for(let c=0;c<4;c++){
+      positions.push(...faces[f][c]);
+      normals.push(...faceNormals[f]);
+      colors.push(1,1,1);
+      uvs.push((tileCol[f]+cornerUV[c][0])/3, (tileRow[f]+(1-cornerUV[c][1]))/2);
+    }
+    const b=f*4;
+    indices.push(b,b+1,b+2, b,b+2,b+3);
+  }
+  return {positions,normals,colors,uvs,indices,vertexCount:24,indexCount:36};
+}
+
+/* ---------- renderer ---------- */
+const renderer = gl ? new WebGL2Backend(gl) : null;
+if(!gl){ statusEl.textContent='WebGL2 unavailable'; }
+else { statusEl.textContent='Ready'; }
+
+const cubeMesh = makeLabeledCubeMesh(0.8);
+const planeMesh = makePlaneMesh(24,24);
+const rampMesh = makeRampMesh(4,1.2,4);
+let planeGeo=null, playerGeo=null, rampGeo=null, shader=null, baseTex=null, playerTex=null;
+if(renderer){
+  planeGeo = renderer.createGeometry(planeMesh);
+  playerGeo = renderer.createGeometry(cubeMesh);
+  rampGeo = renderer.createGeometry(rampMesh);
+  shader = renderer.createShader(SHADING.FLAT);
+  baseTex = renderer.createTexture(makeCheckerTexture(64, 8));
+  playerTex = renderer.createTexture(makePlayerTextureDesc());
+}
+
+/* ---------- game state ---------- */
+const player = { x:0, y:0.5, z:0, vx:0, vy:0, vz:0, onGround:true, yaw:0 };
+
+const PLAYER_RADIUS=0.4;
+const colliders = [
+  {type:'cube', pos:[4,0.4,3], size:[1.6,0.8,1.6]},
+  {type:'cube', pos:[-3,0.4,-2], size:[1.2,0.8,1.2]},
+  {type:'ramp', pos:[0,0,5], size:[4,1.2,4]},
+];
+const cam = { yaw:0, pitch:0.35, dist:6 };
+const input = { mx:0, mz:0, jump:false, lookDx:0, lookDy:0, keys:{} };
+const GRAVITY=-18, SPEED=4, JUMP=6, HALF=11;
+
+function update(dt){
+  dt = Math.min(dt, 0.05);
+  // combine keyboard
+  let kx=0, kz=0;
+  if(input.keys['KeyW']||input.keys['ArrowUp']) kz += 1;
+  if(input.keys['KeyS']||input.keys['ArrowDown']) kz -= 1;
+  if(input.keys['KeyA']||input.keys['ArrowLeft']) kx -= 1;
+  if(input.keys['KeyD']||input.keys['ArrowRight']) kx += 1;
+  let mx = input.mx + kx;
+  let mz = input.mz + kz;
+  const len = Math.hypot(mx,mz);
+  if(len>1){ mx/=len; mz/=len; }
+  const L = Math.min(1, Math.hypot(mx,mz));
+
+  // Camera sits behind the player at +dist*(sin yaw, cos yaw), so screen-forward is -(sin yaw, cos yaw).
+  const cy=Math.cos(cam.yaw), sy=Math.sin(cam.yaw);
+  const wx = mx*cy - mz*sy;
+  const wz = -mx*sy - mz*cy;
+
+  player.vx = wx*SPEED*L;
+  player.vz = wz*SPEED*L;
+  // Facing follows the current horizontal velocity, with a smooth turn.
+  // When the player is not moving, the last heading is kept.
+  const speedXZ = Math.hypot(player.vx, player.vz);
+  if(speedXZ > 0.05){
+    const targetYaw = Math.atan2(player.vx, player.vz);
+    let diff = targetYaw - player.yaw;
+    while(diff > Math.PI) diff -= 2*Math.PI;
+    while(diff < -Math.PI) diff += 2*Math.PI;
+    player.yaw += diff * (1 - Math.exp(-12*dt));
+  }
+
+  if(input.jump && player.onGround){ player.vy=JUMP; player.onGround=false; input.jump=false; }
+
+  player.vy += GRAVITY*dt;
+  player.x += player.vx*dt;
+  player.y += player.vy*dt;
+  player.z += player.vz*dt;
+
+  // Ground plane.
+  const ground = PLAYER_RADIUS;
+  player.onGround=false;
+  if(player.y < ground){ player.y=ground; if(player.vy<0) player.vy=0; player.onGround=true; }
+
+  // Colliders.
+  for(const c of colliders){
+    if(c.type==='cube'){
+      const hx=c.size[0]/2, hy=c.size[1]/2, hz=c.size[2]/2;
+      const cx=c.pos[0], cy=c.pos[1], cz=c.pos[2];
+      let dx=player.x-cx, dy=player.y-cy, dz=player.z-cz;
+      const qx=Math.max(-hx,Math.min(hx,dx));
+      const qy=Math.max(-hy,Math.min(hy,dy));
+      const qz=Math.max(-hz,Math.min(hz,dz));
+      const closestX=cx+qx, closestY=cy+qy, closestZ=cz+qz;
+      let diffX=player.x-closestX, diffY=player.y-closestY, diffZ=player.z-closestZ;
+      let dist=Math.hypot(diffX,diffY,diffZ);
+      if(dist===0){ diffY=1; dist=1; }
+      if(dist < PLAYER_RADIUS){
+        const push=PLAYER_RADIUS-dist;
+        const nx=diffX/dist, ny=diffY/dist, nz=diffZ/dist;
+        player.x += nx*push;
+        player.y += ny*push;
+        player.z += nz*push;
+        const vdot=player.vx*nx + player.vy*ny + player.vz*nz;
+        if(vdot<0){
+          player.vx -= vdot*nx;
+          player.vy -= vdot*ny;
+          player.vz -= vdot*nz;
+        }
+        if(ny>0.5) player.onGround=true;
+      }
+    } else if(c.type==='ramp'){
+      const w=c.size[0], h=c.size[1], d=c.size[2];
+      const minX=c.pos[0]-w/2, maxX=c.pos[0]+w/2;
+      const minZ=c.pos[2]-d/2, maxZ=c.pos[2]+d/2;
+      const margin=0.4;
+      if(player.z>=minZ && player.z<=maxZ){
+        let apply=false, cx=player.x;
+        if(player.x>=minX && player.x<=maxX){ apply=true; }
+        else if(player.x>maxX && player.x<=maxX+margin && (player.y-PLAYER_RADIUS) >= (c.pos[1]+h-0.2)){ apply=true; cx=maxX; }
+        if(apply){
+          const t=(cx-minX)/w;
+          const topY=c.pos[1]+t*h;
+          if(player.y - PLAYER_RADIUS < topY + 0.15){
+            player.y = topY + PLAYER_RADIUS;
+            if(player.vy<0) player.vy=0;
+            player.onGround=true;
+          }
+        }
+      }
+    }
+  }
+
+  if(player.x>HALF) player.x=HALF;
+  if(player.x<-HALF) player.x=-HALF;
+  if(player.z>HALF) player.z=HALF;
+  if(player.z<-HALF) player.z=-HALF;
+
+  // camera
+  cam.yaw += input.lookDx;
+  cam.pitch += input.lookDy;
+  if(cam.pitch < -0.6) cam.pitch=-0.6;
+  if(cam.pitch > 1.2) cam.pitch=1.2;
+  input.lookDx=0; input.lookDy=0;
+
+  const target=[player.x, player.y+0.6, player.z];
+  const cp=Math.cos(cam.pitch), sp=Math.sin(cam.pitch);
+  const eye=[target[0]+cam.dist*cp*Math.sin(cam.yaw),
+            target[1]+cam.dist*sp,
+            target[2]+cam.dist*cp*Math.cos(cam.yaw)];
+  return {eye,target};
+}
+
+function computeShadowMatrices(frame){
+  const draws=frame.draws;
+  let anyC=false, mnC=[0,0,0], mxC=[0,0,0];
+  let anyA=false, mnA=[0,0,0], mxA=[0,0,0];
+  for(const d of draws){
+    const isCaster = !(d.cast_shadows===false || d.castShadows===false);
+    const mesh=d.mesh; if(!mesh||!mesh.positions) continue;
+    const pos=mesh.positions; const vc=mesh.vertexCount||mesh.vertex_count||0;
+    const m=d.model;
+    for(let v=0;v<vc;v++){
+      const p=[pos[v*3],pos[v*3+1],pos[v*3+2]];
+      const wp=[m[0]*p[0]+m[4]*p[1]+m[8]*p[2]+m[12],
+                m[1]*p[0]+m[5]*p[1]+m[9]*p[2]+m[13],
+                m[2]*p[0]+m[6]*p[1]+m[10]*p[2]+m[14]];
+      if(!isFinite(wp[0])||!isFinite(wp[1])||!isFinite(wp[2])) continue;
+      if(!anyA){mnA=[wp[0],wp[1],wp[2]];mxA=[wp[0],wp[1],wp[2]];anyA=true;}
+      else for(let i=0;i<3;i++){mnA[i]=Math.min(mnA[i],wp[i]);mxA[i]=Math.max(mxA[i],wp[i]);}
+      if(isCaster){
+        if(!anyC){mnC=[wp[0],wp[1],wp[2]];mxC=[wp[0],wp[1],wp[2]];anyC=true;}
+        else for(let i=0;i<3;i++){mnC[i]=Math.min(mnC[i],wp[i]);mxC[i]=Math.max(mxC[i],wp[i]);}
+      }
+    }
+  }
+  if(!anyA) return null;
+  const mn = anyC ? mnC : mnA;
+  const mx = anyC ? mxC : mxA;
+  const light=frame.lights.directional[0];
+  const ld=light.direction;
+  const len=Math.hypot(ld.x,ld.y,ld.z)||1;
+  const L=[ld.x/len,ld.y/len,ld.z/len];
+  const center=[(mn[0]+mx[0])/2,(mn[1]+mx[1])/2,(mn[2]+mx[2])/2];
+  const extent=[mx[0]-mn[0],mx[1]-mn[1],mx[2]-mn[2]];
+  const radius=0.5*Math.hypot(extent[0],extent[1],extent[2])||1e-4;
+  let up=[0,1,0];
+  if(Math.abs(L[0]*up[0]+L[1]*up[1]+L[2]*up[2])>0.99) up=[0,0,1];
+  const dist=radius*2+1;
+  const eye=[center[0]+L[0]*dist,center[1]+L[1]*dist,center[2]+L[2]*dist];
+  const view=mat4LookAt(eye,center,up);
+  let minx=Infinity,maxx=-Infinity,miny=Infinity,maxy=-Infinity,minz=Infinity,maxz=-Infinity;
+  // XY frustum from caster bounds (tight, higher resolution).
+  for(let corner=0;corner<8;corner++){
+    const p=[corner&1?mx[0]:mn[0], corner&2?mx[1]:mn[1], corner&4?mx[2]:mn[2]];
+    const lp=[view[0]*p[0]+view[4]*p[1]+view[8]*p[2]+view[12],
+             view[1]*p[0]+view[5]*p[1]+view[9]*p[2]+view[13],
+             view[2]*p[0]+view[6]*p[1]+view[10]*p[2]+view[14]];
+    minx=Math.min(minx,lp[0]);maxx=Math.max(maxx,lp[0]);
+    miny=Math.min(miny,lp[1]);maxy=Math.max(maxy,lp[1]);
+  }
+  // Z range from all draws so receivers stay in range.
+  for(let corner=0;corner<8;corner++){
+    const p=[corner&1?mxA[0]:mnA[0], corner&2?mxA[1]:mnA[1], corner&4?mxA[2]:mnA[2]];
+    const lp=[view[0]*p[0]+view[4]*p[1]+view[8]*p[2]+view[12],
+             view[1]*p[0]+view[5]*p[1]+view[9]*p[2]+view[13],
+             view[2]*p[0]+view[6]*p[1]+view[10]*p[2]+view[14]];
+    minz=Math.min(minz,lp[2]);maxz=Math.max(maxz,lp[2]);
+  }
+  const spanx=maxx-minx, spany=maxy-miny;
+  const pad=0.05*Math.max(spanx,spany)+1e-3;
+  const margin=0.1*radius+0.01;
+  let near=-maxz-margin;
+  let far=-minz+margin;
+  if(near<0.01) near=0.01;
+  if(far<=near) far=near+1;
+  const left=minx-pad,right=maxx+pad,bottom=miny-pad,top=maxy+pad;
+  const m=new Float32Array(16);
+  m[0]=2/(right-left);m[5]=2/(top-bottom);m[10]=-2/(far-near);
+  m[12]=-(right+left)/(right-left);
+  m[13]=-(top+bottom)/(top-bottom);
+  m[14]=-(far+near)/(far-near);m[15]=1;
+  return {view,proj:m};
+}
+
+function buildFrame(eye,target){
+  const view = mat4LookAt(eye,target,[0,1,0]);
+  const aspect = canvas.width/canvas.height;
+  const proj = mat4Perspective(50, aspect, 0.1, 100);
+  const draws=[];
+  // baseplate
+  draws.push({mesh:planeMesh, material:{diffuse:{x:1,y:1,z:1}, texture:baseTex}, model:mat4Translation(0,0,0), cast_shadows:false, receive_shadows:true});
+  // player
+  const pm = mat4Multiply(mat4Translation(player.x,player.y,player.z), mat4RotationY(player.yaw));
+  draws.push({mesh:cubeMesh, material:{diffuse:{x:1,y:1,z:1}, texture:playerTex}, model:pm, cast_shadows:true, receive_shadows:true});
+  // colliders
+  for(const c of colliders){
+    if(c.type==='cube'){
+      const m = mat4Multiply(mat4Translation(c.pos[0],c.pos[1],c.pos[2]), mat4ScaleXYZ(c.size[0]/0.8, c.size[1]/0.8, c.size[2]/0.8));
+      draws.push({mesh:cubeMesh, material:{diffuse:{x:0.75,y:0.75,z:0.75}}, model:m, cast_shadows:true, receive_shadows:true});
+    } else if(c.type==='ramp'){
+      const m = mat4Multiply(mat4Translation(c.pos[0],c.pos[1],c.pos[2]), mat4ScaleXYZ(c.size[0]/4, c.size[1]/1.2, c.size[2]/4));
+      draws.push({mesh:rampMesh, material:{diffuse:{x:0.65,y:0.55,z:0.4}}, model:m, cast_shadows:true, receive_shadows:true});
+    }
+  }
+  // One zero-intensity point light keeps the backend's point-light uniform arrays non-empty.
+  const frame = {view, proj, draws, lights:{ambient:{x:0.25,y:0.25,z:0.3}, directional:[{direction:{x:0.4,y:1,z:0.6},color:{x:1,y:0.95,z:0.9}}], point:[{position:{x:0,y:0,z:0},color:{x:0,y:0,z:0},constantAttenuation:1,linearAttenuation:0,quadraticAttenuation:0}]}};
+  const sh=computeShadowMatrices(frame);
+  if(sh){
+    frame.shadow_pass=true; frame.shadowPass=true;
+    frame.shadows={enabled:true,map_size:768,bias:0.005,pcf_samples:2,light_index:0};
+    frame.shadow_view=sh.view; frame.shadowView=sh.view;
+    frame.shadow_proj=sh.proj; frame.shadowProj=sh.proj;
+  }
+  return frame;
+}
+
+/* ---------- render loop ---------- */
+let last=performance.now();
+function resize(){
+  const rect=canvas.getBoundingClientRect();
+  const dpr=Math.min(window.devicePixelRatio||1, 2);
+  const w=Math.max(1, Math.round(rect.width*dpr));
+  const h=Math.max(1, Math.round(rect.height*dpr));
+  if(canvas.width!==w||canvas.height!==h){ canvas.width=w; canvas.height=h; }
+}
+function loop(ts){
+  const dt=(ts-last)/1000; last=ts;
+  resize();
+  if(gl && renderer){
+    renderer.setViewport(0,0,canvas.width,canvas.height);
+    const {eye,target}=update(dt);
+    const frame=buildFrame(eye,target);
+    if(!shader){ shader=renderer.createShader(SHADING.FLAT); }
+    renderer.beginFrame(frame);
+    for(const d of frame.draws){
+      const geo = (d.mesh===planeMesh)?planeGeo:(d.mesh===rampMesh)?rampGeo:playerGeo;
+      renderer.submit(frame,d,geo,shader);
+    }
+    renderer.endFrame(frame);
+  }
+  infoEl.textContent = `pos: ${player.x.toFixed(2)},${player.y.toFixed(2)},${player.z.toFixed(2)}`;
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+/* ---------- input: keyboard ---------- */
+window.addEventListener('keydown', e=>{
+  input.keys[e.code]=true;
+  if(e.code==='Space'){ input.jump=true; e.preventDefault(); }
+});
+window.addEventListener('keyup', e=>{ input.keys[e.code]=false; });
+
+/* ---------- input: camera drag (pointer) ---------- */
+const activePointers=new Set();
+let dragging=false, lastX=0, lastY=0;
+canvas.addEventListener('pointerdown', e=>{
+  activePointers.add(e.pointerId);
+  if(activePointers.size===1){ dragging=true; lastX=e.clientX; lastY=e.clientY; canvas.setPointerCapture(e.pointerId); }
+  else { dragging=false; }
+});
+canvas.addEventListener('pointermove', e=>{
+  if(!dragging || activePointers.size!==1) return;
+  const dx=e.clientX-lastX, dy=e.clientY-lastY;
+  lastX=e.clientX; lastY=e.clientY;
+  input.lookDx -= dx*0.005; // drag right turns the view right
+  input.lookDy += dy*0.005;
+});
+canvas.addEventListener('pointerup', e=>{ activePointers.delete(e.pointerId); if(activePointers.size===0) dragging=false; });
+canvas.addEventListener('pointercancel', e=>{ activePointers.delete(e.pointerId); if(activePointers.size===0) dragging=false; });
+
+/* ---------- zoom: wheel + pinch ---------- */
+canvas.addEventListener('wheel', e=>{
+  e.preventDefault();
+  cam.dist += e.deltaY * 0.01;
+  if(cam.dist < 2) cam.dist = 2;
+  if(cam.dist > 20) cam.dist = 20;
+}, {passive:false});
+
+let pinchStartDist=0, pinchStartCam=6;
+canvas.addEventListener('touchstart', e=>{
+  const ct=Array.from(e.touches).filter(t=>t.target===canvas);
+  // Need at least two fingers on the canvas; other fingers (joystick) are ignored.
+  if(ct.length>=2){
+    const a=ct[0], b=ct[1];
+    pinchStartDist=Math.hypot(a.clientX-b.clientX, a.clientY-b.clientY);
+    pinchStartCam=cam.dist;
+    e.preventDefault();
+  }
+}, {passive:false});
+canvas.addEventListener('touchmove', e=>{
+  const ct=Array.from(e.touches).filter(t=>t.target===canvas);
+  if(ct.length>=2 && pinchStartDist>0){
+    const a=ct[0], b=ct[1];
+    const d=Math.hypot(a.clientX-b.clientX, a.clientY-b.clientY);
+    // Adaptive threshold: ignore tiny movements to avoid accidental zoom.
+    if(Math.abs(d-pinchStartDist) < 8) return;
+    const scale=pinchStartDist/d;
+    cam.dist=pinchStartCam*scale;
+    if(cam.dist < 2) cam.dist = 2;
+    if(cam.dist > 20) cam.dist = 20;
+    e.preventDefault();
+  }
+}, {passive:false});
+
+/* ---------- joystick ---------- */
+const joy=document.getElementById('joystick');
+const joyZone=document.getElementById('joyZone');
+const knob=document.getElementById('knob');
+let joyTouch=null, joyCenter=null;
+function joyRadius(){ return joy.getBoundingClientRect().width/2; }
+function joySetPos(x,y){
+  const stage=document.getElementById('stage').getBoundingClientRect();
+  joy.style.left=(x-stage.left)+'px';
+  joy.style.top=(y-stage.top)+'px';
+}
+function joyHome(){
+  const z=joyZone.getBoundingClientRect();
+  const rad=joyRadius();
+  joySetPos(z.left+rad+8, z.bottom-rad-8);
+}
+function joyStart(e){
+  // Do not let a second finger steal the joystick while one is active.
+  if(joyTouch !== null && (typeof joyTouch === 'number' || typeof joyTouch === 'object')) {
+    if(e && e.changedTouches){
+      const alreadyActive = [...e.changedTouches].some(t=>t.identifier===joyTouch);
+      if(!alreadyActive) return;
+    } else {
+      return;
+    }
+  }
+  const t=e.changedTouches?e.changedTouches[0]:e;
+  joyTouch=t.identifier!==undefined?t.identifier:t;
+  const z=joyZone.getBoundingClientRect();
+  const rad=joyRadius();
+  // Teleport to the finger, but clamp so the whole joystick stays in the zone.
+  const cx=Math.min(Math.max(t.clientX, z.left+rad), z.right-rad);
+  const cy=Math.min(Math.max(t.clientY, z.top+rad), z.bottom-rad);
+  joySetPos(cx, cy);
+  joyCenter={x:cx, y:cy, radius:rad};
+  joyMove(e);
+}
+function joyMove(e){
+  const t = e.changedTouches ? [...e.changedTouches].find(x=>x.identifier===joyTouch) : e;
+  if(!t || !joyCenter) return;
+  let dx=t.clientX-joyCenter.x, dy=t.clientY-joyCenter.y;
+  const dist=Math.hypot(dx,dy);
+  const max=joyCenter.radius*0.8;
+  if(dist>max){ dx=dx/dist*max; dy=dy/dist*max; }
+  knob.style.transform=`translate(calc(-50% + ${dx}px), calc(-50% + ${dy}px))`;
+  // map to move (y up on screen => -z forward)
+  input.mx = dx/max;
+  input.mz = -dy/max;
+  // clamp magnitude
+  const m=Math.hypot(input.mx,input.mz);
+  if(m>1){ input.mx/=m; input.mz/=m; }
+}
+function joyEnd(e){
+  if(e && e.changedTouches && typeof joyTouch === 'number'){
+    const ended = [...e.changedTouches].some(t=>t.identifier===joyTouch);
+    if(!ended) return;
+  }
+  joyCenter=null; joyTouch=null;
+  knob.style.transform='translate(-50%,-50%)';
+  input.mx=0; input.mz=0;
+  joyHome();
+}
+joyHome();
+
+// reset pinch state
+canvas.addEventListener('touchend', e=>{ const ct=Array.from(e.touches).filter(t=>t.target===canvas); if(ct.length<2) pinchStartDist=0; }, {passive:false});
+canvas.addEventListener('touchcancel', e=>{ pinchStartDist=0; }, {passive:false});
+window.addEventListener('resize', ()=>{ if(!joyCenter) joyHome(); });
+joyZone.addEventListener('touchstart', e=>{ e.preventDefault(); e.stopPropagation(); joyStart(e); }, {passive:false});
+joyZone.addEventListener('touchmove', e=>{ e.preventDefault(); e.stopPropagation(); joyMove(e); }, {passive:false});
+joyZone.addEventListener('touchend', e=>{ e.preventDefault(); e.stopPropagation(); joyEnd(e); }, {passive:false});
+joyZone.addEventListener('touchcancel', e=>{ e.preventDefault(); e.stopPropagation(); joyEnd(e); }, {passive:false});
+// mouse fallback for desktop testing
+joyZone.addEventListener('mousedown', e=>{ joyStart(e); });
+window.addEventListener('mousemove', e=>{ if(joyCenter) joyMove(e); });
+window.addEventListener('mouseup', e=>{ if(joyCenter) joyEnd(); });
+
+/* ---------- jump button ---------- */
+const jumpBtn=document.getElementById('jumpBtn');
+function doJump(){ input.jump=true; }
+jumpBtn.addEventListener('touchstart', e=>{ e.preventDefault(); doJump(); }, {passive:false});
+jumpBtn.addEventListener('mousedown', e=>{ doJump(); });
+
+statusEl.textContent='Ready - drag to look, joystick to move';
+</script>
+</body>
+</html>
