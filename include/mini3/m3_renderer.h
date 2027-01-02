@@ -21,8 +21,8 @@
  * Capabilities
  * ------------
  * `create` receives a capability struct. Backends may inspect it to decide
- * wheter they can honor the requested features; the core never branches on
-* it. Backends that do not implement a mode return NULL from `create_shader`
+ * whether they can honor the requested features; the core never branches on
+ * it. Backends that do not implement a mode return NULL from `create_shader`
  * (the caller is expected to reject it at setup).
  */
 #ifndef M3_RENDERER_H
@@ -36,7 +36,13 @@
 #include <stdbool.h>
 
 /* Capability bits reported or requested through m3_renderer_caps::flags. */
-#define M3_RENDERER_CAP_SPECULAR      (1Õ << 6) /* directional shadow maps supported */
+#define M3_RENDERER_CAP_SPECULAR      (1u << 0) /* Blinn-Phong specular supported */
+#define M3_RENDERER_CAP_POINT_LIGHTS  (1u << 1) /* attenuated point lights supported */
+#define M3_RENDERER_CAP_UNLIT         (1u << 2) /* M3_SHADING_UNLIT supported */
+#define M3_RENDERER_CAP_ALPHA_BLEND   (1u << 3) /* M3_BLEND_ALPHA supported */
+#define M3_RENDERER_CAP_ARBITRARY_RES (1u << 4) /* any practical viewport size supported */
+#define M3_RENDERER_CAP_RUNTIME_RESIZE (1u << 5) /* set_viewport may change size at runtime */
+#define M3_RENDERER_CAP_SHADOWS       (1u << 6) /* directional shadow maps supported */
 
 typedef struct {
     /* Capabilities. The creator (or backend) fills `flags` with
