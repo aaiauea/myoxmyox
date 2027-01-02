@@ -29,3 +29,67 @@ Requirements: a modern browser with WebGL 2 (Chrome, Edge, Firefox, Safari
 - A fully self-contained implementation of the renderer contract in JS
   (`backends/webgl2/m3-webgl2-backend.js`)
 - Keyboard shortcuts: F = flat, G = Gouraud, R = reset, space = auto-rotate
+
+## Verification
+
+The demo is **static HTML/JS, not executed in CI**. Verify it in a browser:
+
+1. Load the page — a cube should appear, slowly rotating.
+2. Press **G** (Gouraud) — the cube should look similar but with smooth
+   per-vertex lighting; **F** returns to flat.
+3. Move the Pitch slider — the camera should orbit up/down (turntable view).
+4. Move the Balls slider — the number of orbiting spheres increases.
+5. Toggle auto-rotate — the yaw should stop.
+
+Notes:
+- Pitch orbits the camera eye around the cube; yaw rotates the cube. They
+  are independent, and auto-rotate animates yaw only.
+- The demo intentionally mirrors `m3_frame_build` semantics but does NOT
+  share C code (the browser backend is a separate implementation, not wasm).
+
+## Native equivalent
+
+`examples/cube_native/` renders the same scene via the software reference
+backend and writes PPM frames:
+
+```sh
+make demo          # writes out/cube_frame_*.ppm (3 frames, 128x128)
+./cube_native 10 22.5 256 256 out   # custom frames/rotation/sizes
+```
+
+The WebGL 2 demo is the browser-side mirror of the same pipeline. See
+`docs/ARCHITECTURE.md` for how the two relate.
+
+## Texture support
+
+The cube demo now uploads a raw 2x2 RGBA checkerboard and borrows its GPU
+texture in the cube material. `makeCubeMesh()` supplies per-face UVs.
+Both flat and Gouraud shaders multiply sampled RGB by material diffuse,
+vertex color, and lighting (legacy untextured flat draws still ignore colors).
+UV varyings use GPU perspective-correct interpolation.
+
+The standalone JavaScript API mirrors the C texture concepts:
+
+```js
+const texture = backend.createTexture({
+  width: 2, height: 2, format: TEXTURE_FORMAT.RGBA8,
+  pixels: new Uint8Array([
+    255,255,255,255, 0,0,0,255,
+    0,0,0,255, 255,255,255,255,
+  ]),
+}); // null for invalid data, oversized texture, or upload/allocation failure
+backend.setTextureFilter(texture, TEXTURE_FILTER.LINEAR);
+backend.setTextureWrap(texture, TEXTURE_WRAP.CLAMP);
+material.texture = texture; // borrowed; default filter/wrap is nearest/repeat
+// ... render ...
+material.texture = null;
+backend.destroyTexture(texture);
+```
+
+Import `TEXTURE_FORMAT`, `TEXTURE_FILTER`, and `TEXTURE_WRAP` from the backend
+module. RGB8 is also supported, including rows not aligned to four bytes.
+Typed-array uploads copy pixel data synchronously. Geometry accepts `uvs`
+(two finite numbers per vertex). Missing UVs or texture uses untextured shading.
+Backend destruction frees all remaining geometry, shaders, and textures.
+There is no C/wasm connection, image loader, mipmapping, or alpha blending.
+Only the first directional light is consumed by this existing backend.
