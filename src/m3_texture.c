@@ -37,4 +37,44 @@ int m3_texture_set_filter(m3_texture* t, m3_texture_filter f) {
     t->filter = f; return 1;
 }
 int m3_texture_set_wrap(m3_texture* t, m3_texture_wrap w) {
-    if (!t || (w != M3_TEXTURE_WRAP_REPEAT && w != M3_TEXTURE_WRAP_CLAMP)
+    if (!t || (w != M3_TEXTURE_WRAP_REPEAT && w != M3_TEXTURE_WRAP_CLAMP)) return 0;
+    t->wrap = w; return 1;
+}
+m3_texture_filter m3_texture_get_filter(const m3_texture* t) { return t ? t->filter : M3_TEXTURE_FILTER_NEAREST; }
+m3_texture_wrap m3_texture_get_wrap(const m3_texture* t) { return t ? t->wrap : M3_TEXTURE_WRAP_REPEAT; }
+
+static uint32_t address(int64_t x, uint32_t size, m3_texture_wrap wrap) {
+    if (wrap == M3_TEXTURE_WRAP_REPEAT) {
+        int64_t i = x % (int64_t)size;
+        return (uint32_t)(i < 0 ? i + size : i);
+    }
+    return x < 0 ? 0 : ((uint64_t)x >= size ? size - 1 : (uint32_t)x);
+}
+static void texel(const m3_texture* t, int64_t x, int64_t y, float out[4]) {
+    size_t channels = t->format == M3_TEXTURE_RGB8 ? 3 : 4;
+    size_t i = ((size_t)address(y, t->height, t->wrap) * t->width + address(x, t->width, t->wrap)) * channels;
+    for (size_t c = 0; c < 4; c++) out[c] = c < channels ? t->pixels[i+c] / 255.0f : 1.0f;
+}
+int m3_texture_sample(const m3_texture* t, float u, float v, float out[4]) {
+    if (!out) return 0;
+    for (int c = 0; c < 4; c++) out[c] = 1;
+    if (!t || !isfinite(u) || !isfinite(v)) return 0;
+    /* Reduce before multiplying: safe even for huge finite float UVs. */
+    double s = u, r = v;
+    if (t->wrap == M3_TEXTURE_WRAP_REPEAT) { s -= floor(s); r -= floor(r); }
+    else { s = fmax(0, fmin(1, s)); r = fmax(0, fmin(1, r)); }
+    double x = s * t->width, y = r * t->height;
+    if (t->filter == M3_TEXTURE_FILTER_NEAREST) {
+        texel(t, (int64_t)floor(x), (int64_t)floor(y), out);
+    } else {
+        x -= 0.5; y -= 0.5;
+        int64_t ix = (int64_t)floor(x), iy = (int64_t)floor(y);
+        float fx = (float)(x - floor(x)), fy = (float)(y - floor(y));
+        float a[4], b[4], c[4], d[4];
+        texel(t, ix, iy, a); texel(t, ix+1, iy, b);
+        texel(t, ix, iy+1, c); texel(t, ix+1, iy+1, d);
+        for (int k = 0; k < 4; k++)
+            out[k] = (a[k]*(1-fx) + b[k]*fx)*(1-fy) + (c[k]*(1-fx) + d[k]*fx)*fy;
+    }
+    return 1;
+}
