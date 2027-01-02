@@ -25,12 +25,15 @@
 #include "mini3/m3_camera.h"
 #include "mini3/m3_scene.h"
 #include "mini3/m3_skybox.h"
+#include "mini3/m3_shadow.h"
 #include <stddef.h>
 
 typedef struct m3_draw_item {
     const m3_mesh* mesh;     /* borrowed from scene */
     const m3_material* material; /* borrowed from scene */
     m3_mat4 model;           /* world matrix */
+    int cast_shadows;        /* 1 = included in the shadow depth pass */
+    int receive_shadows;     /* 1 = shadow map darkens its direct light */
 } m3_draw_item;
 
 typedef struct m3_frame {
@@ -41,6 +44,12 @@ typedef struct m3_frame {
     m3_mat4 proj;
     m3_lighting lights;
     const m3_skybox* skybox; /* borrowed; NULL preserves the legacy clear color */
+    /* Shadow mapping state. Disabled (zeroed) by default; legacy output is
+     * unchanged until m3_frame_set_shadows() enables it. */
+    m3_shadow_settings shadows;
+    m3_mat4 shadow_view;     /* light-space view matrix */
+    m3_mat4 shadow_proj;     /* light-space orthographic projection */
+    int shadow_pass;         /* 1 when shadows are enabled and ready to render */
 } m3_frame;
 
 /* ---- construction ---- */
@@ -53,6 +62,15 @@ int m3_frame_build(m3_frame* out, m3_scene* scene, const m3_camera* camera,
 void m3_frame_free(m3_frame* frame);
 /* Assign a borrowed skybox for this frame. The resource must outlive rendering. */
 void m3_frame_set_skybox(m3_frame* frame, const m3_skybox* skybox);
+
+/* Enable or update shadow mapping for this frame. Copies the settings, picks
+ * the directional light (clamped to the light count), fits an orthographic
+ * light-space view/projection around the world bounds of the caster draws
+ * (draw items with cast_shadows = 1), and stores the result in the frame.
+ * Returns 1 when a shadow pass is active; 0 when disabled, when there is no
+ * directional light, or when no draw casts shadows. Pass NULL to disable.
+ * Call after m3_frame_build() or after appending all manual draws. */
+int m3_frame_set_shadows(m3_frame* frame, const m3_shadow_settings* settings);
 
 /* ---- manual construction (for callers that do not use a scene) ---- */
 /* Appends a draw with borrowed mesh/material. Returns 0 on success. */
