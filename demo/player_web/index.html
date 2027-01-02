@@ -131,9 +131,10 @@ function update(dt){
   if(len>1){ mx/=len; mz/=len; }
   const L = Math.min(1, Math.hypot(mx,mz));
 
+  // Camera sits behind the player at +dist*(sin yaw, cos yaw), so screen-forward is -(sin yaw, cos yaw).
   const cy=Math.cos(cam.yaw), sy=Math.sin(cam.yaw);
-  const wx = mx*cy + mz*sy;
-  const wz = -mx*sy + mz*cy;
+  const wx = mx*cy - mz*sy;
+  const wz = -mx*sy - mz*cy;
 
   player.vx = wx*SPEED*L;
   player.vz = wz*SPEED*L;

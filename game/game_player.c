@@ -23,12 +23,12 @@ void game_player_update(game_player_t* p, const game_input_t* in, float camera_y
     float len = sqrtf(mx*mx + mz*mz);
     if (len > 1.0f) { mx /= len; mz /= len; len = 1.0f; }
 
-    /* rotate input by camera yaw: forward = (sin yaw, 0, cos yaw) in this engine? 
-       We'll treat +z as forward; camera yaw rotates around Y. */
+    /* The camera sits behind the player at +dist*(sin yaw, cos yaw), so the
+       screen-forward direction is the opposite: -(sin yaw, cos yaw). */
     float cy = cosf(camera_yaw);
     float sy = sinf(camera_yaw);
-    float wx = mx * cy + mz * sy;
-    float wz = -mx * sy + mz * cy;
+    float wx = mx * cy - mz * sy;
+    float wz = -mx * sy - mz * cy;
 
     /* horizontal velocity toward target */
     p->velocity.x = wx * p->move_speed * len;
