@@ -24,3 +24,6 @@ build2/
 mini3_test_render.ppm
 texture.ppm
 out/
+
+# wrangler local state
+.wrangler/
