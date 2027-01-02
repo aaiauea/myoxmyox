@@ -153,7 +153,7 @@ int m3_frame_set_shadows(m3_frame* frame, const m3_shadow_settings* settings) {
 
     /* Pick a stable up vector that is not parallel to the light direction. */
     m3_vec3 up = M3_VEC3(0.0f, 1.0f, 0.0f);
-    if (fabsf(m3_vec3_dot(light dir, up)) > 0.99f) up = M3_VEC3(0.0f, 0.0f, 1.0f);
+    if (fabsf(m3_vec3_dot(light_dir, up)) > 0.99f) up = M3_VEC3(0.0f, 0.0f, 1.0f);
 
     /* The light sits along its direction (surface -> light) beyond the scene. */
     float light_distance = radius * 2.0f + 1.0f;
