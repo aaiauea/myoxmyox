@@ -41,4 +41,11 @@ size_t      m3_software_nontrivial_pixel_count(const m3_software* backend);
 /* Export the current framebuffer as a P6 (binary) PPM file. 1 on success. */
 int         m3_software_write_ppm(const m3_software* backend, const char* path);
 
+/* Shadow map inspection after end_frame. Returns the allocated shadow-map
+ * size (0 when no shadow pass has run yet). */
+int         m3_software_shadow_map_size(const m3_software* backend);
+/* Copy the normalized depth map (0 near .. 1 far, row-major, row 0 is the
+ * light-space top). Returns 1 when the size matches, else 0. */
+int         m3_software_read_shadow_map(const m3_software* backend, float* out_depth, int size);
+
 #endif /* M3_SOFTWARE_H */
