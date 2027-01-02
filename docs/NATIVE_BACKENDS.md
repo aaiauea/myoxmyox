@@ -1,20 +1,33 @@
-# Writing a new native backend
+# Guide: Writing a Future Native Backend
 
-## 1. What a backend is
+This guide is the contract checklist for adding a new real backend
+(OpenGL / Vulkan / WebGPU / Metal / D3D12 / SDL+GPU). Keep it readable —
+the mock backend (`backends/mock/m3_mock_backend.c`) and the software
+reference rasterizer (`backends/software/m3_software.c`) are both complete
+working examples, and the WebGL 2 browser backend
+(`backends/webgl2/m3-webgl2-backend.js`) shows the contract as JS.
 
-A backend implements `m3_renderer_interface` (see `include/mini3/m3_renderer.h`).
-It owns no scene, camera, or math state — only GPU/CPU resources and the
-rendering logic that consumes a `m3_frame`.
+## 1. What the core guarantees (you can rely on these)
 
-## 2. The contract
+- `m3_frame` contains `view`, `proj`, `lights` (ambient + directional[4] + point[8]),
+  and `draws` (an ordered list of `m3_draw_item { mesh, material, model }`).
+- Geometry resources are created once per `m3_mesh` (not per draw).
+- Shaders are created once per shading mode (flat / Gouraud / unlit).
+- `begin_frame` → `submit` (per draw item) → `end_frame` is the exact order.
+- The core never includes any backend header. The backend never includes
+  core headers beyond the public `mini3/m3_renderer.h` contract.
 
-| Slot | Semantics |
+## 2. Implement the interface
+
+Copy the `m3_renderer_interface` shape from `include/mini3/m3_renderer.h`
+and fill every slot. The semantics are listed on that header; the rules:
+
+| Function | Contract |
 |---|---|
-| `create(backend, ...)` | Allocate backend state |
-| `destroy(backend)` | Free it |
-| `set_viewport(x,y,w,h)` | Update drawable region; reject invalid |
-| `create_geometry(mesh)` | Upload mesh (positions, normals, uvs, indices) |
-| `destroy_geometry(geometry)` | Free it |
+| `create(user, caps)` | Return an opaque backend pointer, or NULL on failure. Never `global.pthread`-style; no side effects beyond resources |
+| `destroy(backend)` | Free everything; safe to call on a partially-created backend |
+| `set_viewport(x,y,w,h)` | Validate, store, resize resources as needed; must handle runtime resizes for any practical size. Core rejects invalid sizes before calling |
+| `create_geometry(mesh)` | Allocate a resource from `mesh`. MUST handle flat per-face normals and per-vertex normals |
 | `create_shader(mode)` | Return NULL if `mode` is unsupported. Cache by mode internally |
 | `begin_frame(frame)` | Set up the render pass: clear, depth test, viewport, pass `frame.view/proj` as uniforms (backend-private) |
 | `submit(frame, draw, geometry, shader)` | Draw ONE draw item: model + normal matrix, material (diffuse/emissive/specular/blend/opacity), ambient, directional and point lights, alpha blending |
@@ -59,7 +72,7 @@ Depth: `proj` maps near→-1, far→+1 (GL conventions).
       an unsupported mode)
 - [ ] Specular, point lights, alpha blending and runtime resize behave like
       the software and WebGL2 reference backends
-- [ ] No backend-specific code in the core (nothing in `src/` may reference
+- [ ] no backend-specific code in the core (nothing in `src/` may reference
       this backend)
 - [ ] A test in `tests/` exercising the backend end-to-end
 - [ ] Documented usage in `docs/` mirroring the native cube demo
