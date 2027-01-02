@@ -94,23 +94,23 @@ bool  m3_renderer_set_viewport(const m3_renderer_interface *renderer, void *back
 void *m3_renderer_create_geometry(const m3_renderer_interface *renderer, void *backend,
                                   const m3_mesh *mesh);
 void  m3_renderer_destroy_geometry(const m3_renderer_interface *renderer, void *backend,
-                                  void *geometry);
+                                   void *geometry);
 void *m3_renderer_create_shader(const m3_renderer_interface *renderer, void *backend,
-                                  m3_shading_mode mode);
+                                m3_shading_mode mode);
 void  m3_renderer_destroy_shader(const m3_renderer_interface *renderer, void *backend,
-                                  void *shader);
+                                 void *shader);
 void  m3_renderer_begin_frame(const m3_renderer_interface *renderer, void *backend,
                               const m3_frame *frame);
 void  m3_renderer_submit(const m3_renderer_interface *renderer, void *backend,
-                          const m3_frame *frame, const m3_draw_item *draw,
+                         const m3_frame *frame, const m3_draw_item *draw,
                          void *geometry, void *shader);
 void  m3_renderer_end_frame(const m3_renderer_interface *renderer, void *backend,
                              const m3_frame *frame);
 /* Resize the render target to width x height pixels (viewport origin 0,0).
  * Uses the backend's set_viewport and rejects non-positive or absurd sizes
  * before calling it. Returns true when the backend accepted the new size. */
-bool  m3_renderer_resize(const m3_renderer_interface *renderer, void *backend,
-                         int32_t width, int32_t height);
+bool  m3_render_resize(const m3_renderer_interface *render, void *backend,
+                          int32_t width, int32_t height);
 /* Capability bits advertised in caps.flags; 0 for invalid input. */
 uint32_t m3_renderer_capabilities(const m3_renderer_caps *caps);
 

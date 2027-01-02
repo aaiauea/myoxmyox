@@ -153,7 +153,7 @@ int m3_frame_set_shadows(m3_frame* frame, const m3_shadow_settings* settings) {
 
     /* Pick a stable up vector that is not parallel to the light direction. */
     m3_vec3 up = M3_VEC3(0.0f, 1.0f, 0.0f);
-    if (fabsf(m3_vec3_dot(light_dir, up)) > 0.99f) up = M3_VEC3(0.0f, 0.0f, 1.0f);
+    if (fabsf(m3_vec3_dot(light dir, up)) > 0.99f) up = M3_VEC3(0.0f, 0.0f, 1.0f);
 
     /* The light sits along its direction (surface -> light) beyond the scene. */
     float light_distance = radius * 2.0f + 1.0f;
@@ -170,10 +170,10 @@ int m3_frame_set_shadows(m3_frame* frame, const m3_shadow_settings* settings) {
                             (corner & 4) ? bmax.z : bmin.z);
         m3_vec3 lp = m3_mat4_transform_point(view, p);
         if (lp.x < min_x) min_x = lp.x;
-        if (lp.x > max_x) max_x = lp.x
+        if (lp.x > max_x) max_x = lp.x;
         if (lp.y < min_y) min_y = lp.y;
         if (lp.y > max_y) max_y = lp.y;
-        if (lp.z < min_z) min_z = lp.z ;
+        if (lp.z < min_z) min_z = lp.z;
         if (lp.z > max_z) max_z = lp.z;
     }
     float span_x = max_x - min_x, span_y = max_y - min_y;
