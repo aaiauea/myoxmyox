@@ -262,7 +262,7 @@ TEST(specular_directional_camera_dependent) {
 
     /* camera moved sideways: highlight drops with the half-vector angle */
     m3_mat4 side = camera_at(M3_VEC3(2, -1.0f / 3.0f, 0), M3_VEC3(0, -1.0f / 3.0f, -2));
-    b = specular_render(&side, side, M3_VEC3(1, 1, 1), 0.5f, 8.0f, M3_SHADING_FLAT, off_axis);
+    b = specular_render(&l, side, M3_VEC3(1, 1, 1), 0.5f, 8.0f, M3_SHADING_FLAT, off_axis);
     m3_software_destroy(b);
     CHECK(off_axis[0] > 0.05f && off_axis[0] < on_axis[0] - 0.05f);
 
