@@ -93,3 +93,34 @@ Typed-array uploads copy pixel data synchronously. Geometry accepts `uvs`
 Backend destruction frees all remaining geometry, shaders, and textures.
 There is no C/wasm connection, image loader, mipmapping, or alpha blending.
 Only the first directional light is consumed by this existing backend.
+
+### WebGL context state contract
+
+The backend owns context state during setup and rendering; it is not a
+state-preserving adapter for a shared context. This matches existing geometry
+and frame methods, which overwrite VAO/buffer/program bindings and render state.
+Texture creation and sampler setters may overwrite the current texture binding;
+frame submission selects texture unit 0. Callers must not rely on active units,
+bindings, or other render state surviving backend calls. Applications interleaving
+external WebGL work must reestablish their own state afterward, and restore
+standard pixel-unpack state (no row/skip offsets, flip, premultiplication, or
+pixel-unpack buffer) before backend uploads. `UNPACK_ALIGNMENT` is the exception:
+`createTexture()` temporarily sets it to 1 for packed RGB rows and restores it.
+This local convenience does not imply preservation of other shared state.
+
+### Automated WebGL2 tests (optional development dependencies)
+
+Native builds/tests remain dependency-free. For actual shader compilation and
+pixel-readback tests in headless Chromium/SwiftShader on Linux:
+
+```sh
+npm install --prefix .cache/webgl --no-save playwright-core@1.65.2 @sparticuz/chromium@158.0.0
+make test-webgl2
+```
+
+Requires Node 22.17+ and Chromium's shared libraries (notably NSS/NSPR). Modules
+can instead be installed elsewhere; set `M3_BROWSER_MODULES` to the directory
+containing their `package.json`/`node_modules`. The test server binds an ephemeral
+port and shuts down automatically. The test fails, rather than skips, if WebGL2
+or dependencies are unavailable. `make test` and CTest run all native tests;
+`make test-webgl2` explicitly runs the optional browser suite.
