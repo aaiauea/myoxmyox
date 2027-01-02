@@ -1,144 +1,141 @@
-# MINI3
+# Myoxmyox
 
-**Renderer-agnostic 3D engine.** The core knows nothing about any backend;
-each backend implements a small vtable. Built to plug in: native (OpenGL /
-Vulkan / WebGPU), browser (WebGL 2), or test doubles — without touching the
-core.
-
-- **Core:** math, scene graph, transforms, cameras, geometry, materials,
-  lighting (ambient, directional diffuse, point lights with attenuation,
-  Blinn-Phong specular, emissive), skybox descriptions, viewport/DPI helpers,
-  frame builder — portable C11, no browser APIs, no renderer dependency.
-- **One renderer interface** (`include/mini3/m3_renderer.h`): create/destroy,
-  viewport/resize, geometry/shader resources, begin/submit/end frame.
-- **Flat, Gouraud and unlit shading**, optional alpha blending — no shadows,
-  PBR, post-processing, or physics. Deliberately lightweight.
-- **Any practical resolution and aspect ratio** — portrait, landscape, square,
-  ultrawide, runtime resize, and DPI/logical coordinate helpers
-  ([docs/RESOLUTION_DPI.md](docs/RESOLUTION_DPI.md)).
-- **Specular lighting** — material specular color/strength/shininess, light
-  attenuation, camera-dependent highlights ([docs/SPECULAR.md](docs/SPECULAR.md)).
-
-Lighting and software skybox APIs, usage examples, and upstream compatibility
-notes: [docs/LIGHTING_SKYBOX.md](docs/LIGHTING_SKYBOX.md).
-
-## Quick start
-
-```sh
-# build & run the full native test suite
-make test
-
-# native demo: rotating, lit cube (software reference backend)
-make demo
-#   -> out/cube_frame_000.ppm, out/cube_frame_001.ppm, out/cube_frame_002.ppm
-
-# native demo: specular lighting at 640x360 with 2x DPI
-make specular-demo
-#   -> build/specular.ppm
-```
-
-With CMake (optional):
-
-```sh
-cmake -B build -G "Unix Makefiles"
-cmake --build build
-ctest --test-dir build --output-on-failure
-./build/cube_native 3 30 128 128 out
-```
-
-The WebGL 2 demo is static HTML/JS (see `docs/WEBGL2_DEMO.md`):
-
-```sh
-python3 -m http.server 8080 --directory demo/webgl2
-# open http://localhost:8080/
-```
-
-Requirements: a C11 compiler and `make` (or CMake 3.20+). No required
-dependencies beyond the C library. No renderer is required — the mock backend
-plus the reference software rasterizer cover the full pipeline natively.
-
-## Repository layout
-
-```
-include/mini3/       core public headers
-src/                 core implementation (renderer-agnostic)
-backends/mock/       mock backend (test-only, call-sequence recording)
-backends/software/   CPU reference rasterizer (PPM export)
-backends/webgl2/     JavaScript WebGL 2 backend (browser demo)
-demo/webgl2/         static browser demo (rotating, lit cube + spheres)
-examples/cube_native/  native end-to-end demo (software backend)
-examples/specular_native/ specular lighting + arbitrary viewport demo
-tests/               per-module native test suites
-docs/                architecture + future-backend guide + demo docs
-```
-
-## Architecture
-
-```
-      Application
-           |
-   m3_renderer_interface (vtable)
-           |
-   +----------------------+
-   |  Core (portable C)   |
-   |  math, scene,        |
-   |  geometry, light,    |
-   |  camera, frame       |
-   +----------+-----------+
-              | vtable
-   +----------+----------+
-   |  Backends (no core   |
-   |  header dependencies)|
-   |  mock/software/webgl2|
-   +----------------------+
-```
-
-See `docs/ARCHITECTURE.md` for the full picture, `docs/NATIVE_BACKENDS.md`
-for the recipe to add a native backend, and `docs/WEBGL2_DEMO.md` for the
+**Myoxmyox is a Roblox-inspired game platform prototype.** The current
+playable slice is a small third-person character scene built on the Mini3
+rendering core, with a native software-rendered demo and a touch-first WebGL 2
 browser demo.
 
-## Testing
+The project is in early development. The player scene is a foundation to build
+on, not a finished game platform.
 
-- `make test` builds and runs all native suites: math, scene, geometry+material,
-  camera, frame, mock backend, software rendering.
-- `tests/test_software_render.c` exercises the full pipeline end-to-end
-  (scene → frame → software backend → pixels) for flat and Gouraud shading.
-- `tests/test_mock_backend.c` proves the renderer contract without GPUs.
+## What works today
 
-## License
+- A third-person player controller with camera-relative movement, gravity,
+  jumping, and smooth character facing.
+- An orbiting follow camera with adjustable pitch and drag-to-look input.
+- A checkerboard baseplate and a labeled, textured cube character.
+- A native C demo using the software renderer.
+- A browser demo using the WebGL 2 backend, with desktop and mobile controls.
+- A renderer-agnostic C11 rendering core (Mini3) with scene graphs, meshes,
+  materials, textures, cameras, lighting, and software/mock/WebGL 2 backends.
 
-MIT — see `LICENSE`.
+## Try the player scene
+
+### Browser
+
+From the repository root, start a local web server:
+
+```sh
+python3 -m http.server 8080
+```
+
+Open [http://localhost:8080/demo/player_web/](http://localhost:8080/demo/player_web/)
+in a WebGL 2-capable browser.
+
+**Controls**
+- Desktop: WASD to move, Space to jump, and drag to look around.
+- Touch: use the on-screen joystick to move, drag to look, and tap JUMP.
+
+### Native software-rendered demo
+
+Build and run the scripted player scene:
+
+```sh
+make player-demo
+```
+
+The demo writes numbered PPM frames into `out_player/`. You can adjust the
+frame count and output dimensions by invoking the built executable directly:
+
+```sh
+mkdir -p build
+cc -std=c11 -Wall -Wextra -O2 -I include -I tests -I backends -I . \
+  examples/player_native/main.c \
+  backends/software/m3_software.c \
+  src/m3_math.c src/m3_scene.c src/m3_geometry.c src/m3_material.c \
+  src/m3_texture.c src/m3_light.c src/m3_skybox.c src/m3_camera.c \
+  src/m3_renderer.c src/m3_frame.c src/m3_viewport.c \
+  game/game_player.c game/game_camera.c game/game_world.c \
+  -lm -o build/player_native
+
+./build/player_native 60 640 360 out_player
+```
+
+## Build and test
+
+Requirements: a C11 compiler and Make. The native tests and software demos
+depend only on the C library and the math library.
+
+Run the native test suites:
+
+```sh
+make test
+```
+
+Build the native renderer demos:
+
+```sh
+make demo
+make texture-demo
+make specular-demo
+make player-demo
+```
+
+The optional WebGL 2 backend browser tests require Node.js and the browser-test
+dependencies described in [docs/WEBGL2_DEMO.md](docs/WEBGL2_DEMO.md):
+
+```sh
+make test-webgl2
+```
+
+CMake is also supported:
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+## Project layout
+
+```
+include/game/       Myoxmyox player, camera, input, and world interfaces
+game/               Myoxmyox gameplay implementation
+examples/player_native/
+                    Native scripted player-scene demo
+demo/player_web/    Touch-first browser player scene
+include/mini3/      Mini3 public rendering interfaces
+src/                Mini3 renderer-agnostic C11 core
+backends/mock/      Test backend
+backends/software/  CPU software renderer
+backends/webgl2/    Browser WebGL 2 renderer
+demo/webgl2/        Mini3 renderer showcase
+examples/           Native renderer examples
+tests/              Native and browser regression tests
+docs/               Renderer architecture and backend documentation
+```
+
+## Mini3 rendering core
+
+Myoxmyox currently uses the Mini3 rendering core for its scene graph, geometry,
+materials, textures, cameras, lighting, and rendering backends. Mini3's
+renderer is designed to keep the core independent of the rendering backend;
+the same game scene can be rendered by the native software backend or the
+browser's WebGL 2 backend.
+
+See [docs/WEBGL2_DEMO.md](docs/WEBGL2_DEMO.md) for browser backend details and
+[docs/NATIVE_BACKENDS.md](docs/NATIVE_BACKENDS.md) for the native backend
+interface.
 
 ## Status
 
-Active development. See `docs/ARCHITECTURE.md` for what is deliberately
-excluded (no shadows, PBR, post, physics) and what to build next.
+Myoxmyox is a work in progress. The current milestone is a small playable
+third-person scene and the foundations needed to grow it into a game platform.
+Expect APIs, controls, and project structure to change as development
+continues.
 
-### Textures and UV mapping
+## License
 
-`m3_mesh_create_with_uvs()` accepts optional interleaved UV pairs via
-`m3_mesh_desc.uvs` and exposes them through `m3_mesh_uvs()`. The legacy
-`m3_mesh_create()` reads only the original six fields and creates an untextured
-mesh, so old field-by-field initialization remains safe. Cube, plane, and
-sphere primitives include UVs.
-`mini3/m3_texture.h` provides copied raw RGB8/RGBA8 texture storage, nearest or
-bilinear sampling, and repeat or clamp wrapping. Materials borrow a texture
-with `m3_material_set_texture()`; untextured materials continue working.
-
-Run `make texture-demo` (or CMake's `texture_native`) to write a textured quad to
-`texture.ppm`. See [`examples/texture_native/main.c`](examples/texture_native/main.c)
-for mesh UVs, raw RGBA creation, assignment, rendering, and explicit cleanup.
-See [architecture and ownership](docs/ARCHITECTURE.md#uvs-and-textures) and
-[WebGL2 setup/testing](docs/WEBGL2_DEMO.md#texture-support).
-
-### Smoothed normals and custom camera matrices
-
-Call `m3_mesh_compute_smooth_normals(mesh)` to generate smooth per-vertex
-normals (averaged adjacent face normals, normalized) for Gouraud shading;
-flat shading is unchanged, and vertices that only share a position — not an
-index — are not welded, so split-vertex meshes like the cube stay faceted.
-Cameras can override their view and/or projection matrices independently
-with `m3_camera_set_view_matrix()` / `m3_camera_set_projection_matrix()` and
-restore the automatic matrices with the matching `m3_camera_reset_*_matrix()`;
-parameter changes never discard an active override. See
-[Smoothed normals and custom camera matrices](docs/ARCHITECTURE.md#smoothed-normals-and-custom-camera-matrices).
+Myoxmyox is licensed under the **GNU General Public License v3.0 only**; see
+[LICENSE](LICENSE). Portions derived from the upstream Mini3 project retain
+their MIT license notice; see [LICENSE-MINI3](LICENSE-MINI3).
