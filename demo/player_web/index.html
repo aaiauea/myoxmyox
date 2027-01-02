@@ -40,7 +40,7 @@
   </div>
 </div>
 <script type="module">
-import { WebGL2Backend, makeCubeMesh, SHADING } from '../../backends/webgl2/m3-webgl2-backend.js';
+import { WebGL2Backend, makeCubeMesh, SHADING, TEXTURE_FORMAT } from '../../backends/webgl2/m3-webgl2-backend.js';
 
 const canvas = document.getElementById('gl');
 const gl = canvas.getContext('webgl2', { antialias: true, alpha: false });
@@ -76,9 +76,24 @@ function makePlaneMesh(w,d){
   const hw=w/2, hd=d/2;
   const positions=[-hw,0,-hd, hw,0,-hd, hw,0,hd, -hw,0,hd];
   const normals=[0,1,0,0,1,0,0,1,0,0,1,0];
-  const colors=[0.35,0.45,0.35, 0.35,0.45,0.35, 0.35,0.45,0.35, 0.35,0.45,0.35];
+  const colors=[1,1,1, 1,1,1, 1,1,1, 1,1,1];
+  const uvs=[0,0, 1,0, 1,1, 0,1];
   const indices=[0,1,2, 0,2,3];
-  return {positions,normals,colors,indices, vertexCount:4, indexCount:6};
+  return {positions,normals,colors,uvs,indices, vertexCount:4, indexCount:6};
+}
+
+/* Same procedural 64x64 checkerboard as the native game/world baseplate. */
+function makeCheckerTexture(size, cell){
+  const pixels = new Uint8Array(size*size*3);
+  const light=[115,158,90], dark=[92,132,72];
+  for(let y=0;y<size;y++){
+    for(let x=0;x<size;x++){
+      const c=(((x/cell|0)+(y/cell|0))&1)?light:dark;
+      const i=(y*size+x)*3;
+      pixels[i]=c[0]; pixels[i+1]=c[1]; pixels[i+2]=c[2];
+    }
+  }
+  return {pixels, width:size, height:size, format:TEXTURE_FORMAT.RGB8};
 }
 
 /* ---------- renderer ---------- */
@@ -88,11 +103,12 @@ else { statusEl.textContent='Ready'; }
 
 const cubeMesh = makeCubeMesh(0.4);
 const planeMesh = makePlaneMesh(24,24);
-let planeGeo=null, playerGeo=null, shader=null;
+let planeGeo=null, playerGeo=null, shader=null, baseTex=null;
 if(renderer){
   planeGeo = renderer.createGeometry(planeMesh);
   playerGeo = renderer.createGeometry(cubeMesh);
   shader = renderer.createShader(SHADING.FLAT);
+  baseTex = renderer.createTexture(makeCheckerTexture(64, 8));
 }
 
 /* ---------- game state ---------- */
@@ -160,7 +176,7 @@ function buildFrame(eye,target){
   const proj = mat4Perspective(50, aspect, 0.1, 100);
   const draws=[];
   // baseplate
-  draws.push({mesh:planeMesh, material:{diffuse:{x:0.35,y:0.45,z:0.35}}, model:mat4Translation(0,0,0)});
+  draws.push({mesh:planeMesh, material:{diffuse:{x:1,y:1,z:1}, texture:baseTex}, model:mat4Translation(0,0,0)});
   // player
   const pm = mat4Multiply(mat4Translation(player.x,player.y,player.z), mat4RotationY(player.yaw));
   draws.push({mesh:cubeMesh, material:{diffuse:{x:0.85,y:0.55,z:0.45}}, model:pm});

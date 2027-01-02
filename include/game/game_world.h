@@ -11,6 +11,7 @@ typedef struct {
     m3_scene* scene;
     m3_mesh* baseplate_mesh;
     m3_material* baseplate_mat;
+    m3_texture* baseplate_texture;
     m3_node* baseplate_node;
     m3_mesh* player_mesh;
     m3_material* player_mat;
