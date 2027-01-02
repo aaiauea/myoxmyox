@@ -1,10 +1,7 @@
-#include "mini3/m3_math.h"
-#include "mini3/m3_mesh.h"
-#include "mini3/m3_material.h"
-#include "mini3/m3_camera.h"
-#include "mini3/m3_scene.h"
-#include "mini3/m3_frame.h"
-#include "mini3/m3_lighting.h"
+/* Raw pixels -> texture -> borrowed material reference -> textured quad.
+ * Usage: texture_native [output.ppm] */
+#include <stdio.h>
+#include "mini3/m3_renderer.h"
 #include "software/m3_software.h"
 
 int main(int argc, char** argv) {
