@@ -69,7 +69,7 @@
   })();
 </script>
 <script type="module">
-import { WebGL2Backend, SHADING, TEXTURE_FORMAT } from './backends/webgl2/m3-webgl2-backend.js?v=shadow4';
+import { WebGL2Backend, SHADING, TEXTURE_FORMAT } from './backends/webgl2/m3-webgl2-backend.js?v=shadow5';
 
 const canvas = document.getElementById('gl');
 const gl = canvas.getContext('webgl2', { antialias: true, alpha: false });
@@ -499,7 +499,7 @@ function buildFrame(eye,target){
     const p=lampPositions[i];
     pointLights.push({position:{x:p[0],y:p[1],z:p[2]}, color:lampColors[i], constantAttenuation:1, linearAttenuation:0.09, quadraticAttenuation:0.032});
     const lm = mat4Multiply(mat4Translation(p[0],p[1],p[2]), mat4ScaleXYZ(0.25,0.25,0.25));
-    draws.push({mesh:cubeMesh, material:{diffuse:{x:0,y:0,z:0}, emissive:lampColors[i], specular:{x:0,y:0,z:0}, specularStrength:0, shininess:1}, model:lm, cast_shadows:false, receive_shadows:false});
+    draws.push({mesh:cubeMesh, material:{diffuse:{x:0,y:0,z:0}, emissive:lampColors[i], specular:{x:0,y:0,z:0}, specularStrength:0, shininess:1}, model:lm, cast_shadows:true, receive_shadows:true});
   }
   const frame = {view, proj, draws, lights:{ambient:{x:0.25,y:0.25,z:0.3}, directional:[{direction:{x:0.4,y:1,z:0.6},color:{x:1,y:0.95,z:0.9}}], point:pointLights}};
   const sh=computeShadowMatrices(frame);
