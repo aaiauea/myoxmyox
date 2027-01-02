@@ -72,7 +72,7 @@ Depth: `proj` maps near→-1, far→+1 (GL conventions).
       an unsupported mode)
 - [ ] Specular, point lights, alpha blending and runtime resize behave like
       the software and WebGL2 reference backends
-- [ ] no backend-specific code in the core (nothing in `src/` may reference
+- [ ] No backend-specific code in the core (nothing in `src/` may reference
       this backend)
 - [ ] A test in `tests/` exercising the backend end-to-end
 - [ ] Documented usage in `docs/` mirroring the native cube demo

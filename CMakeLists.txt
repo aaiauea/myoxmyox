@@ -93,7 +93,7 @@ install(TARGETS cube_native texture_native specular_native player_native m3core 
 foreach(t IN LISTS M3_TESTS)
   add_executable(${t} tests/${t}.c)
   target_include_directories(${t} PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/tests ${CMAKE_SOURCE_DIR}/backends ${CMAKE_SOURCE_DIR})
-  target_link_libraries({t} PRIVATE m3core m3mock m3software)
+  target_link_libraries(${t} PRIVATE m3core m3mock m3software)
   add_test(NAME ${t} COMMAND ${t})
 endforeach()
 

@@ -18,8 +18,8 @@ no implicit light is introduced. Set ambient with
 values above one are permitted and are clamped only when the software backend
 writes its final framebuffer.
 
-Up to `M3_MAX_DIRECTIONAL_LIGHTS` directional lights, and `M3_MAX_POINT_LIGHTS`
-point lights can be added. Directional unit vectors point from
+Up to `M3_MAX_DIRECTIONAL_LIGHTS` directional lights and
+`M3_MAX_POINT_LIGHTS` point lights can be added. Directional vectors point from
 a surface toward the light (world space) and are normalized on insertion:
 
 ```c
@@ -78,8 +78,7 @@ The renderer interface/vtable and existing function signatures are unchanged.
 The additions are source-compatible for normal users who initialize public
 structs through `m3_lighting_init`, `{0}`, or `m3_frame_build`. However,
 `m3_lighting` and `m3_frame` have grown; consumers must rebuild, and this is not
-binary ABI-compatible with prebuilt code. Code that manually
-initialized only
+binary ABI-compatible with prebuilt code. Code that manually initialized only
 the old fields of `m3_lighting` must initialize the full value before use.
 Directional and point light positions/directions are world-space; there are no
 scene-attached light nodes. As of 0.2.0 the WebGL2 backend implements point

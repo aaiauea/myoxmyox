@@ -8,9 +8,9 @@ OpenGL/Vulkan/WebGPU) implements that one contract.
 ## Layer diagram
 
 ```
-┌───────────────────────────────────────────────────┐
+┌────────────────────────────────────────────────────┐
 │  Application (examples, demos, tests, future games) │
-└──────────────┬───────────────────────────────────────┘
+└──────────────┬─────────────────────────────────────┘
                │ m3_renderer_interface (vtable)
 ┌──────────────▼─────────────────────────────────────┐
 │  Core (renderer-agnostic, portable C)               │
@@ -24,7 +24,7 @@ OpenGL/Vulkan/WebGPU) implements that one contract.
 │  - mock    (unit tests)                             │
 │  - software (CPU reference rasterizer, PPM out)      │
 │  - webgl2  (browser)                                 │
-│  - future: OpenGL / Vulkan / WebGPU wtsuper                    │
+│  - future: OpenGL / Vulkan / WebGPU                   │
 └────────────────────────────────────────────────────┘
 ```
 
