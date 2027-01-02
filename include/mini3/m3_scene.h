@@ -62,6 +62,15 @@ void          m3_node_set_drawable(m3_node* node, m3_mesh* mesh, m3_material* ma
 m3_mesh*      m3_node_mesh(const m3_node* node);
 m3_material*  m3_node_material(const m3_node* node);
 
+/* ---- shadow participation ---- */
+/* Per-object shadow flags. Defaults: cast = 1, receive = 1. When a frame is
+ * built, a draw casts only if both the node and its material cast, and it
+ * receives only if both receive. Ignored while shadows are disabled. */
+void m3_node_set_cast_shadows(m3_node* node, int enabled);
+int  m3_node_cast_shadows(const m3_node* node);
+void m3_node_set_receive_shadows(m3_node* node, int enabled);
+int  m3_node_receive_shadows(const m3_node* node);
+
 /* ---- traversal ---- */
 typedef void (*m3_node_visitor)(m3_node* node, void* user);
 /* Calls visitor(root), then each descendant depth-first in creation order. */
