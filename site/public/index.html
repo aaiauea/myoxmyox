@@ -305,18 +305,39 @@ function update(dt){
       const w=c.size[0], h=c.size[1], d=c.size[2];
       const minX=c.pos[0]-w/2, maxX=c.pos[0]+w/2;
       const minZ=c.pos[2]-d/2, maxZ=c.pos[2]+d/2;
-      const margin=0.4;
-      if(player.z>=minZ && player.z<=maxZ){
-        let apply=false, cx=player.x;
-        if(player.x>=minX && player.x<=maxX){ apply=true; }
-        else if(player.x>maxX && player.x<=maxX+margin && (player.y-PLAYER_RADIUS) >= (c.pos[1]+h-0.2)){ apply=true; cx=maxX; }
-        if(apply){
-          const t=(cx-minX)/w;
-          const topY=c.pos[1]+t*h;
-          if(player.y - PLAYER_RADIUS < topY + 0.15){
-            player.y = topY + PLAYER_RADIUS;
-            if(player.vy<0) player.vy=0;
-            player.onGround=true;
+      const baseY=c.pos[1];
+      const insideX = (player.x>=minX && player.x<=maxX);
+      const insideZ = (player.z>=minZ && player.z<=maxZ);
+      if(insideX && insideZ){
+        let t=(player.x-minX)/w;
+        if(t<0) t=0; if(t>1) t=1;
+        const topY=baseY+t*h;
+        const groundY=topY+PLAYER_RADIUS;
+        if(player.y < groundY){
+          player.y=groundY;
+          if(player.vy<0) player.vy=0;
+          player.onGround=true;
+        } else if(player.vy<=0 && (player.y-groundY)<=0.35){
+          player.y=groundY;
+          if(player.vy<0) player.vy=0;
+          player.onGround=true;
+        }
+      } else {
+        let cx=player.x; if(cx<minX) cx=minX; if(cx>maxX) cx=maxX;
+        let cz=player.z; if(cz<minZ) cz=minZ; if(cz>maxZ) cz=maxZ;
+        const dx=player.x-cx, dz=player.z-cz;
+        const dist=Math.hypot(dx,dz);
+        if(dist>0 && dist<PLAYER_RADIUS){
+          let t=(cx-minX)/w;
+          if(t<0) t=0; if(t>1) t=1;
+          const edgeHeight=baseY+t*h;
+          if((player.y-PLAYER_RADIUS) < edgeHeight - 1e-3){
+            const push=PLAYER_RADIUS-dist;
+            const nx=dx/dist, nz=dz/dist;
+            player.x += nx*push;
+            player.z += nz*push;
+            const vdot=player.vx*nx + player.vz*nz;
+            if(vdot<0){ player.vx -= vdot*nx; player.vz -= vdot*nz; }
           }
         }
       }

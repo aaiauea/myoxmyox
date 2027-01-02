@@ -289,3 +289,33 @@ m3_mesh* m3_mesh_plane(float width, float depth) {
     };
     return m3_mesh_create_with_uvs(&desc);
 }
+
+m3_mesh* m3_mesh_ramp(float width, float height, float depth) {
+    if (!isfinite(width) || !isfinite(height) || !isfinite(depth) ||
+        width <= 0 || height <= 0 || depth <= 0) return NULL;
+    float hw = width * 0.5f, hd = depth * 0.5f;
+    /* 8 vertices: bottom 4 (y=0) + top 4 (sloped). */
+    m3_vec3 positions[8] = {
+        { -hw, 0.0f, -hd }, {  hw, 0.0f, -hd }, {  hw, 0.0f,  hd }, { -hw, 0.0f,  hd },
+        { -hw, 0.0f, -hd }, {  hw, height, -hd }, {  hw, height,  hd }, { -hw, 0.0f,  hd }
+    };
+    /* Per-vertex normals are optional (flat shading re-derives face normals). */
+    uint32_t indices[] = {
+        /* bottom */ 0, 2, 1,  0, 3, 2,
+        /* top slope */ 4, 5, 6,  4, 6, 7,
+        /* back (z=-hd) */ 0, 1, 5,  0, 5, 4,
+        /* front (z=+hd) */ 3, 7, 6,  3, 6, 2,
+        /* right (x=+hw) */ 1, 2, 6,  1, 6, 5,
+    };
+    size_t icount = sizeof(indices) / sizeof(indices[0]);
+    float colors[8 * 3];
+    for (int i = 0; i < 8 * 3; i++) colors[i] = 1.0f;
+    m3_mesh_desc desc = {
+        .positions = positions,
+        .indices = indices,
+        .colors = colors,
+        .vertex_count = 8,
+        .index_count = icount,
+    };
+    return m3_mesh_create(&desc);
+}

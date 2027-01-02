@@ -58,7 +58,11 @@ shadow-demo:
 player-demo:
 	mkdir -p $(OUT)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -I . examples/player_native/main.c $(SW_SRC) $(CORE_SRC) $(GAME_SRC) $(LDLIBS) -o $(OUT)/player_native
-	$(OUT)/player_native 30 320 240 out_player
+
+test-game:
+	mkdir -p $(OUT)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -I . tests/test_game_player.c game/game_player.c $(LDLIBS) -o $(OUT)/test_game_player
+	$(OUT)/test_game_player
 
 clean:
 	rm -rf $(OUT) texture.ppm out

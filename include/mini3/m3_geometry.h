@@ -119,4 +119,9 @@ m3_mesh* m3_mesh_sphere(float radius, uint32_t rings, uint32_t segments);
 /* Triangulated flat plane in the XZ plane (centered at origin), `width` x `depth`. */
 m3_mesh* m3_mesh_plane(float width, float depth);
 
+/* Wedge ramp rising along +X: height 0 at x=-width/2, height at x=+width/2.
+ * Solid wedge occupying x in [-width/2,width/2], z in [-depth/2,depth/2],
+ * y in [0, height*(x+width/2)/width]. Centered on the origin in XZ; base at y=0. */
+m3_mesh* m3_mesh_ramp(float width, float height, float depth);
+
 #endif /* M3_GEOMETRY_H */

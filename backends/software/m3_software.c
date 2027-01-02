@@ -696,21 +696,24 @@ static void sw_render_shadow_pass(m3_software* backend, const m3_frame* frame) {
     for (size_t di = 0; di < frame->draw_count; di++) {
         const m3_draw_item* draw = &frame->draws[di];
         if (!draw->cast_shadows || !draw->mesh) continue;
-        sw_geometry* geometry = sw_geometry_create(draw->mesh);
-        if (!geometry) continue;
+        const m3_vec3* positions = m3_mesh_positions(draw->mesh);
+        const uint32_t* indices = m3_mesh_indices(draw->mesh);
+        size_t vertex_count = m3_mesh_vertex_count(draw->mesh);
+        size_t index_count = m3_mesh_index_count(draw->mesh);
+        if (!positions || !indices || vertex_count == 0 || index_count == 0 ||
+            vertex_count > M3_MAX_VERTICES) continue;
         m3_mat4 mvp = m3_mat4_multiply(view_proj, draw->model);
-        size_t vertex_count = geometry->vertex_count;
         float (*clips)[4] = sw_clip_storage(backend, vertex_count);
         if (clips) {
             for (size_t v = 0; v < vertex_count; v++)
-                sw_clip_transform(mvp, geometry->positions[v], clips[v]);
-            for (size_t t = 0; t + 2 < geometry->index_count; t += 3) {
-                uint32_t indices[3] = { geometry->indices[t], geometry->indices[t + 1], geometry->indices[t + 2] };
-                if (indices[0] >= vertex_count || indices[1] >= vertex_count ||
-                    indices[2] >= vertex_count) continue;
+                sw_clip_transform(mvp, positions[v], clips[v]);
+            for (size_t t = 0; t + 2 < index_count; t += 3) {
+                uint32_t tri_indices[3] = { indices[t], indices[t + 1], indices[t + 2] };
+                if (tri_indices[0] >= vertex_count || tri_indices[1] >= vertex_count ||
+                    tri_indices[2] >= vertex_count) continue;
                 sw_vertex tri[3] = {0};
                 for (int k = 0; k < 3; k++) {
-                    memcpy(tri[k].clip, clips[indices[k]], sizeof(tri[k].clip));
+                    memcpy(tri[k].clip, clips[tri_indices[k]], sizeof(tri[k].clip));
                     tri[k].alpha = 1.0f;
                 }
                 sw_vertex polygon[SW_CLIP_MAX_VERTICES];
@@ -722,7 +725,6 @@ static void sw_render_shadow_pass(m3_software* backend, const m3_frame* frame) {
                 }
             }
         }
-        sw_geometry_destroy(geometry);
     }
 }
 

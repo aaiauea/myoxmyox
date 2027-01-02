@@ -107,21 +107,50 @@ void game_player_update(game_player_t* p, const game_input_t* in, float camera_y
             float maxX = c->position.x + w * 0.5f;
             float minZ = c->position.z - d * 0.5f;
             float maxZ = c->position.z + d * 0.5f;
-            if (p->position.z >= minZ && p->position.z <= maxZ) {
-                int apply = 0;
-                float cx = p->position.x;
-                if (p->position.x >= minX && p->position.x <= maxX) apply = 1;
-                else if (p->position.x > maxX && p->position.x <= maxX + 0.4f &&
-                         (p->position.y - p->radius) >= (c->position.y + h - 0.2f)) {
-                    apply = 1; cx = maxX;
+            float baseY = c->position.y;
+            float px = p->position.x;
+            float pz = p->position.z;
+            int insideX = (px >= minX && px <= maxX);
+            int insideZ = (pz >= minZ && pz <= maxZ);
+            if (insideX && insideZ) {
+                float t = (px - minX) / w;
+                if (t < 0.0f) t = 0.0f;
+                if (t > 1.0f) t = 1.0f;
+                float topY = baseY + t * h;
+                float groundY = topY + p->radius;
+                /* Sinking or resting on the slope: snap up. */
+                if (p->position.y < groundY) {
+                    p->position.y = groundY;
+                    if (p->velocity.y < 0.0f) p->velocity.y = 0.0f;
+                    p->on_ground = 1;
+                } else if (p->velocity.y <= 0.0f &&
+                           (p->position.y - groundY) <= 0.35f) {
+                    p->position.y = groundY;
+                    if (p->velocity.y < 0.0f) p->velocity.y = 0.0f;
+                    p->on_ground = 1;
                 }
-                if (apply) {
+            } else {
+                /* Side collision: only when below the slope surface, so the
+                   player can walk off the top without sticking. */
+                float cx = px; if (cx < minX) cx = minX; if (cx > maxX) cx = maxX;
+                float cz = pz; if (cz < minZ) cz = minZ; if (cz > maxZ) cz = maxZ;
+                float dx = px - cx, dz = pz - cz;
+                float dist = sqrtf(dx*dx + dz*dz);
+                if (dist > 0.0f && dist < p->radius) {
                     float t = (cx - minX) / w;
-                    float topY = c->position.y + t * h;
-                    if (p->position.y - p->radius < topY + 0.15f) {
-                        p->position.y = topY + p->radius;
-                        if (p->velocity.y < 0.0f) p->velocity.y = 0.0f;
-                        p->on_ground = 1;
+                    if (t < 0.0f) t = 0.0f;
+                    if (t > 1.0f) t = 1.0f;
+                    float edgeHeight = baseY + t * h;
+                    if ((p->position.y - p->radius) < edgeHeight - 1e-3f) {
+                        float push = p->radius - dist;
+                        float nx = dx / dist, nz = dz / dist;
+                        p->position.x += nx * push;
+                        p->position.z += nz * push;
+                        float vdot = p->velocity.x * nx + p->velocity.z * nz;
+                        if (vdot < 0.0f) {
+                            p->velocity.x -= vdot * nx;
+                            p->velocity.z -= vdot * nz;
+                        }
                     }
                 }
             }

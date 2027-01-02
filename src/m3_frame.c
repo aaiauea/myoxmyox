@@ -102,8 +102,27 @@ static int frame_caster_bounds(const m3_frame* frame, m3_vec3* out_min, m3_vec3*
         const m3_vec3* positions = m3_mesh_positions(draw->mesh);
         size_t count = m3_mesh_vertex_count(draw->mesh);
         if (!positions || count == 0) continue;
+        /* Compute the local AABB once (cheap, no matrix), then transform only
+           its 8 corners. This is a conservative fit but avoids transforming
+           every vertex of every caster on every frame. */
+        m3_vec3 lmin = positions[0], lmax = positions[0];
+        int lany = 0;
         for (size_t v = 0; v < count; v++) {
-            m3_vec3 p = m3_mat4_transform_point(draw->model, positions[v]);
+            if (!isfinite(positions[v].x) || !isfinite(positions[v].y) || !isfinite(positions[v].z)) continue;
+            if (!lany) { lmin = positions[v]; lmax = positions[v]; lany = 1; continue; }
+            if (positions[v].x < lmin.x) lmin.x = positions[v].x;
+            if (positions[v].y < lmin.y) lmin.y = positions[v].y;
+            if (positions[v].z < lmin.z) lmin.z = positions[v].z;
+            if (positions[v].x > lmax.x) lmax.x = positions[v].x;
+            if (positions[v].y > lmax.y) lmax.y = positions[v].y;
+            if (positions[v].z > lmax.z) lmax.z = positions[v].z;
+        }
+        if (!lany) continue;
+        for (int corner = 0; corner < 8; corner++) {
+            m3_vec3 lp = M3_VEC3((corner & 1) ? lmax.x : lmin.x,
+                                 (corner & 2) ? lmax.y : lmin.y,
+                                 (corner & 4) ? lmax.z : lmin.z);
+            m3_vec3 p = m3_mat4_transform_point(draw->model, lp);
             if (!isfinite(p.x) || !isfinite(p.y) || !isfinite(p.z)) continue;
             if (!any) { mn = p; mx = p; any = 1; continue; }
             if (p.x < mn.x) mn.x = p.x;

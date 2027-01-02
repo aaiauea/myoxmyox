@@ -231,11 +231,10 @@ void game_world_create(game_world_t* w) {
     w->colliders[2].type = GAME_COLLIDER_RAMP;
     w->colliders[2].position = M3_VEC3(0.0f, 0.0f, 5.0f);
     w->colliders[2].size = M3_VEC3(4.0f, 1.2f, 4.0f);
-    w->collider_meshes[2] = m3_mesh_cube(1.0f);
+    w->collider_meshes[2] = m3_mesh_ramp(4.0f, 1.2f, 4.0f);
     w->collider_mats[2] = m3_material_create(M3_VEC3(0.65f,0.55f,0.4f), M3_SHADING_FLAT);
     w->collider_nodes[2] = m3_scene_add_node(w->scene, "collider2");
-    m3_node_set_position(w->collider_nodes[2], M3_VEC3(0.0f, 0.6f, 5.0f));
-    m3_node_set_scale(w->collider_nodes[2], M3_VEC3(4.0f, 1.2f, 4.0f));
+    m3_node_set_position(w->collider_nodes[2], M3_VEC3(0.0f, 0.0f, 5.0f));
     m3_node_set_drawable(w->collider_nodes[2], w->collider_meshes[2], w->collider_mats[2]);
     m3_node_set_cast_shadows(w->collider_nodes[2], 1);
     m3_node_set_receive_shadows(w->collider_nodes[2], 1);
