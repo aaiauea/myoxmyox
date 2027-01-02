@@ -82,6 +82,39 @@ float computeShadow(vec3 worldPos) {
  * specular for up to 4 directional and 8 attenuated point lights. Mirrors the
  * software backend's terms; a zero specular strength preserves the legacy
  * diffuse-only output exactly. */
+const POINT_SHADOW_UNIFORMS_GLSL = `
+uniform bool uPointShadowEnabled;
+uniform sampler2D uPointShadowMap;
+uniform mat4 uPointShadowViewProj;
+uniform float uPointShadowBias;
+uniform int uPointShadowPCF;
+uniform vec2 uPointShadowTexelSize;
+uniform int uPointShadowLightIndex;
+`;
+const POINT_SHADOW_FUNC_GLSL = `
+float computePointShadow(vec3 worldPos) {
+    if (!uPointShadowEnabled) return 1.0;
+    vec3 lp = (uPointShadowViewProj * vec4(worldPos, 1.0)).xyz;
+    if (lp.x < -1.0 || lp.x > 1.0 || lp.y < -1.0 || lp.y > 1.0 || lp.z < -1.0 || lp.z > 1.0) return 1.0;
+    vec2 uv = lp.xy * 0.5 + 0.5;
+    float fragDepth = lp.z * 0.5 + 0.5;
+    int k = uPointShadowPCF < 1 ? 1 : uPointShadowPCF;
+    int halfK = k / 2;
+    float lit = 0.0;
+    float total = 0.0;
+    for (int dy = -${MAX_PCF_SAMPLES}; dy <= ${MAX_PCF_SAMPLES}; dy++) {
+        if (dy < -halfK || dy >= -halfK + k) continue;
+        for (int dx = -${MAX_PCF_SAMPLES}; dx <= ${MAX_PCF_SAMPLES}; dx++) {
+            if (dx < -halfK || dx >= -halfK + k) continue;
+            vec2 suv = clamp(uv + vec2(float(dx), float(dy)) * uPointShadowTexelSize, 0.0, 1.0);
+            float mapDepth = texture(uPointShadowMap, suv).r;
+            lit += (fragDepth - uPointShadowBias > mapDepth) ? 0.0 : 1.0;
+            total += 1.0;
+        }
+    }
+    return total > 0.0 ? lit / total : 1.0;
+}
+`;
 const LIGHTING_GLSL = `
 uniform vec3 uAmbient;
 uniform int uDirCount;
@@ -126,7 +159,8 @@ void computeLighting(vec3 n, vec3 worldPos, vec3 cameraPos, float shadowFactor, 
         vec3 a = uPointAtten[i];
         float den = a.x + a.y * dist + a.z * dist * dist;
         if (den <= 1e-20) continue;
-        accumulateLight(n, worldPos, cameraPos, l, uPointColor[i], 1.0 / den, diffuse, specular);
+        float pointShadow = (i == uPointShadowLightIndex) ? computePointShadow(worldPos) : 1.0;
+        accumulateLight(n, worldPos, cameraPos, l, uPointColor[i], (1.0 / den) * pointShadow, diffuse, specular);
     }
 }
 `;
@@ -161,7 +195,9 @@ uniform vec3 uEmissive;
 uniform vec3 uCameraPos;
 uniform float uOpacity;
 ${SHADOW_UNIFORMS_GLSL}
+${POINT_SHADOW_UNIFORMS_GLSL}
 ${SHADOW_FUNC_GLSL}
+${POINT_SHADOW_FUNC_GLSL}
 ${LIGHTING_GLSL}
 out vec4 outColor;
 void main() {
@@ -194,7 +230,9 @@ uniform vec3 uEmissive;
 uniform vec3 uCameraPos;
 uniform float uOpacity;
 ${SHADOW_UNIFORMS_GLSL}
+${POINT_SHADOW_UNIFORMS_GLSL}
 ${SHADOW_FUNC_GLSL}
+${POINT_SHADOW_FUNC_GLSL}
 ${LIGHTING_GLSL}
 void main() {
     vUV = aUV;
@@ -466,6 +504,9 @@ export class WebGL2Backend {
         this._shadowSize = 0;
         this._shadowTexture = null;
         this._shadowFBO = null;
+        this._pointShadowSize = 0;
+        this._pointShadowTexture = null;
+        this._pointShadowFBO = null;
         this._shadowDepthShader = null;
         this._geometryCache = new Map();
     }
@@ -712,6 +753,13 @@ export class WebGL2Backend {
                 uShadowPCF: gl.getUniformLocation(program, 'uShadowPCF'),
                 uShadowTexelSize: gl.getUniformLocation(program, 'uShadowTexelSize'),
                 uShadowLightIndex: gl.getUniformLocation(program, 'uShadowLightIndex'),
+                uPointShadowEnabled: gl.getUniformLocation(program, 'uPointShadowEnabled'),
+                uPointShadowMap: gl.getUniformLocation(program, 'uPointShadowMap'),
+                uPointShadowViewProj: gl.getUniformLocation(program, 'uPointShadowViewProj'),
+                uPointShadowBias: gl.getUniformLocation(program, 'uPointShadowBias'),
+                uPointShadowPCF: gl.getUniformLocation(program, 'uPointShadowPCF'),
+                uPointShadowTexelSize: gl.getUniformLocation(program, 'uPointShadowTexelSize'),
+                uPointShadowLightIndex: gl.getUniformLocation(program, 'uPointShadowLightIndex'),
             },
         };
         this._shaders[mode] = shader;
@@ -791,6 +839,27 @@ export class WebGL2Backend {
         this._shadowSize = size;
     }
 
+    _ensurePointShadowResources(size) {
+        const gl = this.gl;
+        if (this._pointShadowSize === size && this._pointShadowTexture && this._pointShadowFBO) return;
+        if (this._pointShadowFBO) gl.deleteFramebuffer(this._pointShadowFBO);
+        if (this._pointShadowTexture) gl.deleteTexture(this._pointShadowTexture);
+        this._pointShadowFBO = gl.createFramebuffer();
+        this._pointShadowTexture = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, this._pointShadowTexture);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, size, size, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this._pointShadowFBO);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, this._pointShadowTexture, 0);
+        gl.drawBuffers([gl.NONE]);
+        gl.readBuffer(gl.NONE);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        this._pointShadowSize = size;
+    }
+
     _ensureDepthShader() {
         if (this._shadowDepthShader) return this._shadowDepthShader;
         const gl = this.gl;
@@ -848,9 +917,56 @@ export class WebGL2Backend {
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     }
 
+    _renderPointShadowPass(frame) {
+        const settings = this._pointShadowFrameSettings(frame);
+        if (!settings.enabled || !frame) return;
+        const gl = this.gl;
+        const size = settings.size;
+        this._ensurePointShadowResources(size);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this._pointShadowFBO);
+        gl.viewport(0, 0, size, size);
+        gl.enable(gl.DEPTH_TEST);
+        gl.depthFunc(gl.LESS);
+        gl.clear(gl.DEPTH_BUFFER_BIT);
+        const depthShader = this._ensureDepthShader();
+        gl.useProgram(depthShader.program);
+        const viewProj = mat4Multiply(settings.proj, settings.view);
+        const draws = Array.isArray(frame.draws) ? frame.draws : [];
+        for (const draw of draws) {
+            if (!this._drawCastShadows(draw)) continue;
+            const mesh = draw.mesh;
+            if (!mesh) continue;
+            let geo = this._geometryCache.get(mesh);
+            if (!geo) {
+                geo = this.createGeometry(mesh);
+                if (!geo) continue;
+                this._geometryCache.set(mesh, geo);
+            }
+            const model = draw.model || mat4Identity();
+            const mvp = mat4Multiply(viewProj, model);
+            gl.bindVertexArray(geo.vao);
+            gl.uniformMatrix4fv(depthShader.uMVP, false, mvp);
+            gl.drawElements(gl.TRIANGLES, geo.indexCount, geo.indexType, 0);
+        }
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    }
+
+    _pointShadowFrameSettings(frame) {
+        const s = (frame && (frame.point_shadow || frame.pointShadow)) || {};
+        const enabled = !!(frame && (frame.point_shadow_pass || frame.pointShadowPass || s.enabled));
+        const size = Number.isInteger(s.map_size) ? s.map_size : (Number.isInteger(s.mapSize) ? s.mapSize : 256);
+        const bias = Number.isFinite(s.bias) ? s.bias : 0.01;
+        const pcf = Number.isInteger(s.pcf_samples) ? s.pcf_samples : (Number.isInteger(s.pcfSamples) ? s.pcfSamples : 1);
+        const lightIndex = Number.isInteger(s.light_index) ? s.light_index : (Number.isInteger(s.lightIndex) ? s.lightIndex : 0);
+        const view = (frame && (frame.point_shadow_view || frame.pointShadowView)) || mat4Identity();
+        const proj = (frame && (frame.point_shadow_proj || frame.pointShadowProj)) || mat4Identity();
+        return { enabled, size: Math.max(1, size), bias, pcf: Math.max(1, pcf), lightIndex, view, proj };
+    }
+
     /* --- contract: frame management --- */
     beginFrame(frame) {
         this._renderShadowPass(frame);
+        this._renderPointShadowPass(frame);
         const gl = this.gl;
         const v = this.viewport;
         gl.viewport(v.x, v.y, v.width, v.height);
@@ -972,6 +1088,22 @@ export class WebGL2Backend {
             gl.uniform2f(u.uShadowTexelSize, ts, ts);
             gl.uniform1i(u.uShadowLightIndex, shadowSettings.lightIndex);
         }
+        /* Point shadow uniforms. */
+        const pointShadowSettings = this._pointShadowFrameSettings(frame);
+        const pointShadowEnabled = pointShadowSettings.enabled;
+        gl.uniform1i(u.uPointShadowEnabled, pointShadowEnabled ? 1 : 0);
+        if (pointShadowEnabled) {
+            gl.activeTexture(gl.TEXTURE2);
+            gl.bindTexture(gl.TEXTURE_2D, this._pointShadowTexture);
+            gl.uniform1i(u.uPointShadowMap, 2);
+            const psvp = mat4Multiply(pointShadowSettings.proj, pointShadowSettings.view);
+            gl.uniformMatrix4fv(u.uPointShadowViewProj, false, psvp);
+            gl.uniform1f(u.uPointShadowBias, pointShadowSettings.bias);
+            gl.uniform1i(u.uPointShadowPCF, pointShadowSettings.pcf);
+            const pts = 1.0 / Math.max(1, pointShadowSettings.size);
+            gl.uniform2f(u.uPointShadowTexelSize, pts, pts);
+            gl.uniform1i(u.uPointShadowLightIndex, pointShadowSettings.lightIndex);
+        }
         gl.activeTexture(gl.TEXTURE0);
 
         /* Alpha blending: alpha materials blend and do not write depth. */
@@ -1015,6 +1147,8 @@ export class WebGL2Backend {
         for (const texture of [...this._textures]) this.destroyTexture(texture);
         if (this._shadowFBO) this.gl.deleteFramebuffer(this._shadowFBO);
         if (this._shadowTexture) this.gl.deleteTexture(this._shadowTexture);
+        if (this._pointShadowFBO) this.gl.deleteFramebuffer(this._pointShadowFBO);
+        if (this._pointShadowTexture) this.gl.deleteTexture(this._pointShadowTexture);
         if (this._shadowDepthShader) this.gl.deleteProgram(this._shadowDepthShader.program);
         this._currentProgram = null;
     }
