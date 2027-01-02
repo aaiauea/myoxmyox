@@ -86,14 +86,6 @@ static int m3_node_add_child_raw(m3_node* parent, m3_node* child) {
     return 0;
 }
 
-    parent->children = new_children;
-    parent->child_capacity = new_cap;
-    }
-    parent->children[parent->child_count++] = child;
-    child->parent = parent;
-    return 0;
-}
-
 /* ---- scene lifecycle ---- */
 
 m3_scene* m3_scene_create(void) {
@@ -147,9 +139,7 @@ m3_node* m3_scene_find(m3_scene* scene, const char* name) {
 }
 
 m3_node* m3_scene_root(m3_scene* scene) { return scene ? scene->root : NULL; }
-const char* m3_node_name(const m3_node* node) {
-    return (node && node->name) ? node->name : "";
-}
+const char* m3_node_name(const m3_node* node) { return (node && node->name) ? node->name : ""; }
 m3_node* m3_node_parent(const m3_node* node) { return node ? node->parent : NULL; }
 size_t m3_node_child_count(const m3_node* node) { return (node && node->children) ? node->child_count : 0; }
 m3_node* m3_node_child_at(const m3_node* node, size_t index) {
