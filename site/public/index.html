@@ -43,7 +43,7 @@
   </div>
 </div>
 <script type="module">
-import { WebGL2Backend, SHADING, TEXTURE_FORMAT } from './backends/webgl2/m3-webgl2-backend.js?v=shadow2';
+import { WebGL2Backend, SHADING, TEXTURE_FORMAT } from './backends/webgl2/m3-webgl2-backend.js?v=shadow3';
 
 const canvas = document.getElementById('gl');
 const gl = canvas.getContext('webgl2', { antialias: true, alpha: false });
@@ -373,11 +373,20 @@ function computeShadowMatrices(frame){
     const mesh=d.mesh; if(!mesh||!mesh.positions) continue;
     const pos=mesh.positions; const vc=mesh.vertexCount||mesh.vertex_count||0;
     const m=d.model;
+    // Local AABB first, then transform its 8 corners (conservative, cheaper).
+    let lmn=[Infinity,Infinity,Infinity], lmx=[-Infinity,-Infinity,-Infinity], lany=false;
     for(let v=0;v<vc;v++){
       const p=[pos[v*3],pos[v*3+1],pos[v*3+2]];
-      const wp=[m[0]*p[0]+m[4]*p[1]+m[8]*p[2]+m[12],
-                m[1]*p[0]+m[5]*p[1]+m[9]*p[2]+m[13],
-                m[2]*p[0]+m[6]*p[1]+m[10]*p[2]+m[14]];
+      if(!isFinite(p[0])||!isFinite(p[1])||!isFinite(p[2])) continue;
+      if(!lany){lmn=[p[0],p[1],p[2]];lmx=[p[0],p[1],p[2]];lany=true;continue;}
+      for(let i=0;i<3;i++){lmn[i]=Math.min(lmn[i],p[i]);lmx[i]=Math.max(lmx[i],p[i]);}
+    }
+    if(!lany) continue;
+    for(let corner=0;corner<8;corner++){
+      const lp=[corner&1?lmx[0]:lmn[0], corner&2?lmx[1]:lmn[1], corner&4?lmx[2]:lmn[2]];
+      const wp=[m[0]*lp[0]+m[4]*lp[1]+m[8]*lp[2]+m[12],
+                m[1]*lp[0]+m[5]*lp[1]+m[9]*lp[2]+m[13],
+                m[2]*lp[0]+m[6]*lp[1]+m[10]*lp[2]+m[14]];
       if(!isFinite(wp[0])||!isFinite(wp[1])||!isFinite(wp[2])) continue;
       if(!anyA){mnA=[wp[0],wp[1],wp[2]];mxA=[wp[0],wp[1],wp[2]];anyA=true;}
       else for(let i=0;i<3;i++){mnA[i]=Math.min(mnA[i],wp[i]);mxA[i]=Math.max(mxA[i],wp[i]);}
