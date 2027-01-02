@@ -3,6 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+<meta http-equiv="Pragma" content="no-cache">
+<meta http-equiv="Expires" content="0">
 <title>MyoxMyox - Player Scene</title>
 <style>
   :root { color-scheme: dark; --accent: #6cf; }
@@ -42,6 +45,22 @@
     <div id="hint">WASD move · Space jump · drag to look · mobile: joystick + drag + jump</div>
   </div>
 </div>
+<script>
+  (function(){
+    let current=null;
+    async function check(){
+      try{
+        const r=await fetch('./version.json?_='+Date.now(),{cache:'no-store'});
+        if(!r.ok) return;
+        const j=await r.json();
+        if(current===null){ current=j.version; return; }
+        if(j.version && j.version!==current){ location.reload(); }
+      }catch(e){}
+    }
+    check();
+    setInterval(check, 15000);
+  })();
+</script>
 <script type="module">
 import { WebGL2Backend, SHADING, TEXTURE_FORMAT } from './backends/webgl2/m3-webgl2-backend.js?v=shadow3';
 
