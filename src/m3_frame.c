@@ -1,1 +1,169 @@
-/* m3_frame.c */
+/*
+ * m3_frame.c - Mini3 frame builder (the rendering abstraction).
+ *
+ * Walks the scene graph, and for each drawable node appends a draw:
+ *   { mesh, material, world_matrix }
+ * and simultaneously copies the camera view/projection matrices and the
+ * lighting model into the frame.
+ */
+#include "mini3/m3_frame.h"
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <float.h>
+
+typedef struct {
+    m3_frame* frame;
+    int ok;
+} m3_frame_builder_ctx;
+
+static int m3_frame_grow(m3_frame* frame, size_t needed) {
+    if (needed <= frame->capacity) return 0;
+    size_t new_cap = frame->capacity == 0 ? 16 : frame->capacity * 2;
+    while (new_cap < needed) new_cap *= 2;
+    m3_draw_item* draws = realloc(frame->draws, sizeof(m3_draw_item) * new_cap);
+    if (!draws) return -1;
+    frame->draws = draws;
+    frame->capacity = new_cap;
+    return 0;
+}
+
+int m3_frame_append(m3_frame* frame, const m3_mesh* mesh, const m3_material* material,
+                    m3_mat4 model) {
+    if (!frame || !mesh || !material) return -1;
+    size_t need = frame->draw_count + 1;
+    if (m3_frame_grow(frame, need) != 0) return -1;
+    frame->draws[frame->draw_count].mesh = mesh;
+    frame->draws[frame->draw_count].material = material;
+    frame->draws[frame->draw_count].model = model;
+    frame->draws[frame->draw_count].cast_shadows = m3_material_cast_shadows(material);
+    frame->draws[frame->draw_count].receive_shadows = m3_material_receive_shadows(material);
+    frame->draw_count++;
+    return 0;
+}
+
+static void m3_frame_visit(m3_node* node, void* user) {
+    /* The frame is built from the scene, so drawable nodes each become draws. */
+    m3_frame_builder_ctx* ctx = (m3_frame_builder_ctx*)user;
+    m3_mesh* mesh = m3_node_mesh(node);
+    m3_material* material = m3_node_material(node);
+    if (!mesh || !material) return;
+    if (ctx->ok == -1) return;
+    m3_mat4 world = m3_node_world(node);
+    if (m3_frame_append(ctx->frame, mesh, material, world) != 0) {
+        ctx->ok = -1;
+        return;
+    }
+    /* Node and material flags combine: both must allow the action. */
+    m3_draw_item* draw = &ctx->frame->draws[ctx->frame->draw_count - 1];
+    draw->cast_shadows = m3_node_cast_shadows(node) && m3_material_cast_shadows(material);
+    draw->receive_shadows = m3_node_receive_shadows(node) && m3_material_receive_shadows(material);
+}
+
+int m3_frame_build(m3_frame* out, m3_scene* scene, const m3_camera* camera,
+                   const m3_lighting* lighting) {
+    if (!out || !scene || !camera) return 0;
+    memset(out, 0, sizeof(m3_frame));
+    m3_frame_builder_ctx ctx = { out, 0 };
+    m3_scene_walk(scene, m3_frame_visit, &ctx);
+    if (ctx.ok != 0) {
+        m3_frame_free(out);
+        return 0;
+    }
+    out->view = m3_camera_view(camera);
+    out->proj = m3_camera_projection(camera);
+    if (lighting) {
+        memcpy(&out->lights, lighting, sizeof(m3_lighting));
+    } else {
+        m3_lighting_init(&out->lights);
+    }
+    return 1;
+}
+
+void m3_frame_set_skybox(m3_frame* frame, const m3_skybox* skybox) {
+    if (frame) frame->skybox = skybox;
+}
+
+void m3_frame_free(m3_frame* frame) {
+    if (!frame) return;
+    free(frame->draws);
+    frame->draws = NULL;
+    frame->draw_count = 0;
+    frame->capacity = 0;
+}
+
+/* World-space AABB over all caster draws. Returns 1 if any vertex was seen. */
+static int frame_caster_bounds(const m3_frame* frame, m3_vec3* out_min, m3_vec3* out_max) {
+    int any = 0;
+    m3_vec3 mn = M3_VEC3(0, 0, 0), mx = M3_VEC3(0, 0, 0);
+    for (size_t i = 0; i < frame->draw_count; i++) {
+        const m3_draw_item* draw = &frame->draws[i];
+        if (!draw->cast_shadows || !draw->mesh) continue;
+        const m3_vec3* positions = m3_mesh_positions(draw->mesh);
+        size_t count = m3_mesh_vertex_count(draw->mesh);
+        if (!positions || count == 0) continue;
+        for (size_t v = 0; v < count; v++) {
+            m3_vec3 p = m3_mat4_transform_point(draw->model, positions[v]);
+            if (!isfinite(p.x) || !isfinite(p.y) || !isfinite(p.z)) continue;
+            if (!any) { mn = p; mx = p; any = 1; continue; }
+            if (p.x < mn.x) mn.x = p.x;
+            if (p.y < mn.y) mn.y = p.y;
+            if (p.z < mn.z) mn.z = p.z;
+            if (p.x > mx.x) mx.x = p.x;
+            if (p.y > mx.y) mx.y = p.y;
+            if (p.z > mx.z) mx.z = p.z;
+        }
+    }
+    if (any) { *out_min = mn; *out_max = mx; }
+    return any;
+}
+
+int m3_frame_set_shadows(m3_frame* frame, const m3_shadow_settings* settings) {
+    if (!frame) return 0;
+    frame->shadow_pass = 0;
+    frame->shadow_view = m3_mat4_identity();
+    frame->shadow_proj = m3_mat4_identity();
+    if (!settings) {
+        m3_shadow_settings_init(&frame->shadows);
+        return 0;
+    }
+    frame->shadows = *settings;
+    if (!settings->enabled) return 0;
+
+    size_t light_count = frame->lights.directional_count;
+    if (light_count == 0) return 0;
+    if (light_count > M3_MAX_DIRECTIONAL_LIGHTS) light_count = M3_MAX_DIRECTIONAL_LIGHTS;
+    int light_index = settings->light_index;
+    if (light_index < 0) light_index = 0;
+    if ((size_t)light_index >= light_count) light_index = (int)light_count - 1;
+    frame->shadows.light_index = light_index;
+
+    m3_vec3 mn, mx;
+    if (!frame_caster_bounds(frame, &mn, &mx)) return 0;
+    /* Expand bounds by a small margin to avoid clipping. */
+    float margin = 0.1f;
+    mn.x -= margin; mn.y -= margin; mn.z -= margin;
+    mx.x += margin; mx.y += margin; mx.z += margin;
+
+    m3_vec3 center = M3_VEC3((mn.x + mx.x) * 0.5f, (mn.y + mx.y) * 0.5f, (mn.z + mx.z) * 0.5f);
+    m3_vec3 size = M3_VEC3(mx.x - mn.x, mx.y - mn.y, mx.z - mn.z);
+    float max_extent = size.x;
+    if (size.y > max_extent) max_extent = size.y;
+    if (size.z > max_extent) max_extent = size.z;
+    if (max_extent < 0.001f) max_extent = 0.001f;
+
+    m3_vec3 light_dir = frame->lights.directional[light_index].direction;
+    m3_vec3 up = M3_VEC3(0.0f, 1.0f, 0.0f);
+    if (fabsf(m3_vec3_dot(light_dir, up)) > 0.99f) up = M3_VEC3(0.0f, 0.0f, 1.0f);
+    m3_vec3 eye = M3_VEC3(center.x - light_dir.x * max_extent * 2.0f,
+                          center.y - light_dir.y * max_extent * 2.0f,
+                          center.z - light_dir.z * max_extent * 2.0f);
+    frame->shadow_view = m3_mat4_look_at(eye, center, up);
+
+    float ortho_size = max_extent * 1.5f;
+    frame->shadow_proj = m3_mat4_orthographic(-ortho_size, ortho_size,
+                                             -ortho_size, ortho_size,
+                                             0.1f, max_extent * 5.0f);
+    frame->shadow_pass = 1;
+    return 1;
+}
