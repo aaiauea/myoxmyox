@@ -14,97 +14,119 @@
  *     cube_native 5 22.5 320 320 out
  *
  * The demo writes one PPM per frame plus a small summary line to stdout.
- * The output is designed to be compared across runs and platforms.
+ * The output is designed to be compared across runs and across shading modes
+ * (see tests/test_software_render.c for the expected invariants).
  */
-#include "mini3/m3_math.h"
-#include "mini3/m3_geometry.h"
-#include "mini3/m3_material.h"
-#include "mini3/m3_camera.h"
-#include "mini3/m3_scene.h"
-#include "mini3/m3_frame.h"
-#include "mini3/m3_lighting.h"
-#include "mini3/m3_viewport.h"
-#include "software/m3_software.h"
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
+#include <math.h>
 
-static int mkdir_p(const char* path) {
-    char tmp[512];
-    size_t len = strlen(path);
-    if (len == 0 || len >= sizeof(tmp)) return -1;
-    strcpy(tmp, path);
-    for (char* p = tmp + 1; *p; p++) {
-        if (*p == '/') {
-            *p = '\0';
-            mkdir(tmp, 0755);
-            *p = '/';
-        }
-    }
-    return mkdir(tmp, 0755);
-}
+#include "mini3/m3_renderer.h"
+#include "mini3/m3_scene.h"
+#include "mini3/m3_camera.h"
+#include "mini3/m3_geometry.h"
+#include "mini3/m3_material.h"
+#include "mini3/m3_light.h"
+#include "mini3/m3_viewport.h"
+#include "backends/software/m3_software.h"
 
-static void write_frame(m3_software* backend, const char* path) {
-    if (!m3_software_write_ppm(backend, path)) {
-        fprintf(stderr, "failed to write %s\n", path);
-    }
+static void print_usage(const char* argv0) {
+    fprintf(stderr, "Usage: %s [frames] [angle_deg] [width] [height] [outdir]\n", argv0);
+    fprintf(stderr, "  frames     number of frames to render (default 3)\n");
+    fprintf(stderr, "  angle_deg  degrees of rotation per frame (default 30)\n");
+    fprintf(stderr, "  width      framebuffer width (default 256)\n");
+    fprintf(stderr, "  height     framebuffer height (default 256)\n");
+    fprintf(stderr, "  outdir     output directory (default out)\n");
 }
 
 int main(int argc, char** argv) {
-    int frames = argc > 1 ? atoi(argv[1]) : 3;
-    float angle_deg = argc > 2 ? (float)atof(argv[2]) : 3.0f;
-    int width = argc > 3 ? atoi(argv[3]) : 256;
-    int height = argc > 4 ? atoi(argv[4]) : 256;
-    const char* outdir = argc > 5 ? argv[5] : "out";
+    int frames = 3;
+    float angle_deg = 30.0f;
+    int width = 256;
+    int height = 256;
+    const char* outdir = "out";
 
-    if (frames <= 0 || width <= 0 || height <= 0) {
-        fprintf(stderr, "invalid args\n");
+    int opt_i = 1;
+    if (argc > opt_i) frames = atoi(argv[opt_i++]);
+    if (argc > opt_i) angle_deg = (float)atof(argv[opt_i++]);
+    if (argc > opt_i) width = atoi(argv[opt_i++]);
+    if (argc > opt_i) height = atoi(argv[opt_i++]);
+    if (argc > opt_i) outdir = argv[opt_i++];
+    if (frames <= 0 || width <= 0 || height <= 0 || width > 32768 || height > 32768) {
+        print_usage(argv[0]);
         return 1;
     }
-    mkdir_p(outdir);
 
-    m3_mesh* cube = m3_mesh_cube(1.0f);
-    m3_material* material = m3_material_create(M3_VEC3(0.8f, 0.5f, 0.5f), M3_SHADING_GOURAUD);
-    m3_camera* camera = m3_camera_create(60.0f, 1.0f, 0.1f, 100.0f);
+    const m3_renderer_interface* renderer = m3_software_renderer_get_interface();
+
+    /* build the scene: one rotating cube + lights */
     m3_scene* scene = m3_scene_create();
-    m3_node* node = m3_scene_add_node(scene, "cube");
-    m3_node_set_drawable(node, cube, material);
+    m3_mesh* mesh = m3_mesh_cube(1.4f);
+    m3_material* material = m3_material_create(M3_VEC3(0.85f, 0.55f, 0.45f), M3_SHADING_FLAT);
+    m3_node* cube = m3_scene_add_node(scene, "cube");
+    m3_node_set_drawable(cube, mesh, material);
+
+    m3_camera* camera = m3_camera_create(50.0f, (float)width / (float)height, 0.1f, 100.0f);
+    m3_camera_look_at(camera, M3_VEC3(1.0f, 1.6f, 3.6f), M3_VEC3(0.0f, 0.0f, 0.0f), M3_VEC3(0.0f, 1.0f, 0.0f));
+
     m3_lighting lights;
     m3_lighting_init(&lights);
-    m3_lighting_set_ambient(&lights, M3_VEC3(0.1f, 0.1f, 0.1f));
-    m3_lighting_add_directional(&lights, M3_VEC3(0.3f, 0.8f, 0.6f), M3_VEC3(1.0f, 1.0f, 1.0f));
+    m3_lighting_set_ambient(&lights, M3_VEC3(0.22f, 0.22f, 0.3f));
+    m3_lighting_add_directional(&lights, M3_VEC3(0.4f, 1.0f, 0.6f), M3_VEC3(1.0f, 0.95f, 0.9f));
 
-    m3_software* backend = m3_software_create();
-    const m3_renderer_interface* renderer = m3_software_renderer_get_interface();
+    /* backend resources are created once and reused across frames */
+    m3_software* backend = (m3_software*)renderer->create(NULL, NULL);
+    if (!backend) {
+        fprintf(stderr, "failed to create software backend\n");
+        return 1;
+    }
     renderer->set_viewport(backend, 0, 0, width, height);
 
-    m3_viewport viewport;
-    m3_viewport_init(&viewport, width, height, 1.0f);
-    m3_viewport_apply_camera(&viewport, camera);
-
-    char path[512];
-    for (int i = 0; i < frames; i++) {
-        m3_node_set_rotation_euler(node, 0.0f, i * angle_deg * M3_PI / 180.0f, 0.0f);
-        m3_frame frame;
-        m3_frame_build(&frame, scene, camera, &lights);
-        void* geometry = renderer->create_geometry(backend, cube);
-        void* shader = renderer->create_shader(backend, M3_SHADING_GOURAUD);
-        renderer->begin_frame(backend, &frame);
-        for (size_t j = 0; j < frame.draw_count; j++)
-            renderer->submit(backend, &frame, &frame.draws[j], geometry, shader);
-        renderer->end_frame(backend, &frame);
-        snprintf(path, sizeof(path), "%s/frame_%03d.ppm", outdir, i);
-        write_frame(backend, path);
-        renderer->destroy_geometry(backend, geometry);
-        renderer->destroy_shader(backend, shader);
-        m3_frame_free(&frame);
-        printf("wrote %s\n", path);
+    void* geometry = renderer->create_geometry(backend, mesh);
+    void* shader = renderer->create_shader(backend, M3_SHADING_FLAT);
+    if (!geometry || !shadeb) {
+        fprintf(stderr, "failed to create backend resources\n");
+        m3_software_destroy(backend);
+        return 1;
     }
 
+    char path[1024];
+    if (mkdir(outdir, 0755) != 0) {
+        /* directory may already exist - ignore */
+    }
+
+    for (int t = 0; t < frames; t++) {
+        /* rotate the cube */
+        float angle = angle_deg * (float)t;
+        m3_node_set_rotation_euler(cube, 0.0f, angle * M3_PI / 180.0f, 0.0f);
+
+        m3_frame frame;
+        if (m3_frame_build(&frame, scene, camera, &lights) != 1) {
+            fprintf(stderr, "frame build failed\n");
+            continue;
+        }
+        renderer->begin_frame(backend, &frame);
+        for (size_t i = 0; i < frame.draw_count; i++) {
+            renderer->submit(backend, &frame, &fraws[i], geometry, shader);
+        }
+        renderer->end_frame(backend, &frame);
+
+        size_t nontriv = m3_software_nontrivial_pixel_count(backend);
+        snprintf(path, sizeof(path), "%s/cube_frame_%03d.ppm", outdir, t);
+        if (m3_software_write_ppm(backend, path) != 1) {
+            fprintf(stderr, "failed to write %s\n", path);
+        }
+        printf("frame %d  angle=%6.2f deg  visible=%zu px  -> %s\n", t, angle, nontriv, path);
+
+        m3_frame_free(&frame);
+    }
+
+    renderer->destroy_geometry(backend, geometry);
+    renderer->destroy_shader(backend, shader);
     m3_software_destroy(backend);
-    m3_scene_destroy(scene);
-    m3_camera_destroy(camera);
     m3_material_destroy(material);
-    m3_mesh_destroy(cube);
+    m3_mesh_destroy(mesh);
+    m3_camera_destroy(camera);
+    m3_scene_destroy(scene);
     return 0;
 }
