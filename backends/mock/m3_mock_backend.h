@@ -34,11 +34,22 @@ typedef struct {
     size_t last_frame_draw_count;
     float last_frame_view_xx;   /* sample: view matrix element (0,0) */
 
+    /* shadow configuration recorded from the last begin_frame */
+    int last_shadow_pass;          /* frame->shadow_pass at begin_frame */
+    int last_shadow_map_size;
+    float last_shadow_bias;
+    int last_shadow_pcf_samples;
+    int last_shadow_light_index;
+    size_t last_frame_caster_count;   /* draws with cast_shadows = 1 */
+    size_t last_frame_receiver_count; /* draws with receive_shadows = 1 */
+
     /* per-submit record ring buffer (last N submits): index order */
     struct {
         const m3_mesh* mesh;
         m3_shading_mode mode;
         float model_x, model_y, model_z;
+        int cast_shadows;
+        int receive_shadows;
     } submits[64];
     int submit_record_count;  /* number of records stored (may exceed 64) */
 } m3_mock_backend;
@@ -59,5 +70,9 @@ size_t m3_mock_submit_count(const m3_mock_backend *backend);
 int    m3_mock_submit_record(const m3_mock_backend *backend, size_t index,
                              m3_shading_mode *mode, float *model_x, float *model_y,
                              float *model_z);
+/* Shadow flags recorded for the given submit. Returns 0 on success, -1 when
+ * the index is out of range. Any output pointer may be NULL. */
+int    m3_mock_submit_shadow_flags(const m3_mock_backend *backend, size_t index,
+                                   int *cast_shadows, int *receive_shadows);
 
 #endif /* M3_MOCK_BACKEND_H */
