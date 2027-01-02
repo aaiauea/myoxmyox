@@ -34,9 +34,15 @@ void game_player_update(game_player_t* p, const game_input_t* in, float camera_y
     p->velocity.x = wx * p->move_speed * len;
     p->velocity.z = wz * p->move_speed * len;
 
-    /* face movement direction */
-    if (len > 0.01f) {
-        p->yaw = atan2f(wx, wz);
+    /* Facing follows the current horizontal velocity, with a smooth turn.
+       When the player is not moving, the last heading is kept. */
+    float speed_xz = sqrtf(p->velocity.x * p->velocity.x + p->velocity.z * p->velocity.z);
+    if (speed_xz > 0.05f) {
+        float target_yaw = atan2f(p->velocity.x, p->velocity.z);
+        float diff = target_yaw - p->yaw;
+        while (diff > M3_PI) diff -= 2.0f * M3_PI;
+        while (diff < -M3_PI) diff += 2.0f * M3_PI;
+        p->yaw += diff * (1.0f - expf(-12.0f * dt));
     }
 
     /* jump */

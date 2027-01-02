@@ -15,6 +15,7 @@ typedef struct {
     m3_node* baseplate_node;
     m3_mesh* player_mesh;
     m3_material* player_mat;
+    m3_texture* player_texture;
     m3_node* player_node;
 } game_world_t;
 
