@@ -27,3 +27,10 @@ out/
 
 # wrangler local state
 .wrangler/
+
+# WebSim relay tooling
+.relay-tools/
+.relay-credentials.json
+.relay-docs/
+.preview-artifacts/
+.websim-export/
