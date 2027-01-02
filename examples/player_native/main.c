@@ -9,6 +9,7 @@
 #include "mini3/m3_light.h"
 #include "mini3/m3_viewport.h"
 #include "mini3/m3_frame.h"
+#include "mini3/m3_shadow.h"
 #include "backends/software/m3_software.h"
 
 #include "game/game_player.h"
@@ -60,6 +61,11 @@ int main(int argc, char** argv) {
     void* base_shd = renderer->create_shader(backend, M3_SHADING_FLAT);
     void* player_geo = renderer->create_geometry(backend, world.player_mesh);
     void* player_shd = renderer->create_shader(backend, M3_SHADING_FLAT);
+    void* collider_geos[8];
+    for (int ci = 0; ci < world.collider_count; ci++) {
+        collider_geos[ci] = renderer->create_geometry(backend, world.collider_meshes[ci]);
+    }
+    void* collider_shd = renderer->create_shader(backend, M3_SHADING_FLAT);
 
     mkdir(outdir, 0755);
 
@@ -71,7 +77,7 @@ int main(int argc, char** argv) {
         if (t == 20 || t == 45) in.jump = 1;
         in.look_dx = 0.005f; /* slow camera orbit */
 
-        game_player_update(&player, &in, game_camera_yaw(&gcam), dt);
+        game_player_update(&player, &in, game_camera_yaw(&gcam), dt, world.colliders, world.collider_count);
         game_player_clamp(&player, 11.0f, 11.0f);
         game_camera_update(&gcam, player.position, &in, dt);
         game_world_sync_player(&world, &player);
@@ -79,12 +85,26 @@ int main(int argc, char** argv) {
         m3_frame frame;
         if (m3_frame_build(&frame, world.scene, cam, &lights) != 1) { fprintf(stderr,"frame fail\n"); continue; }
 
+        m3_shadow_settings sh;
+        m3_shadow_settings_init(&sh);
+        sh.enabled = 1;
+        m3_shadow_settings_set_map_size(&sh, 512);
+        m3_shadow_settings_set_bias(&sh, 0.005f);
+        m3_shadow_settings_set_pcf_samples(&sh, 2);
+        m3_frame_set_shadows(&frame, &sh);
+
         renderer->begin_frame(backend, &frame);
         for (size_t i = 0; i < frame.draw_count; i++) {
             const m3_draw_item* d = &frame.draws[i];
-            void* geo = (d->mesh == world.baseplate_mesh) ? base_geo : player_geo;
-            void* shd = (d->mesh == world.baseplate_mesh) ? base_shd : player_shd;
-            renderer->submit(backend, &frame, d, geo, shd);
+            void* geo = NULL; void* shd = player_shd;
+            if (d->mesh == world.baseplate_mesh) { geo = base_geo; shd = base_shd; }
+            else if (d->mesh == world.player_mesh) { geo = player_geo; shd = player_shd; }
+            else {
+                for (int ci = 0; ci < world.collider_count; ci++) {
+                    if (d->mesh == world.collider_meshes[ci]) { geo = collider_geos[ci]; shd = collider_shd; break; }
+                }
+            }
+            if (geo) renderer->submit(backend, &frame, d, geo, shd);
         }
         renderer->end_frame(backend, &frame);
 
@@ -98,6 +118,8 @@ int main(int argc, char** argv) {
 
     renderer->destroy_geometry(backend, base_geo);
     renderer->destroy_shader(backend, base_shd);
+    for (int ci = 0; ci < world.collider_count; ci++) renderer->destroy_geometry(backend, collider_geos[ci]);
+    renderer->destroy_shader(backend, collider_shd);
     renderer->destroy_geometry(backend, player_geo);
     renderer->destroy_shader(backend, player_shd);
     m3_software_destroy(backend);
