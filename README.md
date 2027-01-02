@@ -1,65 +1,144 @@
-# Myoxmyox
+# MINI3
 
-> **The previous implementation has been retired. A rewrite is beginning.**
+**Renderer-agnostic 3D engine.** The core knows nothing about any backend;
+each backend implements a small vtable. Built to plug in: native (OpenGL /
+Vulkan / WebGPU), browser (WebGL 2), or test doubles — without touching the
+core.
 
-Myoxmyox is an experimental, Android-first game platform inspired by the freedom and
-extensibility of user-created game platforms.
+- **Core:** math, scene graph, transforms, cameras, geometry, materials,
+  lighting (ambient, directional diffuse, point lights with attenuation,
+  Blinn-Phong specular, emissive), skybox descriptions, viewport/DPI helpers,
+  frame builder — portable C11, no browser APIs, no renderer dependency.
+- **One renderer interface** (`include/mini3/m3_renderer.h`): create/destroy,
+  viewport/resize, geometry/shader resources, begin/submit/end frame.
+- **Flat, Gouraud and unlit shading**, optional alpha blending — no shadows,
+  PBR, post-processing, or physics. Deliberately lightweight.
+- **Any practical resolution and aspect ratio** — portrait, landscape, square,
+  ultrawide, runtime resize, and DPI/logical coordinate helpers
+  ([docs/RESOLUTION_DPI.md](docs/RESOLUTION_DPI.md)).
+- **Specular lighting** — material specular color/strength/shininess, light
+  attenuation, camera-dependent highlights ([docs/SPECULAR.md](docs/SPECULAR.md)).
 
-## Project reset
+Lighting and software skybox APIs, usage examples, and upstream compatibility
+notes: [docs/LIGHTING_SKYBOX.md](docs/LIGHTING_SKYBOX.md).
 
-The previous implementation grew in directions that made its architecture difficult
-to maintain and its continued development unnecessarily expensive. Rather than keep
-patching a foundation that no longer serves the project, the owner has deliberately
-cleared the implementation and is starting again.
+## Quick start
 
-This is an intentional project decision. It is not an accidental deletion, an
-unprovoked action by an automated agent, or a claim that the previous work had no
-value.
+```sh
+# build & run the full native test suite
+make test
 
-The old implementation has been removed from the current `main` tree. Its Git
-history remains available, so previous code, experiments, documentation, and design
-decisions can still be inspected for reference. Nothing from that implementation
-should be assumed to be part of the new architecture.
+# native demo: rotating, lit cube (software reference backend)
+make demo
+#   -> out/cube_frame_000.ppm, out/cube_frame_001.ppm, out/cube_frame_002.ppm
 
-## What comes next
+# native demo: specular lighting at 640x360 with 2x DPI
+make specular-demo
+#   -> build/specular.ppm
+```
 
-The rewrite will establish a smaller, coherent foundation before rebuilding
-higher-level features. Architecture and subsystem boundaries will be decided
-deliberately, and implementation will proceed in independently reviewable steps.
+With CMake (optional):
 
-The intended direction remains:
+```sh
+cmake -B build -G "Unix Makefiles"
+cmake --build build
+ctest --test-dir build --output-on-failure
+./build/cube_native 3 30 128 128 out
+```
 
-- An Android-first game platform.
-- A game runtime and API for creating games.
-- A launcher and player-facing interface.
-- Character creation and customization.
-- Extensible graphics and other game systems.
-- Desktop development and testing support.
+The WebGL 2 demo is static HTML/JS (see `docs/WEBGL2_DEMO.md`):
 
-These are project goals, not promises that the features currently exist. The new
-implementation has not been started yet, and there are no working build or run
-instructions at this stage.
+```sh
+python3 -m http.server 8080 --directory demo/webgl2
+# open http://localhost:8080/
+```
 
-## Development principles
+Requirements: a C11 compiler and `make` (or CMake 3.20+). No required
+dependencies beyond the C library. No renderer is required — the mock backend
+plus the reference software rasterizer cover the full pipeline natively.
 
-- Prefer a small working foundation over a broad unfinished framework.
-- Keep subsystem interfaces explicit and responsibilities separate.
-- Treat Mini3 as an upstream dependency with a clearly defined integration boundary.
-- Do not add abstractions or features solely because an agent can generate them.
-- Make agent tasks narrow, specified, and independently reviewable.
-- Inspect actual changes and test behavior; summaries and green CI are not sufficient
-  proof of correctness.
-- Preserve useful lessons from the previous implementation without inheriting its
-  architecture by default.
+## Repository layout
 
-## Contributing
+```
+include/mini3/       core public headers
+src/                 core implementation (renderer-agnostic)
+backends/mock/       mock backend (test-only, call-sequence recording)
+backends/software/   CPU reference rasterizer (PPM export)
+backends/webgl2/     JavaScript WebGL 2 backend (browser demo)
+demo/webgl2/         static browser demo (rotating, lit cube + spheres)
+examples/cube_native/  native end-to-end demo (software backend)
+examples/specular_native/ specular lighting + arbitrary viewport demo
+tests/               per-module native test suites
+docs/                architecture + future-backend guide + demo docs
+```
 
-The rewrite is in its planning stage. Please do not base new contributions on the
-retired implementation or assume its old APIs and directory structure will return.
-Once the new foundation and contribution workflow are established, this section
-will be updated with concrete instructions.
+## Architecture
+
+```
+      Application
+           |
+   m3_renderer_interface (vtable)
+           |
+   +----------------------+
+   |  Core (portable C)   |
+   |  math, scene,        |
+   |  geometry, light,    |
+   |  camera, frame       |
+   +----------+-----------+
+              | vtable
+   +----------+----------+
+   |  Backends (no core   |
+   |  header dependencies)|
+   |  mock/software/webgl2|
+   +----------------------+
+```
+
+See `docs/ARCHITECTURE.md` for the full picture, `docs/NATIVE_BACKENDS.md`
+for the recipe to add a native backend, and `docs/WEBGL2_DEMO.md` for the
+browser demo.
+
+## Testing
+
+- `make test` builds and runs all native suites: math, scene, geometry+material,
+  camera, frame, mock backend, software rendering.
+- `tests/test_software_render.c` exercises the full pipeline end-to-end
+  (scene → frame → software backend → pixels) for flat and Gouraud shading.
+- `tests/test_mock_backend.c` proves the renderer contract without GPUs.
 
 ## License
 
-Myoxmyox is licensed under the GNU General Public License v3.0 only. See
-[LICENSE](LICENSE).
+MIT — see `LICENSE`.
+
+## Status
+
+Active development. See `docs/ARCHITECTURE.md` for what is deliberately
+excluded (no shadows, PBR, post, physics) and what to build next.
+
+### Textures and UV mapping
+
+`m3_mesh_create_with_uvs()` accepts optional interleaved UV pairs via
+`m3_mesh_desc.uvs` and exposes them through `m3_mesh_uvs()`. The legacy
+`m3_mesh_create()` reads only the original six fields and creates an untextured
+mesh, so old field-by-field initialization remains safe. Cube, plane, and
+sphere primitives include UVs.
+`mini3/m3_texture.h` provides copied raw RGB8/RGBA8 texture storage, nearest or
+bilinear sampling, and repeat or clamp wrapping. Materials borrow a texture
+with `m3_material_set_texture()`; untextured materials continue working.
+
+Run `make texture-demo` (or CMake's `texture_native`) to write a textured quad to
+`texture.ppm`. See [`examples/texture_native/main.c`](examples/texture_native/main.c)
+for mesh UVs, raw RGBA creation, assignment, rendering, and explicit cleanup.
+See [architecture and ownership](docs/ARCHITECTURE.md#uvs-and-textures) and
+[WebGL2 setup/testing](docs/WEBGL2_DEMO.md#texture-support).
+
+### Smoothed normals and custom camera matrices
+
+Call `m3_mesh_compute_smooth_normals(mesh)` to generate smooth per-vertex
+normals (averaged adjacent face normals, normalized) for Gouraud shading;
+flat shading is unchanged, and vertices that only share a position — not an
+index — are not welded, so split-vertex meshes like the cube stay faceted.
+Cameras can override their view and/or projection matrices independently
+with `m3_camera_set_view_matrix()` / `m3_camera_set_projection_matrix()` and
+restore the automatic matrices with the matching `m3_camera_reset_*_matrix()`;
+parameter changes never discard an active override. See
+[Smoothed normals and custom camera matrices](docs/ARCHITECTURE.md#smoothed-normals-and-custom-camera-matrices).
