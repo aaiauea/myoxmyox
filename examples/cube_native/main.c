@@ -84,7 +84,7 @@ int main(int argc, char** argv) {
 
     void* geometry = renderer->create_geometry(backend, mesh);
     void* shader = renderer->create_shader(backend, M3_SHADING_FLAT);
-    if (!geometry || !shadeb) {
+    if (!geometry || !shader) {
         fprintf(stderr, "failed to create backend resources\n");
         m3_software_destroy(backend);
         return 1;
@@ -107,7 +107,7 @@ int main(int argc, char** argv) {
         }
         renderer->begin_frame(backend, &frame);
         for (size_t i = 0; i < frame.draw_count; i++) {
-            renderer->submit(backend, &frame, &fraws[i], geometry, shader);
+            renderer->submit(backend, &frame, &frame.draws[i], geometry, shader);
         }
         renderer->end_frame(backend, &frame);
 
