@@ -26,6 +26,7 @@ add_library(m3core STATIC
   src/m3_renderer.c
   src/m3_frame.c
   src/m3_viewport.c
+  src/m3_shadow.c
 )
 target_include_directories(m3core PUBLIC ${CMAKE_SOURCE_DIR}/include)
 target_link_libraries(m3core PUBLIC m)
@@ -51,6 +52,10 @@ target_link_libraries(texture_native PRIVATE m3software m3core)
 add_executable(specular_native examples/specular_native/main.c)
 target_include_directories(specular_native PRIVATE ${CMAKE_SOURCE_DIR})
 target_link_libraries(specular_native PRIVATE m3software m3core)
+
+add_executable(shadow_native examples/shadow_native/main.c)
+target_include_directories(shadow_native PRIVATE ${CMAKE_SOURCE_DIR})
+target_link_libraries(shadow_native PRIVATE m3software m3core)
 
 # ---------------------------------------------------------------- game layer
 add_library(m3game STATIC
@@ -78,6 +83,7 @@ set(M3_TESTS
   test_texture_render
   test_lighting_skybox
   test_resolution_specular
+  test_shadow
 )
 
 install(TARGETS cube_native texture_native specular_native player_native m3core m3mock m3software m3game
@@ -87,7 +93,7 @@ install(TARGETS cube_native texture_native specular_native player_native m3core 
 foreach(t IN LISTS M3_TESTS)
   add_executable(${t} tests/${t}.c)
   target_include_directories(${t} PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/tests ${CMAKE_SOURCE_DIR}/backends ${CMAKE_SOURCE_DIR})
-  target_link_libraries(${t} PRIVATE m3core m3mock m3software)
+  target_link_libraries({t} PRIVATE m3core m3mock m3software)
   add_test(NAME ${t} COMMAND ${t})
 endforeach()
 
