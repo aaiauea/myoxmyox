@@ -17,6 +17,11 @@ typedef struct {
     m3_material* player_mat;
     m3_texture* player_texture;
     m3_node* player_node;
+    int collider_count;
+    game_collider_t colliders[8];
+    m3_mesh* collider_meshes[8];
+    m3_material* collider_mats[8];
+    m3_node* collider_nodes[8];
 } game_world_t;
 
 void game_world_create(game_world_t* w);
