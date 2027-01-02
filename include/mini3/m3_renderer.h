@@ -9,9 +9,9 @@
  * --------------------------
  *   - A backend is created by calling `create` exactly once per backend
  *     instance and is torn down with its `destroy`.
- *   - Resources (geometry, shaders) returned by `create_geometry` /
- *     `create_shader` must be kept alive by the caller while they may be
- *     used in a frame and destroyed with the matching `destroy_*`.
+ *   - Resources (geometry, shaders) returned by `create_geometry` / `create_shader`
+ *     must be kept alive by the caller while they may be used in a frame
+ *     and destroyed with the matching `destroy_*`.
  *   - Geometry is created once per `m3_mesh` (it is not per-draw). The same
  *     geometry resource can be submitted in many frames.
  *   - Shaders are created once per shading mode (flat/gouraud) and reused.
@@ -42,6 +42,7 @@
 #define M3_RENDERER_CAP_ALPHA_BLEND   (1u << 3) /* M3_BLEND_ALPHA supported */
 #define M3_RENDERER_CAP_ARBITRARY_RES (1u << 4) /* any practical viewport size supported */
 #define M3_RENDERER_CAP_RUNTIME_RESIZE (1u << 5) /* set_viewport may change size at runtime */
+#define M3_RENDERER_CAP_SHADOWS       (1u << 6) /* directional shadow maps supported */
 
 typedef struct {
     /* Capabilities. The creator (or backend) fills `flags` with
@@ -94,23 +95,4 @@ void *m3_renderer_create_geometry(const m3_renderer_interface *renderer, void *b
                                   const m3_mesh *mesh);
 void  m3_renderer_destroy_geometry(const m3_renderer_interface *renderer, void *backend,
                                    void *geometry);
-void *m3_renderer_create_shader(const m3_renderer_interface *renderer, void *backend,
-                                m3_shading_mode mode);
-void  m3_renderer_destroy_shader(const m3_renderer_interface *renderer, void *backend,
-                                 void *shader);
-void  m3_renderer_begin_frame(const m3_renderer_interface *renderer, void *backend,
-                              const m3_frame *frame);
-void  m3_renderer_submit(const m3_renderer_interface *renderer, void *backend,
-                         const m3_frame *frame, const m3_draw_item *draw,
-                         void *geometry, void *shader);
-void  m3_renderer_end_frame(const m3_renderer_interface *renderer, void *backend,
-                             const m3_frame *frame);
-/* Resize the render target to width x height pixels (viewport origin 0,0).
- * Uses the backend's set_viewport and rejects non-positive or absurd sizes
- * before calling it. Returns true when the backend accepted the new size. */
-bool  m3_renderer_resize(const m3_renderer_interface *renderer, void *backend,
-                         int32_t width, int32_t height);
-/* Capability bits advertised in caps.flags; 0 for invalid input. */
-uint32_t m3_renderer_capabilities(const m3_renderer_caps *caps);
-
-#endif /* M3_RENDERER_H */
+void *m3_renderer_create_shader(const m3_renderer_interfa
