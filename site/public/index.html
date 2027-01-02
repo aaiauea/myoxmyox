@@ -45,6 +45,10 @@
     <div id="hint">WASD move · Space jump · drag to look · mobile: joystick + drag + jump</div>
   </div>
 </div>
+<div id="updatePopup" style="display:none;position:fixed;bottom:20px;left:50%;transform:translateX(-50%);z-index:9999;background:rgba(20,22,29,0.95);border:1px solid #6cf;border-radius:10px;padding:12px 16px;color:#e8e6e1;font-family:system-ui,sans-serif;box-shadow:0 4px 20px rgba(0,0,0,0.5);">
+  <span>New update!</span>
+  <button id="updateBtn" style="margin-left:12px;padding:6px 12px;border-radius:6px;border:none;background:#6cf;color:#0a0c12;font-weight:600;cursor:pointer;">Reload</button>
+</div>
 <script>
   (function(){
     let current=null;
@@ -54,11 +58,14 @@
         if(!r.ok) return;
         const j=await r.json();
         if(current===null){ current=j.version; return; }
-        if(j.version && j.version!==current){ location.reload(); }
+        if(j.version && j.version!==current){
+          document.getElementById('updatePopup').style.display='block';
+        }
       }catch(e){}
     }
     check();
     setInterval(check, 15000);
+    document.getElementById('updateBtn').addEventListener('click',function(){ location.reload(); });
   })();
 </script>
 <script type="module">
@@ -484,8 +491,17 @@ function buildFrame(eye,target){
       draws.push({mesh:rampMesh, material:{diffuse:{x:0.65,y:0.55,z:0.4}}, model:m, cast_shadows:true, receive_shadows:true});
     }
   }
-  // One zero-intensity point light keeps the backend's point-light uniform arrays non-empty.
-  const frame = {view, proj, draws, lights:{ambient:{x:0.25,y:0.25,z:0.3}, directional:[{direction:{x:0.4,y:1,z:0.6},color:{x:1,y:0.95,z:0.9}}], point:[{position:{x:0,y:0,z:0},color:{x:0,y:0,z:0},constantAttenuation:1,linearAttenuation:0,quadraticAttenuation:0}]}};
+  // Point light sources (lamps) in the scene.
+  const lampPositions = [[3,2,2],[-3,2,-2],[0,3,0]];
+  const lampColors = [{x:1,y:0.8,z:0.6},{x:0.6,y:0.8,z:1},{x:1,y:1,z:0.9}];
+  const pointLights = [];
+  for(let i=0;i<lampPositions.length;i++){
+    const p=lampPositions[i];
+    pointLights.push({position:{x:p[0],y:p[1],z:p[2]}, color:lampColors[i], constantAttenuation:1, linearAttenuation:0.09, quadraticAttenuation:0.032});
+    const lm = mat4Multiply(mat4Translation(p[0],p[1],p[2]), mat4ScaleXYZ(0.25,0.25,0.25));
+    draws.push({mesh:cubeMesh, material:{diffuse:{x:0,y:0,z:0}, emissive:lampColors[i], specular:{x:0,y:0,z:0}, specularStrength:0, shininess:1}, model:lm, cast_shadows:false, receive_shadows:false});
+  }
+  const frame = {view, proj, draws, lights:{ambient:{x:0.25,y:0.25,z:0.3}, directional:[{direction:{x:0.4,y:1,z:0.6},color:{x:1,y:0.95,z:0.9}}], point:pointLights}};
   const sh=computeShadowMatrices(frame);
   if(sh){
     frame.shadow_pass=true; frame.shadowPass=true;
